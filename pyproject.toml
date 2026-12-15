@@ -68,9 +68,9 @@ dev = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/johnathanchiu/actant"
-Repository = "https://github.com/johnathanchiu/actant"
-Issues = "https://github.com/johnathanchiu/actant/issues"
+Homepage = "https://github.com/monoform-labs/actant"
+Repository = "https://github.com/monoform-labs/actant"
+Issues = "https://github.com/monoform-labs/actant/issues"
 Documentation = "https://actant.readthedocs.io/"
 
 [build-system]
