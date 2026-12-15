@@ -1,8 +1,8 @@
 site_name: Actant
 site_description: Temporal-native runtime for persistent agents with durable inboxes, governed tools, and replay
 site_url: https://actant.readthedocs.io/
-repo_url: https://github.com/johnathanchiu/actant
-repo_name: johnathanchiu/actant
+repo_url: https://github.com/monoform-labs/actant
+repo_name: monoform-labs/actant
 edit_uri: edit/main/docs/
 
 theme:
