@@ -769,6 +769,43 @@ async def test_hooks_fire_inside_activities() -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_completion_handler_that_messages_its_own_thread_runs_once_per_run() -> None:
+    """The handler's message reaches the thread as it is about to stop. The handler must not
+    run again for that run, or its message is sent twice."""
+    completions: list[str] = []
+    workflow_id = f"thread-{uuid.uuid4().hex}"
+
+    async def handle(completion: RunCompletion) -> None:
+        completions.append(completion.run_id)
+        if len(set(completions)) == 1:  # the first run's end: one more message, to itself
+            await client_.get_workflow_handle(workflow_id).signal(
+                "inbound", InboundMessage(content="again")
+            )
+
+    agent = _agent(FakeLLM([FakeResponse(text="ok"), FakeResponse(text="ok")]))
+
+    async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        nonlocal client_
+        client_ = client
+        await client.start_workflow(
+            AgentThreadWorkflow.run,
+            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            id=workflow_id,
+            task_queue=s.task_queue,
+            start_signal="inbound",
+            start_signal_args=[InboundMessage(content="hi")],
+        )
+        await _wait_for(lambda: len(set(completions)) == 2)
+        await asyncio.wait_for(client.get_workflow_handle(workflow_id).result(), timeout=10.0)
+        assert len(completions) == 2, completions
+        said = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
+        assert [m.content for m in said if m.role == "user"] == ["hi", "again"]
+
+    client_ = None  # type: ignore[assignment]
+    await _run(body, agent=agent, run_completion_handler=handle)
+
+
+@pytest.mark.asyncio
 async def test_run_completion_handler_receives_persisted_boundary() -> None:
     completions: list[RunCompletion] = []
 

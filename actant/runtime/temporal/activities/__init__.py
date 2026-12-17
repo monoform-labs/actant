@@ -29,6 +29,7 @@ class TemporalRuntimeActivities:
             self.tools.resolve_tool,
             self.tools.finalize_tool_group,
             self.runs.finalize_run,
+            self.runs.notify_run_completed,
             self.threads.apply_thread_cancellation,
         ]
 

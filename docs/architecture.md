@@ -120,6 +120,7 @@ while True:
             break
 
     finalize_run()
+    notify_run_completed()  # only with a completion handler
     if not inbox:
         break
     rotate_temporal_history_if_needed()
@@ -201,7 +202,8 @@ therefore needs an explicit idempotency expectation.
 | `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Tool implementations own external idempotency; automatic retries are disabled |
 | `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; first workflow signal wins |
 | `finalize_tool_group` | Append tool results | Message writes, resolved events | `group_id`; message stores must prevent duplicate materialization |
-| `finalize_run` | Close run projection | Run/thread writes, completion event | `run_id`; terminal writes are repeatable |
+| `finalize_run` | Close run projection | Run/thread writes; the completion event when no handler is set | `run_id`; terminal writes are repeatable |
+| `notify_run_completed` | Tell the completion handler, when one is set | The handler's own effects, completion event | `run_id`; handlers must be idempotent |
 | `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Thread identity; explicitly idempotent |
 
 Activity code converts expected tool/admission failures into typed outcomes so

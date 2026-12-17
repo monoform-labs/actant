@@ -332,7 +332,8 @@ Use `RunCompletionHandler` for correctness-bearing work that must retry after a
 run projection commits, such as resolving the parent of a completed subagent.
 Pass it to `AgentRuntime`; unlike live events, handler failure keeps the
 finalization activity incomplete and eligible for retry. Handlers must be
-idempotent.
+idempotent. A handler may message the thread whose run just ended: the message
+opens that thread's next run, and the handler is not run again for it.
 
 ## Turn gate
 

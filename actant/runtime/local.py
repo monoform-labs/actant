@@ -101,7 +101,7 @@ class LocalThreadRuntime:
             )
         )
         if started.error is not None:  # an invalid definition: a terminal run, not a loop
-            await self._runs.finalize_run(
+            await self._finalize_run(
                 FinalizeRunInput(
                     agent_id=payload.agent_id,
                     thread_id=payload.thread_id,
@@ -198,7 +198,7 @@ class LocalThreadRuntime:
                 outcome = RunOutcome.COMPLETED
                 break
 
-        await self._runs.finalize_run(
+        await self._finalize_run(
             FinalizeRunInput(
                 agent_id=payload.agent_id,
                 thread_id=payload.thread_id,
@@ -216,6 +216,10 @@ class LocalThreadRuntime:
     @staticmethod
     def _key(payload: ThreadInput) -> tuple[str, str]:
         return payload.agent_id, payload.thread_id
+
+    async def _finalize_run(self, finalized: FinalizeRunInput) -> None:
+        if await self._runs.finalize_run(finalized):
+            await self._runs.notify_run_completed(finalized)
 
     async def _ready_summary(self, payload: ThreadInput) -> ContextSummary | None:
         task = self._summarizing.get(self._key(payload))

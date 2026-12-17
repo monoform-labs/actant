@@ -244,19 +244,30 @@ class AgentThreadWorkflow:
             if started.error is not None
             else await self._run_agent(payload, run_id, new_messages)
         )
-        await workflow.execute_local_activity_method(
-            RunActivities.finalize_run,
-            FinalizeRunInput(
-                agent_id=payload.agent_id,
-                thread_id=payload.thread_id,
-                run_id=run_id,
-                outcome=outcome.value,
-                turn_count=self._turn_count_total,
-                stop_reason=self._stop_reason,
-            ),
-            start_to_close_timeout=_PROJECTION_TIMEOUT,
-        )
+        await self._finalize_run(payload, run_id, outcome, self._stop_reason)
         self._current_run_id = None
+
+    async def _finalize_run(
+        self, payload: ThreadInput, run_id: str, outcome: RunOutcome, stop_reason: str | None
+    ) -> None:
+        """Close the run's projection, then tell the completion handler, if there is one."""
+        finalized = FinalizeRunInput(
+            agent_id=payload.agent_id,
+            thread_id=payload.thread_id,
+            run_id=run_id,
+            outcome=outcome.value,
+            turn_count=self._turn_count_total,
+            stop_reason=stop_reason,
+        )
+        notify = await workflow.execute_local_activity_method(
+            RunActivities.finalize_run, finalized, start_to_close_timeout=_PROJECTION_TIMEOUT
+        )
+        if notify:
+            await workflow.execute_activity_method(
+                RunActivities.notify_run_completed,
+                finalized,
+                start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
+            )
 
     async def _run_agent(
         self,
@@ -558,17 +569,7 @@ class AgentThreadWorkflow:
         """Persist cancellation without leaving an open run or tool call."""
         if self._current_run_id is not None:
             await asyncio.shield(
-                workflow.execute_local_activity_method(
-                    RunActivities.finalize_run,
-                    FinalizeRunInput(
-                        agent_id=payload.agent_id,
-                        thread_id=payload.thread_id,
-                        run_id=self._current_run_id,
-                        outcome=RunOutcome.CANCELLED.value,
-                        turn_count=self._turn_count_total,
-                    ),
-                    start_to_close_timeout=_PROJECTION_TIMEOUT,
-                )
+                self._finalize_run(payload, self._current_run_id, RunOutcome.CANCELLED, None)
             )
         await asyncio.shield(
             workflow.execute_activity_method(
