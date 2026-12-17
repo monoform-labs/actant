@@ -54,7 +54,7 @@ from actant.runtime.temporal.types import (
     UNREGISTERED_SUMMARIZER,
 )
 from actant.runtime.types.context import TurnContext
-from actant.runtime.types.threads import RunStatus, ThreadStatus
+from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
 from actant.tools.base import MetadataKey
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -739,8 +739,9 @@ class RunActivities:
         )
 
     @activity.defn(name=ActivityName.FINALIZE_RUN)
-    async def finalize_run(self, payload: FinalizeRunInput) -> None:
-        """Close a run, repair cancelled calls, and notify observers."""
+    async def finalize_run(self, payload: FinalizeRunInput) -> bool:
+        """Close a run and repair cancelled calls. True when a completion handler is still to
+        be told, by ``notify_run_completed``; with none, observers are notified here."""
         if payload.outcome in {RunOutcome.CANCELLED.value, RunOutcome.FAILED.value}:
             records = await self.context.stores.tool_calls.get_by_run(payload.run_id)
             terminal = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
@@ -784,8 +785,21 @@ class RunActivities:
         thread.status = _thread_status(payload.outcome)
         await self.context.stores.threads.update(thread)
 
+        if self.context.run_completion_handler is not None:
+            return True
+        await self._on_complete(thread, payload)
+        return False
+
+    @activity.defn(name=ActivityName.NOTIFY_RUN_COMPLETED)
+    async def notify_run_completed(self, payload: FinalizeRunInput) -> None:
+        """Tell the completion handler of a finalized run, then observers.
+
+        A regular activity, not a local one: the handler may message this thread, and a
+        message landing in the workflow task that stops the thread fails that task, which
+        would run a local activity, and so the handler, again.
+        """
         # Deliverables are read back from the run's tool calls, so a retried
-        # finalization reports the same list.
+        # notification reports the same list.
         artifacts: list[dict[str, object]] = []
         for record in await self.context.stores.tool_calls.get_by_run(payload.run_id):
             raw = record.result if isinstance(record.result, dict) else {}
@@ -805,6 +819,12 @@ class RunActivities:
                     artifacts=tuple(artifacts),
                 )
             )
+        thread = await self.context.stores.threads.get_or_create(
+            payload.agent_id, payload.thread_id
+        )
+        await self._on_complete(thread, payload)
+
+    async def _on_complete(self, thread: AgentThread, payload: FinalizeRunInput) -> None:
         await self.context.events(thread, run_id=payload.run_id).on_complete(
             success=payload.outcome == RunOutcome.COMPLETED.value,
             reason=payload.stop_reason or payload.outcome,

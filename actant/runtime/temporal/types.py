@@ -22,7 +22,8 @@ class ActivityTimeouts:
     """How long one model turn, one compaction, and one tool call may run, in seconds.
 
     Each is the activity's ``start_to_close_timeout``: a tool that opens a sandbox
-    needs at least the sandbox's own open budget here. A tool call that stops
+    needs at least the sandbox's own open budget here. A run completion handler has
+    ``tool_s`` too. A tool call that stops
     heartbeating for ``tool_heartbeat_s`` is treated as lost (its worker died), and a
     model turn for ``turn_heartbeat_s``; set each longer than the activity's own beat,
     every ``actant.infra.temporal.HEARTBEAT_EVERY_S``.
@@ -185,6 +186,7 @@ class ActivityName(StrEnum):
     SUMMARY_READY = "summary_ready"
     FINALIZE_TOOL_GROUP = "finalize_tool_group"
     FINALIZE_RUN = "finalize_run"
+    NOTIFY_RUN_COMPLETED = "notify_run_completed"
     APPLY_THREAD_CANCELLATION = "apply_thread_cancellation"
 
 
