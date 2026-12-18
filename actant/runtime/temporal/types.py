@@ -260,6 +260,8 @@ class InboundMessage:
     correlation_id: str | None = None
     # Stored on the message; ``CompactionConfig.keep`` names tags to keep.
     tag: str | None = None
+    # A second message with a key the thread's open execution already took is dropped.
+    key: str | None = None
 
 
 @dataclass(frozen=True)
@@ -301,6 +303,9 @@ class ThreadInput:
     #: tool would otherwise query its starter's workflow for, which a busy workflow refuses
     #: once its query buffer is full. Kept across ``continue_as_new``.
     context: dict[str, Any] = field(default_factory=dict)
+    #: The keys of the keyed messages the execution before took (``InboundMessage.key``),
+    #: carried across ``continue_as_new`` like ``carry_inbox``. Last and defaulted.
+    carry_keys: list[str] = field(default_factory=list)
 
 
 # === Activity I/O ===

@@ -117,6 +117,8 @@ class AgentThreadWorkflow:
 
     def __init__(self) -> None:
         self._inbox: list[InboundMessage] = []
+        # The keys of the keyed messages this execution took, queued or already run.
+        self._keys: set[str] = set()
         self._cancelled = False
         self._turn_count_total = 0
         self._current_run_id: str | None = None
@@ -140,6 +142,12 @@ class AgentThreadWorkflow:
 
     @workflow.signal
     def inbound(self, msg: InboundMessage) -> None:
+        # A sender that runs again (a retried activity) cannot tell a message still
+        # queued here from one never sent: its key is what refuses the second.
+        if msg.key is not None:
+            if msg.key in self._keys:
+                return
+            self._keys.add(msg.key)
         self._inbox.append(msg)
 
     @workflow.signal
@@ -183,6 +191,7 @@ class AgentThreadWorkflow:
         # Carry-forward inbox lands here on continue_as_new.
         if payload.carry_inbox:
             self._inbox.extend(payload.carry_inbox)
+        self._keys.update(payload.carry_keys)
 
         try:
             while True:
@@ -662,6 +671,7 @@ class AgentThreadWorkflow:
                 max_turns_per_run=payload.max_turns_per_run,
                 external_resolution_timeout_seconds=(payload.external_resolution_timeout_seconds),
                 carry_inbox=list(self._inbox),
+                carry_keys=sorted(self._keys),
                 history_size_threshold=payload.history_size_threshold,
                 turn_count_total=self._turn_count_total,
                 interleave_inbox=payload.interleave_inbox,

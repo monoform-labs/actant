@@ -148,10 +148,16 @@ class AgentRuntime:
         *,
         parent_thread_id: str | None = None,
         tag: str | None = None,
+        key: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> str:
         """Signal the thread workflow with a new inbound message.
+
+        ``key`` makes a send safe to run again: a second message with a key the thread's
+        open execution already took is dropped, queued or read. An execution that closed
+        has forgotten its keys; by then the message is on the transcript (find it by
+        ``tag``), unless its run was refused before storing it, when sending again is right.
 
         ``parent_thread_id`` marks the thread as a subagent's; pass it when
         starting a sub-thread so the runtime records the link and its tools
@@ -172,7 +178,7 @@ class AgentRuntime:
             id=wf_id,
             task_queue=self.config.task_queue,
             start_signal=SignalName.INBOUND,
-            start_signal_args=[_inbound(content, tag)],
+            start_signal_args=[_inbound(content, tag, key)],
         )
         # Signals don't have ids in Temporal; return the workflow id as
         # a stable handle the caller can correlate against.
@@ -340,8 +346,11 @@ class AgentRuntime:
         )
 
 
-def _inbound(content: str | list[Block], tag: str | None) -> InboundMessage:
+def _inbound(
+    content: str | list[Block], tag: str | None, key: str | None = None
+) -> InboundMessage:
     return InboundMessage(
         content=BLOCKS.dump_python(content, mode="json") if isinstance(content, list) else content,
         tag=tag,
+        key=key,
     )
