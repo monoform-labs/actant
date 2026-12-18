@@ -4,6 +4,10 @@ Notable user-facing changes to Actant are recorded here. Internal refactors,
 tests, and documentation-only edits may be omitted unless they materially
 affect users.
 
+## 0.43.3
+
+- `send_message` takes `key`: a keyed message sent again while its thread still holds that key is dropped, so a caller that retries a send does not deliver it twice. Keys are carried across continue-as-new. Without `key`, nothing changes.
+
 ## 0.43.2
 
 - A run completion handler that messages the thread whose run just ended is run once for that run, not twice. It is told by a new regular activity, `notify_run_completed`, so its timeout is `ActivityTimeouts.tool_s` (was 30 s). Threads with no handler are unchanged.
