@@ -4,6 +4,10 @@ Notable user-facing changes to Actant are recorded here. Internal refactors,
 tests, and documentation-only edits may be omitted unless they materially
 affect users.
 
+## Unreleased
+
+- `AssetBlock` takes `note`: the product's words on the file for the model, sent in place of the default `[Attached file: ...]` note of a file that is no image, and after an image. Without `note`, nothing changes.
+
 ## 0.43.3
 
 - `send_message` takes `key`: a keyed message sent again while its thread still holds that key is dropped, so a caller that retries a send does not deliver it twice. Keys are carried across continue-as-new. Without `key`, nothing changes.
