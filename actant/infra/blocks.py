@@ -34,6 +34,9 @@ class AssetBlock(_Block):
     mime: Annotated[str, Field(pattern=r"^[\w.+-]+/[\w.+-]+$")]
     #: The product's id for the attachment, for its UI; never sent to a provider.
     asset_public_id: str | None = None
+    #: The product's words on the file for the model: in place of the default note of a file
+    #: that is no image, and after an image.
+    note: str | None = None
 
 
 class Base64Source(_Block):

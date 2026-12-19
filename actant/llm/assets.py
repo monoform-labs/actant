@@ -56,8 +56,10 @@ async def prepare_messages(
                 blocks.append(block)
             elif block.mime.startswith("image/"):
                 blocks.append(next(resolved))
+                if block.note:
+                    blocks.append(TextBlock(text=block.note))
             else:
                 text = f"[Attached file: mime={block.mime}, asset_storage_key={block.storage_key}]"
-                blocks.append(TextBlock(text=text))
+                blocks.append(TextBlock(text=block.note or text))
         prepared.append(replace(message, content=blocks))
     return prepared

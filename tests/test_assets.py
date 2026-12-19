@@ -73,6 +73,9 @@ async def test_a_non_image_asset_becomes_a_note_without_a_resolver() -> None:
     assert prepared.content == [
         TextBlock(text="[Attached file: mime=application/pdf, asset_storage_key=uploads/spec.pdf]")
     ]
+    noted = pdf.model_copy(update={"note": "[Attached file: name=spec.pdf, asset_id=p1]"})
+    [prepared] = await prepare_messages([Message(role="user", content=[noted])], None, CONTEXT)
+    assert prepared.content == [TextBlock(text="[Attached file: name=spec.pdf, asset_id=p1]")]
 
 
 async def test_a_requests_references_resolve_concurrently_within_the_bound() -> None:
