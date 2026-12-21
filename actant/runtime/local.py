@@ -42,6 +42,7 @@ from actant.runtime.temporal.types import (
     ToolGroupInput,
     TurnResult,
 )
+from actant.runtime.types.threads import RunStatus
 
 __all__ = ["LocalRun", "LocalThreadRuntime"]
 
@@ -72,7 +73,7 @@ class LocalThreadRuntime:
         # A background summary in flight per (agent, thread), as the workflow keeps one,
         # and the threads with a run open (a summary written while none is stores itself).
         self._summarizing: dict[tuple[str, str], asyncio.Task[ContextSummary | None]] = {}
-        self._running: set[tuple[str, str]] = set()
+        self._running: dict[tuple[str, str], str] = {}
 
     async def run(
         self,
@@ -81,14 +82,51 @@ class LocalThreadRuntime:
     ) -> LocalRun:
         """Turns until the agent stops, its budget runs out, or a terminal tool ends it."""
 
-        self._running.add(self._key(payload))
-        try:
-            return await self._run(payload, messages)
-        finally:
-            self._running.discard(self._key(payload))
-
-    async def _run(self, payload: ThreadInput, messages: list[InboundMessage] | None) -> LocalRun:
+        key = self._key(payload)
         run_id = uuid.uuid4().hex
+        try:
+            return await self._run(payload, messages, run_id)
+        except asyncio.CancelledError:
+            try:
+                await asyncio.shield(self._cancel_run(payload, run_id))
+            except Exception:
+                # Keep cancellation visible even if a host's notification fails.
+                logger.exception("actant.local.cancellation_failed run=%s", run_id)
+            raise
+        finally:
+            # A completion callback can already be running the successor.
+            if self._running.get(key) == run_id:
+                del self._running[key]
+
+    async def _cancel_run(self, payload: ThreadInput, run_id: str) -> None:
+        """A cancelled task has no workflow finalizer to release its owner."""
+        try:
+            run = await self._runs.context.stores.runs.get(run_id)
+        except KeyError:
+            return  # Interrupted before start_run committed.
+        if run.status != RunStatus.ACTIVE:
+            return  # Completion or its handler already owns the terminal result.
+        key = self._key(payload)
+        summary = self._summarizing.pop(key, None) if self._running.get(key) == run_id else None
+        if summary is not None:
+            summary.cancel()
+        try:
+            await self._finalize_run(
+                FinalizeRunInput(
+                    payload.agent_id,
+                    payload.thread_id,
+                    run_id,
+                    RunOutcome.CANCELLED.value,
+                    run.turn_count,
+                )
+            )
+        finally:
+            if summary is not None:
+                await asyncio.gather(summary, return_exceptions=True)
+
+    async def _run(
+        self, payload: ThreadInput, messages: list[InboundMessage] | None, run_id: str
+    ) -> LocalRun:
         started = await self._runs.start_run(
             StartRunInput(
                 agent_id=payload.agent_id,
@@ -101,6 +139,11 @@ class LocalThreadRuntime:
                 summarizer=(payload.context_compaction or CompactionConfig()).summarizer,
             )
         )
+        if started.conflict:
+            return LocalRun(RunOutcome.FAILED, started.turn_count, started.error)
+        # The transaction in start_run is the ownership check across instances.
+        # This map only routes this process's background summaries.
+        self._running[self._key(payload)] = run_id
         if started.error is not None:  # an invalid definition: a terminal run, not a loop
             await self._finalize_run(
                 FinalizeRunInput(
@@ -221,7 +264,10 @@ class LocalThreadRuntime:
             )
         )
         # A summary ready by now is stored; one still being written stores itself.
-        if (summary := await self._ready_summary(payload)) is not None:
+        if (
+            self._running.get(self._key(payload)) == run_id
+            and (summary := await self._ready_summary(payload)) is not None
+        ):
             await self._store(payload, run_id, summary)
         return LocalRun(outcome, turn_count, stop_reason)
 

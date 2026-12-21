@@ -94,7 +94,7 @@ async def test_overlapping_model_requests_return_only_the_committed_answer(
     assert {record.id for record in saved} == {call.id for call in calls}
     assert (await runtime_stores.runs.get("r")).turn_count == 1
     assert (await runtime_stores.threads.get(agent.id, "t")).turn_count == 1
-    await record_cancelled(runtime_stores, agent.id, "t")
+    await record_cancelled(runtime_stores, agent.id, "t", expected_run_id="r")
     stale = await _retry(runs, payload)
     assert stale.stop_reason and not stale.tool_calls and not stale.reminded
     assert len(model.calls) == 2
@@ -136,7 +136,7 @@ async def test_delayed_refusal_cannot_write_another_copy_or_into_a_new_run(
     try:
         await asyncio.wait_for(waiting.wait(), 5)
         if cancelled:
-            await record_cancelled(runtime_stores, agent.id, "t")
+            await record_cancelled(runtime_stores, agent.id, "t", expected_run_id="r")
             await runs.start_run(StartRunInput(agent.id, "t", "next", 5))
         else:
             result = await _retry(runs, payload)

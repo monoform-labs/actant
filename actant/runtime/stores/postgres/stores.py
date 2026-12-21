@@ -107,9 +107,15 @@ class SQLAlchemyRunStore:
         run = AgentRun(id=run_id, agent_id=agent_id, thread_id=thread_id, max_turns=max_turns)
         async with self.session_factory() as session:
             async with session.begin():
+                await _lock_thread(session, agent_id, thread_id)
                 await session.execute(
                     insert(ActantRunModel)
                     .values(
+                        # Keep the operator-facing timeline in acquisition order.
+                        # PostgreSQL now() predates a wait for the owner lock.
+                        created_at=datetime.now(UTC)
+                        if session.get_bind().dialect.name == "sqlite"
+                        else func.clock_timestamp(),
                         run_id=run.id,
                         agent_id=run.agent_id,
                         thread_id=run.thread_id,
@@ -127,6 +133,15 @@ class SQLAlchemyRunStore:
             if run is None:
                 raise KeyError(run_id)
             return run_from_row(run)
+
+    async def latest_id(self, agent_id: str, thread_id: str) -> str | None:
+        async with self.session_factory() as session:
+            return await session.scalar(
+                select(ActantRunModel.run_id)
+                .where(ActantRunModel.agent_id == agent_id, ActantRunModel.thread_id == thread_id)
+                .order_by(ActantRunModel.created_at.desc())
+                .limit(1)
+            )
 
     async def update(self, run: AgentRun) -> None:
         async with self.session_factory() as session:

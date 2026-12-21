@@ -2,18 +2,22 @@
 
 import asyncio
 from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock
 
 import pytest
 from runtime_fixtures import static_agents
 from test_workflow_thread import _RecordingEvents, _agent, _tool_call
 
+from actant.core import JSONObject
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.llm.providers.openai import OpenAIProvider
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.runs import RunActivities
+from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.types import (
+    ApplyThreadCancellationInput,
     FinalizeRunInput,
     RunTurnInput,
     StartRunInput,
@@ -64,8 +68,7 @@ async def test_cancelled_turn_cannot_leave_orphan_call(
     async def cancel_and_restart() -> None:
         nonlocal cancelled
         cancelled = True
-        await stores.runs.finish("old", RunStatus.CANCELLED)
-        await record_cancelled(stores, agent.id, "thread")
+        await record_cancelled(stores, agent.id, "thread", expected_run_id="old")
         if restarted:
             await activities.start_run(StartRunInput(agent.id, "thread", "new", 5))
 
@@ -105,6 +108,29 @@ async def test_cancelled_turn_cannot_leave_orphan_call(
     assert thread.status == (ThreadStatus.ACTIVE if restarted else ThreadStatus.CANCELLED)
 
 
+async def test_late_finalizer_cannot_announce_an_old_run_after_its_successor_ends(
+    runtime_stores: RuntimeStores,
+) -> None:
+    agent = _agent(FakeLLM([]))
+    events = _RecordingEvents()
+    context = ActivityContext(
+        stores=runtime_stores, resolve_agent=static_agents({agent.id: agent}), event_sink=events
+    )
+    runs = RunActivities(context)
+    old = FinalizeRunInput(agent.id, "t", "old", "cancelled", 0)
+    await runs.start_run(StartRunInput(agent.id, "t", "old", 5))
+    await runs.finalize_run(old)
+    await runs.start_run(StartRunInput(agent.id, "t", "new", 5))
+    latest = FinalizeRunInput(agent.id, "t", "new", "completed", 0)
+    await runs.finalize_run(latest)
+    await runs.finalize_run(old)
+    assert events.events == [("complete", "cancelled"), ("complete", "completed")]
+    context.run_completion_handler = AsyncMock()
+    assert not await runs.finalize_run(old)
+    # A delivery lost after commit can still schedule its own notification.
+    assert await runs.finalize_run(latest)
+
+
 async def test_cancel_after_commit_keeps_one_result_and_both_counts(
     runtime_stores: RuntimeStores,
 ) -> None:
@@ -117,7 +143,7 @@ async def test_cancel_after_commit_keeps_one_result_and_both_counts(
     await activities.start_run(StartRunInput(agent.id, "thread", "old", 5))
     await activities.run_turn(RunTurnInput(agent.id, "thread", "old", "turn", 1))
     for _ in range(2):
-        await record_cancelled(stores, agent.id, "thread")
+        await record_cancelled(stores, agent.id, "thread", expected_run_id="old")
         await activities.finalize_run(FinalizeRunInput(agent.id, "thread", "old", "cancelled", 1))
     messages = await stores.messages.list_for_thread(agent.id, "thread")
     wire = OpenAIProvider.convert_messages(messages)
@@ -180,3 +206,164 @@ async def test_cancel_while_announcing_first_tool_stops_the_rest(
     assert announced == [calls[0].id]
     assert result.stop_reason and not result.tool_calls
     assert await runtime_stores.messages.tool_result_ids(agent.id, "t") == {c.id for c in calls}
+
+
+async def test_finalization_preserves_the_first_outcome_and_reason(
+    runtime_stores: RuntimeStores,
+) -> None:
+    agent = _agent(FakeLLM([]))
+    completed = AsyncMock()
+    activities = RunActivities(
+        ActivityContext(
+            stores=runtime_stores,
+            resolve_agent=static_agents({agent.id: agent}),
+            run_completion_handler=completed,
+        )
+    )
+    await activities.start_run(StartRunInput(agent.id, "t", "r", 5))
+    first = FinalizeRunInput(agent.id, "t", "r", "failed", 0, "first error")
+    assert await activities.finalize_run(first)
+    retry = FinalizeRunInput(agent.id, "t", "r", "failed", 0, "different error")
+    assert await activities.finalize_run(retry)
+    await activities.notify_run_completed(retry)
+    completed.assert_awaited_once()
+    assert completed.await_args is not None
+    assert completed.await_args.args[0].stop_reason == "first error"
+    assert not await activities.finalize_run(FinalizeRunInput(agent.id, "t", "r", "completed", 0))
+    run = await runtime_stores.runs.get("r")
+    assert (run.status, run.stop_reason) == (RunStatus.FAILED, "first error")
+    await activities.start_run(StartRunInput(agent.id, "t", "next", 5))
+    assert not await activities.finalize_run(first)
+    assert (await runtime_stores.threads.get(agent.id, "t")).active_run_id == "next"
+
+
+async def test_interrupted_finalizer_keeps_owner_and_calls_together(
+    runtime_stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = runtime_stores
+    call = _tool_call("echo")
+    agent = _agent(FakeLLM([FakeResponse(tool_calls=[call])]))
+    runs = RunActivities(
+        ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
+    )
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+    await runs.run_turn(RunTurnInput(agent.id, "t", "r", "turn", 1))
+    before = await stores.tool_calls.get(call.id)
+    transaction = stores.thread_transaction
+
+    @asynccontextmanager
+    async def abort(*args, **kwargs):
+        async with transaction(*args, **kwargs) as tx:
+            yield tx
+            raise asyncio.CancelledError
+
+    end = FinalizeRunInput(agent.id, "t", "r", "failed", 1, "worker gone")
+    with monkeypatch.context() as patch:
+        patch.setattr(stores, "thread_transaction", abort)
+        with pytest.raises(asyncio.CancelledError):
+            await runs.finalize_run(end)
+    assert (await stores.threads.get(agent.id, "t")).active_run_id == "r"
+    assert (await stores.runs.get("r")).status == RunStatus.ACTIVE
+    assert (await stores.tool_calls.get(call.id)) == before
+    assert [m.role for m in await stores.messages.list_for_thread(agent.id, "t")] == ["assistant"]
+    await runs.finalize_run(end)
+    assert (await stores.runs.get("r")).status == RunStatus.FAILED
+    assert (await stores.threads.get(agent.id, "t")).active_run_id is None
+    assert [m.role for m in await stores.messages.list_for_thread(agent.id, "t")] == [
+        "assistant",
+        "tool",
+    ]
+
+
+async def test_cancellation_during_publication_cannot_dispatch_tools_or_close_a_new_sandbox(
+    runtime_stores: RuntimeStores,
+) -> None:
+    stores = runtime_stores
+    call = _tool_call("echo")
+    agent = _agent(FakeLLM([FakeResponse(tool_calls=[call])]))
+    published: list[str] = []
+
+    class CancelOnAnswer:
+        async def publish(self, channel: str, event: JSONObject) -> None:
+            published.append(str(event["type"]))
+            if event["type"] == "assistant_message":
+                await record_cancelled(stores, agent.id, "t", expected_run_id="r")
+
+    async def cancel_children(thread_id: str) -> None:
+        await runs.start_run(StartRunInput(agent.id, thread_id, "new", 5))
+
+    sandboxes = AsyncMock()
+    context = ActivityContext(
+        stores=stores,
+        resolve_agent=static_agents({agent.id: agent}),
+        event_sink=CancelOnAnswer(),
+        cancel_children=cancel_children,
+        sandboxes=sandboxes,
+    )
+    runs = RunActivities(context)
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+    result = await runs.run_turn(RunTurnInput(agent.id, "t", "r", "turn", 1))
+    await ThreadActivities(context).apply_thread_cancellation(
+        ApplyThreadCancellationInput(agent.id, "t", "r")
+    )
+    assert (await stores.threads.get(agent.id, "t")).active_run_id == "new"
+    sandboxes.close.assert_not_awaited()
+    assert "assistant_message" in published and "tool_call" not in published
+    assert result.stop_reason and not result.tool_calls
+    assert [m.role for m in await stores.messages.list_for_thread(agent.id, "t")] == [
+        "assistant",
+        "tool",
+    ]
+
+
+@pytest.mark.parametrize("outcome", ["completed", "failed", "cancelled"])
+async def test_cancel_identifies_the_same_run_even_after_its_finalizer(
+    runtime_stores: RuntimeStores, outcome: str
+) -> None:
+    agent = _agent(FakeLLM([]))
+    children = AsyncMock()
+    context = ActivityContext(
+        stores=runtime_stores,
+        resolve_agent=static_agents({agent.id: agent}),
+        cancel_children=children,
+    )
+    runs, threads = RunActivities(context), ThreadActivities(context)
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+    await runs.finalize_run(FinalizeRunInput(agent.id, "t", "r", outcome, 0))
+    terminal = await runtime_stores.runs.get("r")
+    await threads.apply_thread_cancellation(ApplyThreadCancellationInput(agent.id, "t", "r"))
+    children.assert_awaited_once_with("t")
+    assert (await runtime_stores.threads.get(agent.id, "t")).status == ThreadStatus.CANCELLED
+    assert await runtime_stores.runs.get("r") == terminal
+
+    await runs.start_run(StartRunInput(agent.id, "t", "next", 5))
+    await runs.finalize_run(FinalizeRunInput(agent.id, "t", "next", "completed", 0))
+    for stale in ("r", None):
+        await threads.apply_thread_cancellation(ApplyThreadCancellationInput(agent.id, "t", stale))
+    children.assert_awaited_once()
+    assert (await runtime_stores.threads.get(agent.id, "t")).status == ThreadStatus.IDLE
+
+
+async def test_sandbox_cleanup_rechecks_generation_after_descendant_cleanup(
+    runtime_stores: RuntimeStores,
+) -> None:
+    agent = _agent(FakeLLM([]))
+    sandboxes = AsyncMock()
+
+    async def replace_and_stop(thread_id: str) -> None:
+        await runs.start_run(StartRunInput(agent.id, thread_id, "new", 5))
+        await record_cancelled(runtime_stores, agent.id, thread_id, expected_run_id="new")
+
+    context = ActivityContext(
+        stores=runtime_stores,
+        resolve_agent=static_agents({agent.id: agent}),
+        cancel_children=replace_and_stop,
+        sandboxes=sandboxes,
+    )
+    runs = RunActivities(context)
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+    await ThreadActivities(context).apply_thread_cancellation(
+        ApplyThreadCancellationInput(agent.id, "t", "r")
+    )
+    assert (await runtime_stores.runs.get("new")).status == RunStatus.CANCELLED
+    sandboxes.close.assert_not_awaited()

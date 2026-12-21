@@ -41,8 +41,10 @@ from temporalio.common import RetryPolicy
 from temporalio.exceptions import (
     ActivityError,
     ApplicationError,
+    CancelledError as TemporalCancelledError,
     ChildWorkflowError,
     WorkflowAlreadyStartedError,
+    is_cancelled_exception,
 )
 from temporalio.workflow import ParentClosePolicy
 
@@ -122,6 +124,7 @@ class AgentThreadWorkflow:
         self._keys: set[str] = set()
         self._cancelled = False
         self._turn_count_total = 0
+        self._run_number = 0
         self._current_run_id: str | None = None
         self._tool_resolutions: dict[str, DeferredToolResolution] = {}
         self._resolving_tool_ids: set[str] = set()
@@ -214,9 +217,16 @@ class AgentThreadWorkflow:
                 # That is the one case where history still accumulates, and
                 # the only reason rotation survives threads that end.
                 self._rotate_history_if_needed(payload)
-        except asyncio.CancelledError:
+        except (
+            asyncio.CancelledError,
+            TemporalCancelledError,
+            ActivityError,
+            ChildWorkflowError,
+        ) as error:
+            if not isinstance(error, asyncio.CancelledError) and not _cancelled_activity(error):
+                raise
             await self._record_cancellation(payload)
-            raise
+            raise asyncio.CancelledError() from error
         return ThreadOutcome.CANCELLED.value
 
     async def _wait_for_message_or_cancellation(self) -> None:
@@ -225,11 +235,16 @@ class AgentThreadWorkflow:
 
     async def _run_next_agent_run(self, payload: ThreadInput) -> None:
         """Open, execute, and finalize one agent run for the queued inbox."""
-        run_id = workflow.uuid4().hex
+        self._run_number += 1
+        if workflow.patched("actant-execution-owner-v1"):
+            # Keep the v1 public ID shape. The store records ownership separately.
+            run_id = f"{workflow.info().run_id}.{self._run_number}"
+        else:
+            run_id = workflow.uuid4().hex
         self._current_run_id = self._last_run_id = run_id
-        new_messages = self._drain_inbox()
+        opening = len(self._inbox)
 
-        # Seeded from the store, not carried: a thread ends when it is done
+        # Seeded from the store because a thread ends when it is done
         # and restarts on the next message, so a count held only here would
         # reset and turn numbers would repeat within one thread.
         started = await workflow.execute_local_activity_method(
@@ -246,6 +261,14 @@ class AgentThreadWorkflow:
             ),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
+        if started.conflict:
+            raise ApplicationError(
+                started.error or "run ownership conflict",
+                type="RunOwnershipConflict",
+                non_retryable=True,
+            )
+        new_messages = self._inbox[:opening]
+        del self._inbox[:opening]
         self._turn_count_total = started.turn_count
         payload = replace(payload, max_turns_per_run=started.max_turns)
         self._stop_reason = started.error
@@ -392,11 +415,10 @@ class AgentThreadWorkflow:
                 if turn.compaction is not None:
                     raise RuntimeError("context kept changing during compaction")
             except Exception as error:
+                if _cancelled_activity(error):
+                    raise
                 self._stop_reason = str(error.__cause__ or error)
-                # RUN_TURN failed (LLM error, cancellation, etc.).
-                # Surface as FAILED and return to the thread lifecycle —
-                # next user message starts a fresh run. The thread
-                # stays alive.
+                # An ordinary turn failure leaves the thread available.
                 return RunOutcome.FAILED
 
             if turn.unconsumed:
@@ -427,6 +449,8 @@ class AgentThreadWorkflow:
             try:
                 should_stop = await self._run_tool_group(payload, turn)
             except ActivityError as error:
+                if _cancelled_activity(error):
+                    raise
                 self._stop_reason = str(error.__cause__ or error)
                 return RunOutcome.FAILED
             if self._cancelled:
@@ -604,6 +628,7 @@ class AgentThreadWorkflow:
                 ApplyThreadCancellationInput(
                     agent_id=payload.agent_id,
                     thread_id=payload.thread_id,
+                    run_id=self._current_run_id or self._last_run_id or None,
                 ),
                 start_to_close_timeout=_PROJECTION_TIMEOUT,
             )
@@ -665,6 +690,8 @@ class AgentThreadWorkflow:
             try:
                 self._summary_ready = await job
             except ChildWorkflowError as error:
+                if _cancelled_activity(error):
+                    raise
                 workflow.logger.warning(
                     "actant.compaction.background_failed thread=%s error=%s",
                     self._thread_id,
@@ -703,6 +730,18 @@ class AgentThreadWorkflow:
         msgs = list(self._inbox)
         self._inbox.clear()
         return msgs
+
+
+def _cancelled_activity(error: BaseException) -> bool:
+    """A child can be cancelled independently while its parent still needs the turn."""
+    if not is_cancelled_exception(error) or not workflow.patched(
+        "actant-activity-cancellation-v1"
+    ):
+        return False
+    if not workflow.patched("actant-cancellation-origin-v2"):
+        return True
+    task = asyncio.current_task()
+    return task is not None and task.cancelling() > 0
 
 
 def _history_rotation_threshold(payload: ThreadInput) -> int:
@@ -745,6 +784,8 @@ async def _store(store: StoreSummaryInput) -> None:
             retry_policy=RetryPolicy(maximum_attempts=1),
         )
     except ActivityError as error:
+        if _cancelled_activity(error):
+            raise
         workflow.logger.warning("storing a summary failed: %s", error.__cause__ or error)
 
 

@@ -103,6 +103,14 @@ class InMemoryRunStore(_Writer):
     async def get(self, run_id: str) -> AgentRun:
         return replace(self._runs[run_id])
 
+    async def latest_id(self, agent_id: str, thread_id: str) -> str | None:
+        # ChainMap overlays retain the insertion order of the underlying keys.
+        for key in reversed(list(self._runs)):
+            run = self._runs[key]
+            if (run.agent_id, run.thread_id) == (agent_id, thread_id):
+                return key
+        return None
+
     async def update(self, run: AgentRun) -> None:
         async with self._lock(run.agent_id, run.thread_id):
             self._runs[run.id] = replace(run)

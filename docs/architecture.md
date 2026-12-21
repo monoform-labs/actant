@@ -212,7 +212,7 @@ therefore needs an explicit idempotency expectation.
 | `finalize_tool_group` | Append tool results | Message writes, resolved events | `group_id`; message stores must prevent duplicate materialization |
 | `finalize_run` | Close run projection | Run/thread writes; the completion event when no handler is set | `run_id`; terminal writes are repeatable |
 | `notify_run_completed` | Tell the completion handler, when one is set | The handler's own effects, completion event | `run_id`; handlers must be idempotent |
-| `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Thread identity; explicitly idempotent |
+| `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Agent, thread and latest run ID distinguish a successor from a retry |
 
 Activity code converts expected tool/admission failures into typed outcomes so
 one failed tool does not fail the entire workflow task. Infrastructure failures
@@ -260,6 +260,13 @@ order. Model requests, stream events and callbacks run outside the transaction.
 Both attempts may have sent a provider request. A gate, preparation or
 provider error only fails the turn if no answer or refusal was committed
 when the failing worker checked. A cancellation still interrupts the request.
+
+The public API and the workflow can observe cancellation in either order.
+Cancellation of an awaited activity follows the same cleanup path as
+cancellation of a workflow wait. The workflow alone schedules completion.
+It reports the stored cancellation even if the interrupted activity reported
+a failure. A run that completed before cancellation keeps its result.
+Completion handlers must deduplicate retries by `run_id`.
 
 ### Live events
 

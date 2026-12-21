@@ -39,6 +39,8 @@ from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
 from actant.runtime.temporal.activities import summary_jobs
+from actant.runtime.temporal import generations
+from actant.runtime.temporal.ownership import can_replace
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import (
     decide,
@@ -128,6 +130,12 @@ class RunActivities:
                 type=UNREGISTERED_SUMMARIZER,
                 non_retryable=True,
             )
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            observed = await generations.current(tx)
+            if (existing := await self._started(tx, payload)) is not None:
+                return existing
         resolution_error = None
         try:
             agent = await self.context.agent(payload.agent_id, payload.thread_id)
@@ -140,16 +148,79 @@ class RunActivities:
             max_turns = max(1, payload.max_turns or 1)
         if payload.max_turns is not None:
             max_turns = min(max_turns, max(1, payload.max_turns))
-        # Idempotent: a retried start finds the run its first attempt created.
-        await self.context.stores.runs.create(
+        verified: generations.Generation | None = None
+        turn_count = 0
+        for _ in range(3):
+            async with self.context.stores.thread_transaction(
+                payload.agent_id, payload.thread_id
+            ) as tx:
+                if (existing := await self._started(tx, payload)) is not None:
+                    return existing
+                thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+                turn_count = thread.turn_count
+                owner = await generations.current(tx)
+                if thread.active_run_id is None:
+                    if owner != observed and owner != verified:
+                        break
+                    return await self._acquire(tx, thread, payload, max_turns, resolution_error)
+                if owner is None or owner.run_id != thread.active_run_id:
+                    break
+                if verified == owner:
+                    return await self._acquire(
+                        tx, thread, payload, max_turns, resolution_error, retire=owner.run_id
+                    )
+            # The original starter can publish while this worker is resolving.
+            # Verify the new observation outside the lock and compare it again.
+            if not await can_replace(owner):
+                break
+            verified = owner
+        logger.warning(
+            "actant.ownership.conflict agent=%s thread=%s run=%s",
+            payload.agent_id,
+            payload.thread_id,
+            payload.run_id,
+        )
+        return StartedRun(turn_count, max_turns, "another run is active", conflict=True)
+
+    async def _started(self, tx: LockedThread, payload: StartRunInput) -> StartedRun | None:
+        saved = await generations.generation(tx, payload.run_id)
+        if saved is None:
+            return None
+        thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+        if thread.active_run_id == payload.run_id and saved == await generations.current(tx):
+            try:
+                run = await tx.runs.get(payload.run_id)
+            except KeyError:
+                pass
+            else:
+                if _owns_run(thread, run):
+                    return saved.started
+        return StartedRun(
+            thread.turn_count, saved.started.max_turns, "run is no longer active", conflict=True
+        )
+
+    async def _acquire(
+        self,
+        tx: LockedThread,
+        thread: AgentThread,
+        payload: StartRunInput,
+        max_turns: int,
+        error: str | None,
+        *,
+        retire: str | None = None,
+    ) -> StartedRun:
+        run = await tx.runs.create(
             payload.agent_id,
             payload.thread_id,
             run_id=payload.run_id,
             max_turns=max_turns,
         )
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
+        if not _belongs_to(run, thread) or run.status != RunStatus.ACTIVE:
+            return StartedRun(
+                thread.turn_count, max_turns, "run is no longer active", conflict=True
+            )
+        if retire is not None:
+            await self._retire_owner(tx, thread, retire)
         thread.active_run_id = payload.run_id
         thread.status = ThreadStatus.ACTIVE
         if payload.parent_thread_id and thread.parent_thread_id is None:
@@ -158,9 +229,25 @@ class RunActivities:
             thread.sandbox_id = payload.sandbox_id
         if payload.sandbox_access and thread.sandbox_access is None:
             thread.sandbox_access = payload.sandbox_access
-        await self.context.stores.threads.update(thread)
-        run = await self.context.stores.runs.get(payload.run_id)
-        return StartedRun(thread.turn_count, run.max_turns, resolution_error)
+        await tx.threads.update(thread)
+        started = StartedRun(thread.turn_count, run.max_turns, error)
+        await generations.acquire(tx, payload.run_id, started)
+        return started
+
+    async def _retire_owner(self, tx: ThreadProjections, thread: AgentThread, run_id: str) -> None:
+        """Repair a closed execution before appending the replacement's input."""
+        try:
+            previous = await tx.runs.get(run_id)
+        except KeyError:
+            previous = None
+        if previous is not None and not _belongs_to(previous, thread):
+            raise ApplicationError("run belongs to a different thread", non_retryable=True)
+        reason = "workflow closed before finalization"
+        await repair_calls(
+            tx, thread, await tx.tool_calls.get_by_run(run_id), cancelled=False, reason=reason
+        )
+        if previous is not None and previous.status == RunStatus.ACTIVE:
+            await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)
 
     @activity.defn(name=ActivityName.RUN_TURN)
     async def run_turn(self, payload: RunTurnInput) -> TurnResult:
@@ -948,27 +1035,43 @@ class RunActivities:
     async def finalize_run(self, payload: FinalizeRunInput) -> bool:
         """Close a run and repair cancelled calls. True when a completion handler is still to
         be told, by ``notify_run_completed``; with none, observers are notified here."""
-        if payload.outcome in {RunOutcome.CANCELLED.value, RunOutcome.FAILED.value}:
-            async with self.context.stores.thread_transaction(
-                payload.agent_id, payload.thread_id
-            ) as tx:
-                await repair_calls(
-                    tx,
-                    await tx.threads.get(payload.agent_id, payload.thread_id),
-                    await tx.tool_calls.get_by_run(payload.run_id),
-                    cancelled=payload.outcome == RunOutcome.CANCELLED.value,
-                    reason=payload.stop_reason,
-                )
-
-        await self.context.stores.runs.finish(
-            payload.run_id, _run_status(payload.outcome), stop_reason=payload.stop_reason
-        )
-        thread = await self.context.stores.threads.get_or_create(
+        status = _run_status(payload.outcome)
+        async with self.context.stores.thread_transaction(
             payload.agent_id, payload.thread_id
-        )
-        thread.active_run_id = None
-        thread.status = _thread_status(payload.outcome)
-        await self.context.stores.threads.update(thread)
+        ) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            try:
+                run = await tx.runs.get(payload.run_id)
+            except KeyError:
+                return False  # A retry after retention has nothing to finalize.
+            if (
+                not _belongs_to(run, thread)
+                or thread.active_run_id not in (None, run.id)
+                or await generations.latest_run_id(tx, thread) != run.id
+            ):
+                return False
+            if run.status == RunStatus.CANCELLED:
+                # The public API can commit cancellation before the workflow
+                # observes it. Only the workflow schedules the notification.
+                payload = replace(payload, outcome=RunOutcome.CANCELLED.value)
+            elif run.status not in (RunStatus.ACTIVE, status):
+                return False  # An earlier terminal outcome won.
+            if run.status == RunStatus.ACTIVE:
+                if status in (RunStatus.CANCELLED, RunStatus.FAILED):
+                    await repair_calls(
+                        tx,
+                        thread,
+                        await tx.tool_calls.get_by_run(run.id),
+                        cancelled=status == RunStatus.CANCELLED,
+                        reason=payload.stop_reason,
+                    )
+                await tx.runs.finish(run.id, status, stop_reason=payload.stop_reason)
+            else:
+                payload = replace(payload, stop_reason=run.stop_reason)
+            if thread.active_run_id == run.id:
+                thread.active_run_id = None
+                thread.status = _thread_status(payload.outcome)
+                await tx.threads.update(thread)
 
         if self.context.run_completion_handler is not None:
             return True
@@ -983,6 +1086,19 @@ class RunActivities:
         message landing in the workflow task that stops the thread fails that task, which
         would run a local activity, and so the handler, again.
         """
+        # A retried finalization can carry an obsolete explanation. Publish
+        # the first committed reason for this run.
+        try:
+            run = await self.context.stores.runs.get(payload.run_id)
+        except KeyError:
+            return
+        if (run.agent_id, run.thread_id) != (payload.agent_id, payload.thread_id):
+            return
+        if run.status == RunStatus.CANCELLED:
+            payload = replace(payload, outcome=RunOutcome.CANCELLED.value)
+        elif run.status != _run_status(payload.outcome):
+            return
+        payload = replace(payload, stop_reason=run.stop_reason)
         # Deliverables are read back from the run's tool calls, so a retried
         # notification reports the same list.
         artifacts: list[dict[str, object]] = []
@@ -1229,10 +1345,11 @@ def _stale_turn(payload: RunTurnInput) -> TurnResult:
 
 def _run_status(outcome: str) -> RunStatus:
     return {
+        RunOutcome.COMPLETED.value: RunStatus.IDLE,
         RunOutcome.EXHAUSTED.value: RunStatus.EXHAUSTED,
         RunOutcome.FAILED.value: RunStatus.FAILED,
         RunOutcome.CANCELLED.value: RunStatus.CANCELLED,
-    }.get(outcome, RunStatus.IDLE)
+    }[outcome]
 
 
 def _thread_status(outcome: str) -> ThreadStatus:

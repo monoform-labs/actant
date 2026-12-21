@@ -53,6 +53,10 @@ class RunStore(Protocol):
 
     async def get(self, run_id: str) -> AgentRun: ...
 
+    async def latest_id(self, agent_id: str, thread_id: str) -> str | None:
+        """The newest retained run ID, including a run that has already closed."""
+        ...
+
     async def update(self, run: AgentRun) -> None: ...
 
     async def finish(

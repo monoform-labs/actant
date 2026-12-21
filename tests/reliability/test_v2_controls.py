@@ -6,6 +6,7 @@ from actant.llm.providers.fake import FakeLLM
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.types import (
     CompactionConfig,
+    FinalizeRunInput,
     InboundMessage,
     RunTurnInput,
     StartRunInput,
@@ -43,6 +44,25 @@ async def test_gate_decision_survives_a_changed_gate(stores):
     assert tags == ["a", "b"] and not model.calls
     assert first.stop_reason == second.stop_reason == saved == "daily limit"
     assert len(calls) == 1
+
+
+async def test_failed_finalization_redelivered_with_different_reason(stores):
+    delivered = []
+
+    async def notify(c):
+        delivered.append((c.outcome, c.stop_reason))
+
+    acts = RunActivities(context(stores, run_completion_handler=notify))
+    await acts.start_run(StartRunInput("a", "t", "run", 5))
+    failure = FinalizeRunInput("a", "t", "run", "failed", 0, "first")
+    await acts.finalize_run(failure)
+    retry = replace(failure, stop_reason="later")
+    pending = await acts.finalize_run(retry)
+    if pending:
+        await acts.notify_run_completed(retry)
+    row = await stores.runs.get("run")
+    assert row.status.value == "failed" and row.stop_reason == "first"
+    assert delivered == [("failed", "first")]
 
 
 async def test_empty_reason_is_still_a_refusal(stores):

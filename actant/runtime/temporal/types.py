@@ -330,6 +330,8 @@ class StartedRun:
     turn_count: int
     max_turns: int
     error: str | None = None
+    # No run was opened. The workflow must report a delivery failure.
+    conflict: bool = False
 
 
 @dataclass(frozen=True)
@@ -580,12 +582,14 @@ class ApplyThreadCancellationInput:
     Idempotent. Walks open ``tool_calls`` and writes the
     ``session_cancelled`` placeholder so the LLM transcript invariant
     holds. Sets ``thread.status = CANCELLED`` and clears
-    ``active_run_id``. Always called on workflow cancel — even when
-    there's no active run for ``finalize_run`` to handle.
+    ``active_run_id`` if the cancelled run still owns the thread. A
+    replacement run must keep its calls, descendants and sandbox.
     """
 
     agent_id: str
     thread_id: str
+    # Older histories and cancellation before a run starts have no owner.
+    run_id: str | None = None
 
 
 # === Query views ===
