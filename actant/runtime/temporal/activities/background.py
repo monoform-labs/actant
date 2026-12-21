@@ -2,7 +2,6 @@
 
 from dataclasses import asdict, replace
 
-from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from actant.runtime.addresses import delivery_scope
@@ -11,6 +10,7 @@ from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal import generations
 from actant.runtime.temporal.activities import summary_jobs
 from actant.runtime.temporal.activities.decisions import fingerprint
+from actant.runtime.temporal.binding import bound_activity
 from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.temporal.types import (
     ActivityName,
@@ -22,15 +22,13 @@ from actant.runtime.types.threads import RunStatus, ThreadStatus
 
 
 def _child(owner: generations.Generation) -> bool:
+    info = bound_activity()
     if owner.workflow_id is None:
         if owner.scope or owner.execution_id:
             return False
-        return not activity.in_activity() or activity.info().activity_type not in frozenset(
-            ActivityName
-        )
-    if not activity.in_activity():
+        return info is None or info.activity_type not in frozenset(ActivityName)
+    if info is None:
         return False
-    info = activity.info()
     return (
         info.workflow_id == f"{owner.workflow_id}-summary"
         and info.workflow_type == "ContextSummaryWorkflow"

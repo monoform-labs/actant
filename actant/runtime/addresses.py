@@ -3,7 +3,7 @@
 import json
 from hashlib import sha256
 
-from temporalio import activity
+from actant.runtime.temporal.binding import bound_activity
 
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.generations import current
@@ -15,9 +15,9 @@ def delivery_scope(namespace: str, task_queue: str) -> str:
 
 
 def receiving_route() -> tuple[str, str | None] | None:
-    if not activity.in_activity():
+    info = bound_activity()
+    if info is None:
         return None
-    info = activity.info()
     return delivery_scope(info.namespace, info.task_queue), info.workflow_id
 
 

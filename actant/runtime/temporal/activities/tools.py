@@ -17,6 +17,7 @@ from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import offered
+from actant.runtime.temporal.binding import attempt, bound_activity, retried_host
 from actant.runtime.temporal.types import (
     ActivityName,
     AdmitDecision,
@@ -123,6 +124,8 @@ class ToolActivities:
         tool = agent.allowed_tool(record.name)
         if tool is None:
             raise ValueError(f"Tool {record.name} not found")
+        if retried_host() and getattr(tool, "retry_safe", False) is not True:
+            raise ValueError("a retried hosting activity requires a retry_safe tool")
         return agent, tool
 
     async def _classify(
@@ -227,7 +230,7 @@ class ToolActivities:
             self.context.stores,
             record,
             expected=record.status,
-            attempt=activity.info().attempt if activity.in_activity() else 1,
+            attempt=attempt(),
             retry_safe=retry_safe,
             interrupted=TOOL_INTERRUPTED,
             decision_id=decision_id,
@@ -246,7 +249,7 @@ class ToolActivities:
                 return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
             if current.status in _TERMINAL:
                 return _outcome_from_record(current)
-            if not activity.in_activity():
+            if bound_activity() is None:
                 return ExecuteOutcome(record.id, ExecuteStatus.PENDING)
             async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
                 if not await effects.lookup(tx, record.id) or not await effects.writable(

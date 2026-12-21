@@ -6,7 +6,7 @@ import time
 from dataclasses import dataclass, replace
 
 from pydantic import TypeAdapter
-from temporalio import activity
+from actant.runtime.temporal.binding import bound_activity
 
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
@@ -64,7 +64,7 @@ async def acquire(
     number = previous.number + 1 if previous is not None else 1
     if previous is None and await tx.receipts.get("legacy", "cancelled"):
         number += 1
-    info = activity.info() if activity.in_activity() else None
+    info = bound_activity()
     owner = Generation(
         number,
         run_id,

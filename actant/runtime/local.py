@@ -21,15 +21,25 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from collections.abc import Awaitable, Iterable
 from dataclasses import replace
+from typing import TypeVar
+
 import actant.runtime.resources as resources
+import actant.runtime.stops as stops
+from actant.runtime.completion import RunCompletion
 from actant.runtime.interfaces.receipts import Due
+from actant.runtime.notifications import verified_completion
+from actant.runtime.temporal.generations import generation
+from actant.runtime.temporal.ownership import owns_execution, worker_owns_run
 
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.activities.tools import ToolActivities
+from actant.runtime.temporal.binding import local_driver
 from actant.runtime.temporal.types import (
     AdmitDecision,
     AdmitInput,
+    ApplyThreadCancellationInput,
     CompactContextInput,
     CompactionConfig,
     ContextSummary,
@@ -44,15 +54,28 @@ from actant.runtime.temporal.types import (
     ToolGroupInput,
     TurnResult,
 )
-from actant.runtime.types.threads import RunStatus
 
 __all__ = ["LocalRun", "LocalThreadRuntime"]
 
 logger = logging.getLogger(__name__)
 
 
+_T = TypeVar("_T")
+
+
+async def _drain(activities: Iterable[Awaitable[_T]]) -> list[_T]:
+    """A failed sibling must not race group repair or its provider's cleanup."""
+    results = await asyncio.gather(*activities, return_exceptions=True)
+    completed = []
+    for result in results:
+        if isinstance(result, BaseException):
+            raise result
+        completed.append(result)
+    return completed
+
+
 class LocalRun:
-    """One run's outcome and why it ended."""
+    """One run's outcome, stop reason and last committed thread turn count."""
 
     def __init__(self, outcome: RunOutcome, turn_count: int, stop_reason: str | None) -> None:
         self.outcome = outcome
@@ -67,7 +90,12 @@ class LocalRun:
 
 
 class LocalThreadRuntime:
-    """The workflow's turn loop, in this process."""
+    """The workflow's turn loop, in this process.
+
+    When called inside a Temporal activity, each local run still has a fresh
+    identity. A retry of that hosting activity can only use `retry_safe` tools.
+    Its earlier delivery may have finished the same operation in another run.
+    """
 
     def __init__(self, context) -> None:
         self._runs = RunActivities(context)
@@ -79,14 +107,16 @@ class LocalThreadRuntime:
 
     async def retry_completion(self, agent_id: str, thread_id: str, run_id: str) -> bool:
         """Redeliver an unacknowledged local callback after its run has closed."""
-        return await self._runs.deliver_completion(agent_id, thread_id, run_id, scope="")
+        with local_driver():
+            return await self._runs.deliver_completion(agent_id, thread_id, run_id, scope="")
 
     async def retry_release(self, agent_id: str, thread_id: str, run_id: str) -> bool:
         """Retry only a release requested by an interrupted local run."""
         ctx = self._runs.context
-        return await resources.retire(
-            ctx.stores, ctx.sandboxes, Due(agent_id, thread_id, run_id), scope=""
-        )
+        with local_driver():
+            return await resources.retire(
+                ctx.stores, ctx.sandboxes, Due(agent_id, thread_id, run_id), scope=""
+            )
 
     async def run(
         self,
@@ -95,48 +125,113 @@ class LocalThreadRuntime:
     ) -> LocalRun:
         """Turns until the agent stops, its budget runs out, or a terminal tool ends it."""
 
+        with local_driver():
+            return await self._drive(payload, messages)
+
+    async def _drive(
+        self, payload: ThreadInput, messages: list[InboundMessage] | None
+    ) -> LocalRun:
         key = self._key(payload)
         run_id = uuid.uuid4().hex
         try:
             return await self._run(payload, messages, run_id)
         except asyncio.CancelledError:
             try:
-                await asyncio.shield(self._cancel_run(payload, run_id))
-            except Exception:
-                # Keep cancellation visible even if a host's notification fails.
-                logger.exception("actant.local.cancellation_failed run=%s", run_id)
+                await self._cancel_run(self._key(payload), run_id)
+            except Exception as error:
+                # Preserve cancellation without logging an application payload.
+                logger.warning(
+                    "actant.local.cancellation_failed run=%s error=%s",
+                    run_id,
+                    type(error).__name__,
+                )
             raise
         finally:
             # A completion callback can already be running the successor.
             if self._running.get(key) == run_id:
                 del self._running[key]
 
-    async def _cancel_run(self, payload: ThreadInput, run_id: str) -> None:
-        """A cancelled task has no workflow finalizer to release its owner."""
+    async def _cancel_run(self, key: tuple[str, str], run_id: str) -> None:
+        """Join the durable close and release even during repeated shutdown."""
+        task = asyncio.create_task(self._close_cancelled(key, run_id))
+        interrupted = None
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError as error:
+                interrupted = error
+        # Host delivery remains interruptible. A cancelled claim is retryable.
+        if event := task.result():
+            await self._cancel_descendants(event)
+            await self._deliver(event)
+        if interrupted:
+            raise interrupted
+
+    async def _deliver(self, event: RunCompletion) -> None:
+        if self._runs.context.run_completion_handler is None:
+            await self._runs.observe_completion(event)
+        else:
+            await self.retry_completion(event.agent_id, event.thread_id, event.run_id)
+
+    async def _cancel_descendants(self, event: RunCompletion) -> None:
+        """Only a target-aware hook can acknowledge the cancelled owner's subtree."""
+        ctx = self._runs.context
+        if ctx.cancel_descendants is None:
+            return
+        target = ApplyThreadCancellationInput(event.agent_id, event.thread_id, event.run_id)
         try:
-            run = await self._runs.context.stores.runs.get(run_id)
-        except KeyError:
-            return  # Interrupted before start_run committed.
-        if run.status != RunStatus.ACTIVE:
-            return  # Completion or its handler already owns the terminal result.
-        key = self._key(payload)
+            done = await ctx.cancel_descendants(target)
+        except Exception as error:
+            logger.warning(
+                "actant.local.descendants_failed run=%s error=%s",
+                event.run_id,
+                type(error).__name__,
+            )
+            done = False
+        async with ctx.stores.thread_transaction(event.agent_id, event.thread_id) as tx:
+            await stops.acknowledge(tx, event.run_id, descendants=done is True)
+
+    async def _close_cancelled(self, key: tuple[str, str], run_id: str) -> RunCompletion | None:
+        """A cancelled task has no workflow finalizer to release its owner."""
+        agent, thread = key
+        stores = self._runs.context.stores
+        async with stores.thread_transaction(agent, thread) as tx:
+            owner = await generation(tx, run_id)
+            if owner is None or not owns_execution(owner):
+                return None  # start_run never committed here.
+            row = await tx.receipts.get("completion", run_id)
+            if row is None:
+                subject = await tx.threads.get(agent, thread)
+                if subject.active_run_id != run_id or not await worker_owns_run(tx, run_id):
+                    return None
+            elif await tx.receipts.get("worker_cleanup", run_id):
+                return None  # Interrupted after cleanup, e.g. inside delivery.
+        if row is None:
+            await self._runs.close_run(
+                FinalizeRunInput(
+                    agent, thread, run_id, RunOutcome.CANCELLED.value, owner.started.turn_count
+                ),
+                emit=False,
+            )
+        async with stores.thread_transaction(agent, thread) as tx:
+            row = await tx.receipts.get("completion", run_id)
+            event = verified_completion(tx, row, owner) if row else None
+            if row is None or event is None or event.outcome != RunOutcome.CANCELLED:
+                return None  # Success or failure won the race.
+
         summary = self._summarizing.pop(key, None) if self._running.get(key) == run_id else None
         if summary is not None:
             summary.cancel()
-        try:
-            await self._finalize_run(
-                FinalizeRunInput(
-                    payload.agent_id,
-                    payload.thread_id,
-                    run_id,
-                    RunOutcome.CANCELLED.value,
-                    run.turn_count,
-                )
-            )
-        finally:
-            if summary is not None:
-                await asyncio.gather(summary, return_exceptions=True)
-            await self.retry_release(payload.agent_id, payload.thread_id, run_id)
+            await asyncio.gather(summary, return_exceptions=True)
+        async with stores.thread_transaction(agent, thread) as tx:
+            if owner != await generation(tx, run_id):
+                return None
+            released = await resources.reached_cleanup(tx, run_id)
+            if released:
+                await stops.acknowledge(tx, run_id, cleanup=True)
+        if not released:
+            await self.retry_release(agent, thread, run_id)
+        return event
 
     async def _run(
         self, payload: ThreadInput, messages: list[InboundMessage] | None, run_id: str
@@ -159,7 +254,7 @@ class LocalThreadRuntime:
         # This map only routes this process's background summaries.
         self._running[self._key(payload)] = run_id
         if started.error is not None:  # an invalid definition: a terminal run, not a loop
-            await self._finalize_run(
+            return await self._finalize_run(
                 FinalizeRunInput(
                     agent_id=payload.agent_id,
                     thread_id=payload.thread_id,
@@ -169,7 +264,6 @@ class LocalThreadRuntime:
                     stop_reason=started.error,
                 )
             )
-            return LocalRun(RunOutcome.FAILED, started.turn_count, started.error)
         turns_remaining = started.max_turns
         turn_count = started.turn_count
         new_messages = list(messages or [])
@@ -178,13 +272,12 @@ class LocalThreadRuntime:
         outcome = RunOutcome.EXHAUSTED
 
         while turns_remaining > 0:
-            turn_count += 1
             turn_input = RunTurnInput(
                 agent_id=payload.agent_id,
                 thread_id=payload.thread_id,
                 run_id=run_id,
                 turn_id=uuid.uuid4().hex,
-                turn_index=turn_count,
+                turn_index=turn_count + 1,
                 new_messages=new_messages,
                 text_only_turns=text_only_turns,
                 run_turn_index=started.max_turns - turns_remaining + 1,
@@ -208,7 +301,7 @@ class LocalThreadRuntime:
                             thread_id=payload.thread_id,
                             run_id=run_id,
                             turn_id=turn_input.turn_id,
-                            turn_index=turn_count,
+                            turn_index=turn_input.turn_index,
                             trigger=turn.compaction,
                             config=payload.context_compaction or CompactionConfig(),
                         )
@@ -227,12 +320,12 @@ class LocalThreadRuntime:
 
             new_messages = []
             if turn.cancelled:
-                await self._cancel_run(payload, run_id)
-                return LocalRun(RunOutcome.CANCELLED, turn_count - 1, None)
+                await self._cancel_run(self._key(payload), run_id)
+                return LocalRun(RunOutcome.CANCELLED, turn_count, None)
             if turn.held:
-                turn_count -= 1
                 stop_reason, outcome = turn.stop_reason, RunOutcome.EXHAUSTED
                 break
+            turn_count = turn.turn_index
             turns_remaining -= 1
             if turn.summarize is not None and self._key(payload) not in self._summarizing:
                 self._summarizing[self._key(payload)] = asyncio.create_task(
@@ -270,7 +363,7 @@ class LocalThreadRuntime:
                 outcome = RunOutcome.COMPLETED
                 break
 
-        await self._finalize_run(
+        result = await self._finalize_run(
             FinalizeRunInput(
                 agent_id=payload.agent_id,
                 thread_id=payload.thread_id,
@@ -286,15 +379,29 @@ class LocalThreadRuntime:
             and (summary := await self._ready_summary(payload)) is not None
         ):
             await self._store(payload, run_id, summary)
-        return LocalRun(outcome, turn_count, stop_reason)
+        return result
 
     @staticmethod
     def _key(payload: ThreadInput) -> tuple[str, str]:
         return payload.agent_id, payload.thread_id
 
-    async def _finalize_run(self, finalized: FinalizeRunInput) -> None:
-        if await self._runs.finalize_run(finalized):
-            await self._runs.notify_run_completed(finalized)
+    async def _finalize_run(self, finalized: FinalizeRunInput) -> LocalRun:
+        """Cancellation may have closed this run before the model returned."""
+        await self._runs.close_run(finalized, emit=False)
+        agent, thread, run_id = finalized.agent_id, finalized.thread_id, finalized.run_id
+        async with self._runs.context.stores.thread_transaction(agent, thread) as tx:
+            owner = await generation(tx, run_id)
+            row = await tx.receipts.get("completion", run_id)
+            event = verified_completion(tx, row, owner) if row else None
+            if owner is None or not owns_execution(owner) or event is None or row is None:
+                raise RuntimeError("no verified completion for the local run")
+            charge = await tx.receipts.get("budget", run_id)
+            turn_count = owner.started.turn_count + (charge.position if charge else 0)
+        if event.outcome == RunOutcome.CANCELLED:
+            await self._cancel_run((agent, thread), run_id)
+        else:
+            await self._deliver(event)
+        return LocalRun(RunOutcome(event.outcome), turn_count, event.stop_reason)
 
     async def _ready_summary(self, payload: ThreadInput) -> ContextSummary | None:
         task = self._summarizing.get(self._key(payload))
@@ -304,39 +411,60 @@ class LocalThreadRuntime:
 
     async def _take_summary(self, payload: ThreadInput) -> ContextSummary | None:
         task = self._summarizing.pop(self._key(payload), None)
-        return None if task is None else await task
+        if task is None:
+            return None
+        try:
+            return await task
+        except asyncio.CancelledError:
+            parent = asyncio.current_task()
+            if parent is None or parent.cancelling():
+                raise
+            # Only this optional task was cancelled, possibly before this run.
+            return None
 
     async def _summarize(
         self, payload: ThreadInput, compact: CompactContextInput
     ) -> ContextSummary | None:
         """The background summary, beside the turns. Taken at the next turn boundary;
         stored here when the thread has no run open by then, so no run waits on it."""
+        key = self._key(payload)
         try:
             summary = await self._runs.summarize_context(compact)
-        except Exception as error:  # a failed summary changed nothing; the hard limit compacts
-            logger.warning(
-                "actant.compaction.background_failed thread=%s error=%s: %s",
-                payload.thread_id,
-                type(error).__name__,
-                error,
-            )
+        except Exception as error:
+            self._summary_failed(payload, error)
             return None
-        key = self._key(payload)
-        if key not in self._running and self._summarizing.get(key) is asyncio.current_task():
-            del self._summarizing[key]
+        finally:
+            idle = (
+                key not in self._running and self._summarizing.get(key) is asyncio.current_task()
+            )
+            if idle:
+                del self._summarizing[key]
+        if idle:
             await self._store(payload, compact.run_id, summary)
         return summary
 
-    async def _store(self, payload: ThreadInput, run_id: str, summary: ContextSummary) -> None:
-        await self._runs.store_summary(
-            StoreSummaryInput(
-                agent_id=payload.agent_id,
-                thread_id=payload.thread_id,
-                run_id=run_id,
-                summary=summary,
-                config=payload.context_compaction or CompactionConfig(),
-            )
+    @staticmethod
+    def _summary_failed(payload: ThreadInput, error: Exception) -> None:
+        logger.warning(
+            "actant.compaction.background_failed thread=%s error=%s",
+            payload.thread_id,
+            type(error.__cause__ or error).__name__,
         )
+
+    async def _store(self, payload: ThreadInput, run_id: str, summary: ContextSummary) -> None:
+        """The hard limit can compact again if this optional write fails."""
+        try:
+            await self._runs.store_summary(
+                StoreSummaryInput(
+                    agent_id=payload.agent_id,
+                    thread_id=payload.thread_id,
+                    run_id=run_id,
+                    summary=summary,
+                    config=payload.context_compaction or CompactionConfig(),
+                )
+            )
+        except Exception as error:
+            self._summary_failed(payload, error)
 
     async def _run_tool_group(self, payload: ThreadInput, turn: TurnResult) -> bool:
         """Admit every call, run what may run, then finalize the group once.
@@ -347,19 +475,17 @@ class LocalThreadRuntime:
 
         run_id = turn.tool_calls[0].run_id
 
-        admits = await asyncio.gather(
-            *(
-                self._tools.admit_tool(
-                    AdmitInput(
-                        agent_id=payload.agent_id,
-                        thread_id=payload.thread_id,
-                        run_id=run_id,
-                        tool_call_id=spec.id,
-                        allow_wait=False,
-                    )
+        admits = await _drain(
+            self._tools.admit_tool(
+                AdmitInput(
+                    agent_id=payload.agent_id,
+                    thread_id=payload.thread_id,
+                    run_id=run_id,
+                    tool_call_id=spec.id,
+                    allow_wait=False,
                 )
-                for spec in turn.tool_calls
             )
+            for spec in turn.tool_calls
         )
         decisions = {a.tool_call_id: a.decision for a in admits}
 
@@ -376,13 +502,7 @@ class LocalThreadRuntime:
             for spec in turn.tool_calls
             if decisions.get(spec.id) == AdmitDecision.EXECUTE.value
         ]
-        # gather, not as_completed: every sibling drains before finalize, as the workflow
-        # does, so a failure never races a late tool's write.
-        outcomes = await asyncio.gather(*running, return_exceptions=True)
-        failure = next((o for o in outcomes if isinstance(o, BaseException)), None)
-        terminal = any(getattr(o, "terminal", False) for o in outcomes)
-        if failure is not None:
-            raise failure
-
+        outcomes = await _drain(running)
+        terminal = any(outcome.terminal for outcome in outcomes)
         await self._tools.finalize_tool_group(ToolGroupInput.for_turn(payload, turn))
         return terminal

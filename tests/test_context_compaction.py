@@ -848,7 +848,8 @@ async def test_a_failed_background_summary_is_logged_and_changes_nothing(
     assert await s.compactions() == []
     [record] = [r for r in caplog.records if "background_failed" in r.getMessage()]
     assert f"thread={_THREAD}" in record.getMessage()
-    assert "summarizer down" in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    assert "summarizer down" not in record.getMessage()
 
 
 # === on an app's own prompt ===

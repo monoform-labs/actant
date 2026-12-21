@@ -11,6 +11,7 @@ from temporalio.service import RPCError, RPCStatusCode
 from actant.runtime.addresses import delivery_scope
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.generations import Generation, current, generation
+from actant.runtime.temporal.binding import bound_activity
 from actant.runtime.temporal.types import ActivityName
 
 _WORKER_ACTIVITIES = frozenset(ActivityName)
@@ -65,9 +66,9 @@ def closed_execution(description: WorkflowExecutionDescription, owner: Generatio
 
 def owns_execution(owner: Generation) -> bool:
     """A start or inbox replay belongs to the original execution on its own route."""
-    if not activity.in_activity():
+    info = bound_activity()
+    if info is None:
         return owner.workflow_id is None and owner.execution_id is None and not owner.scope
-    info = activity.info()
     return (
         bool(owner.workflow_id and owner.execution_id)
         and (info.workflow_id, info.workflow_run_id) == (owner.workflow_id, owner.execution_id)
@@ -86,11 +87,11 @@ async def worker_owns_run(tx: LockedThread, run_id: str) -> bool:
         return False
     if owns_execution(owner):
         return True
-    if owner.workflow_id or owner.execution_id or owner.scope or not activity.in_activity():
+    info = bound_activity()
+    if owner.workflow_id or owner.execution_id or owner.scope or info is None:
         return False
     # A local driver may itself run inside an application activity. A
     # scheduled Actant worker cannot take over a local generation.
-    info = activity.info()
     return (
         info.activity_type not in _WORKER_ACTIVITIES
         and info.workflow_type != "AgentThreadWorkflow"
@@ -113,9 +114,9 @@ def execution_id(run_id: str | None) -> str | None:
 async def can_replace(owner: Generation) -> bool:
     """Verify both executions with the server, outside the thread transaction."""
     previous = owner.execution_id
-    if not previous or not activity.in_activity():
+    info = bound_activity()
+    if not previous or info is None:
         return False
-    info = activity.info()
     current = info.workflow_run_id
     if (
         not current

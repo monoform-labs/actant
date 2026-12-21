@@ -56,6 +56,7 @@ import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.ownership import can_replace, owns_execution, worker_owns_run
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.temporal.binding import attempt as activity_attempt, bound_activity
 from actant.runtime.temporal.activities.call_ids import allocate_calls, stored_calls
 from actant.runtime.temporal.activities.decisions import (
     ContextChanged,
@@ -292,7 +293,7 @@ class RunActivities:
             claim_interleaved=True,
             deferred=selected.deferred,
         )
-        info = activity.info() if activity.in_activity() else None
+        info = bound_activity()
         owner = await generations.acquire(
             tx,
             payload.run_id,
@@ -333,7 +334,7 @@ class RunActivities:
                     await self.context.stores.messages.list_for_turn(
                         payload.agent_id, payload.thread_id, payload.turn_id
                     )
-                    if activity.in_activity() and activity.info().attempt > 1
+                    if activity_attempt() > 1
                     else []
                 )
                 attempt = _TurnAttempt()
@@ -1088,7 +1089,7 @@ class RunActivities:
         job = summary_jobs.job_id(foreground) if foreground is not None else None
         # Check signals before any asset or host work. Local idle writers
         # also have to present the proof under the commit lock below.
-        if job is None and (turn_id is not None or activity.in_activity()):
+        if job is None and (turn_id is not None or bound_activity() is not None):
             async with self.context.stores.thread_transaction(agent_id, thread_id) as tx:
                 if not await background.issued(tx, run_id, summary, config):
                     return None
@@ -1275,6 +1276,10 @@ class RunActivities:
     async def finalize_run(self, payload: FinalizeRunInput) -> bool:
         """Close a run and repair cancelled calls. True when a completion handler is still to
         be told, by ``notify_run_completed``; with none, observers are notified here."""
+        return await self.close_run(payload, emit=True)
+
+    async def close_run(self, payload: FinalizeRunInput, *, emit: bool) -> bool:
+        """Commit the terminal state. Local shutdown defers observers until after cleanup."""
         status = _run_status(payload.outcome)
         async with self.context.stores.thread_transaction(
             payload.agent_id, payload.thread_id
@@ -1354,7 +1359,8 @@ class RunActivities:
 
         if self.context.run_completion_handler is not None:
             return event.state == "pending"
-        await self._on_complete(thread, payload)
+        if emit:
+            await self._on_complete(thread, payload)
         return False
 
     @activity.defn(name=ActivityName.NOTIFY_RUN_COMPLETED)
@@ -1385,7 +1391,7 @@ class RunActivities:
         if handler is None:
             return False
         stores = self.context.stores
-        info = activity.info() if activity.in_activity() else None
+        info = bound_activity()
         timeout = info.start_to_close_timeout if info else None
         if delivery_timeout is None:
             delivery_timeout = timeout.total_seconds() if timeout else 600.0
@@ -1431,6 +1437,11 @@ class RunActivities:
             return False
         await self._on_complete(thread, payload)
         return True
+
+    async def observe_completion(self, event: RunCompletion) -> None:
+        """Publish the verified local winner after any required cleanup has completed."""
+        thread = await self.context.stores.threads.get(event.agent_id, event.thread_id)
+        await self._on_complete(thread, event)
 
     async def _on_complete(
         self, thread: AgentThread, payload: FinalizeRunInput | RunCompletion
