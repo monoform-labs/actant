@@ -95,6 +95,9 @@ class ThreadActivities:
             ):
                 return
             owner = await resources.owner_for(tx, payload.run_id) if payload.run_id else None
+            if owner:
+                await resources.reached_cleanup(tx, owner.run_id)
+                await stops.acknowledge(tx, owner.run_id, descendants=descendants)
         released = True
         if thread.sandbox_id is None:
             if owner is not None:

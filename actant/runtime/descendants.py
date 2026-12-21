@@ -32,8 +32,7 @@ class Owner:
 @dataclass(frozen=True)
 class Selection:
     owner: Owner | None = None
-    stop: stops.CancellationReceipt | None = None
-    claimed: bool = False
+    stop: stops.Delivery | None = None
     complete: bool = True
 
 
@@ -163,8 +162,8 @@ async def select_child(
             scope=scope,
             legacy_id=legacy_id,
         )
-        target, claimed = await stops.claim(tx, target.operation_id, scope=scope)
-        return Selection(replace(child, status=ThreadStatus.CANCELLED), target, claimed, complete)
+        _, claimed = await stops.claim(tx, target.operation_id, scope=scope)
+        return Selection(replace(child, status=ThreadStatus.CANCELLED), claimed, complete)
 
 
 async def walk(
@@ -173,7 +172,7 @@ async def walk(
     *,
     scope: str,
     workflow_id: Callable[[str, str], str],
-    cancel: Callable[[stops.CancellationReceipt], Awaitable[None]],
+    cancel: Callable[[stops.Delivery], Awaitable[None]],
     legacy_id: Callable[[str, str], str] | None = None,
 ) -> bool:
     """Visit each identity once. Confirm from the leaves up, including naturally idle parents."""
@@ -212,7 +211,7 @@ async def walk(
             child = selected.owner
             if child is None:
                 continue
-            if selected.stop and selected.claimed:
+            if selected.stop:
                 await cancel(selected.stop)
             async with stores.thread_transaction(*key) as tx:
                 if not await matches(tx, child):

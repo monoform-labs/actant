@@ -258,11 +258,11 @@ class AgentRuntime:
             try:
                 async with asyncio.timeout(20):
                     async with self.stores.thread_transaction(item.agent_id, item.thread_id) as tx:
-                        target, claimed = await stops.claim(
+                        _, claimed = await stops.claim(
                             tx, item.key, scope=self._scope, due_by=before
                         )
                     if claimed:
-                        await self._finish_stop(target)
+                        await self._finish_stop(claimed)
                         count += 1
             except Exception:
                 logger.exception("actant.recovery.stop_failed thread=%s", item.thread_id)
@@ -716,14 +716,24 @@ class AgentRuntime:
                 scope=self._scope,
             )
             target, claimed = await stops.claim(tx, target.operation_id, scope=self._scope)
-        return await self._finish_stop(target) if claimed else target
+        return await self._finish_stop(claimed) if claimed else target
 
-    async def _finish_stop(self, target: CancellationReceipt) -> CancellationReceipt:
+    async def _finish_stop(self, delivery: stops.Delivery) -> CancellationReceipt:
+        target = delivery.target
         agent_id, thread_id = target.agent_id, target.thread_id
-        result, closed = await deliver(self.stores, self.client, target)
+        result, closed = await deliver(self.stores, self.client, delivery)
         if result.acknowledged and not result.terminal:
             async with self.stores.thread_transaction(agent_id, thread_id) as tx:
                 matched = await stops.owns(tx, result)
+                if (
+                    not matched
+                    and closed
+                    and result.run_id
+                    and await stops.needs_close_proof(tx, result)
+                ):
+                    released = await resources.reached_cleanup(tx, result.run_id)
+                    await stops.acknowledge(tx, result.run_id, cleanup=released)
+                    return await stops.lookup(tx, result.operation_id) or result
             if matched:
                 owner = ApplyThreadCancellationInput(agent_id, thread_id, result.run_id)
                 complete = await self._cancel_descendants(owner)
@@ -747,8 +757,8 @@ class AgentRuntime:
             cancel=self._stop_child,
         )
 
-    async def _stop_child(self, target: CancellationReceipt) -> None:
-        result, closed = await deliver(self.stores, self.client, target)
+    async def _stop_child(self, delivery: stops.Delivery) -> None:
+        result, closed = await deliver(self.stores, self.client, delivery)
         if closed and result.acknowledged and not result.terminal:
             await ThreadActivities(self._context).release_resources(
                 ApplyThreadCancellationInput(result.agent_id, result.thread_id, result.run_id),

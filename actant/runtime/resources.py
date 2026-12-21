@@ -16,6 +16,7 @@ from actant.infra.sandbox.store import SandboxRecord, spec_to_json
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.interfaces.receipts import Due, Receipt
 import actant.runtime.temporal.generations as generations
+import actant.runtime.stops as stops
 from actant.runtime.types.threads import ThreadStatus
 
 
@@ -187,24 +188,48 @@ async def release(
 RETRY_AFTER = 30.0
 
 
+def _witness(owner: generations.Generation) -> Receipt:
+    return Receipt(
+        "worker_cleanup",
+        owner.run_id,
+        {"workflow": owner.workflow_id, "execution": owner.execution_id},
+        position=owner.number,
+        scope=owner.scope,
+    )
+
+
+async def reached_cleanup(tx: LockedThread, run_id: str) -> bool:
+    """Record worker cleanup or proven closure and check for an earlier provider release."""
+    owner = await generations.generation(tx, run_id)
+    if owner is None or owner.run_id != run_id:
+        return False
+    await tx.receipts.put(_witness(owner))
+    row = await tx.receipts.get("retirement", run_id)
+    return (
+        row is not None
+        and row.state in ("released", "external")
+        and (row.scope, row.position) == (owner.scope, owner.number)
+    )
+
+
 async def request_release(tx: LockedThread, run_id: str) -> None:
     """Persist the retirement obligation with cancellation, including before a crash."""
     owner = await generations.generation(tx, run_id)
     if owner is None or await tx.receipts.get("retirement", run_id):
         return
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
-    if thread.sandbox_id is None:
-        await tx.receipts.put(
-            Receipt(
-                "retirement",
-                run_id,
-                {},
-                state="pending",
-                scope=owner.scope,
-                position=owner.number,
-                ready_at=time.time() + RETRY_AFTER,
-            )
+    external = thread.sandbox_id is not None
+    await tx.receipts.put(
+        Receipt(
+            "retirement",
+            run_id,
+            {},
+            state="external" if external else "pending",
+            scope=owner.scope,
+            position=owner.number,
+            ready_at=None if external else time.time() + RETRY_AFTER,
         )
+    )
 
 
 async def retire(
@@ -221,13 +246,20 @@ async def retire(
         row = await tx.receipts.get("retirement", run_id)
         if row is None or (scope is not None and row.scope != scope):
             return False
-        if row.state == "released":
+        subject = await generations.generation(tx, run_id)
+        if not subject or (subject.run_id, subject.number, subject.scope) != (
+            run_id,
+            row.position,
+            row.scope,
+        ):
+            return False
+        if row.state in ("released", "external"):
             return due_by is None
         if due_by is not None and (row.ready_at is None or row.ready_at > due_by):
             return False
-        owner = await owner_for(tx, run_id)
-        if not owner or owner.generation != row.position:
+        if row.state not in ("pending", "releasing"):
             return False
+        owner = Owner(agent, thread_id, run_id, subject.number)
         if registry is not None and not isinstance(registry, SandboxRegistry):
             thread = await tx.threads.get(agent, thread_id)
             if thread.active_run_id or await generations.latest_run_id(tx, thread) != run_id:
@@ -240,6 +272,8 @@ async def retire(
     released = await release(stores, registry, thread_id, owner)
     async with stores.thread_transaction(agent, thread_id) as tx:
         current = await tx.receipts.get("retirement", run_id)
+        if subject != await generations.generation(tx, run_id):
+            return False
         if current is None or current != claim:
             return bool(current and current.state == "released")
         await tx.receipts.put(
@@ -249,4 +283,8 @@ async def retire(
                 ready_at=None if released else time.time() + RETRY_AFTER,
             )
         )
+        if released and await tx.receipts.get("worker_cleanup", run_id) == _witness(subject):
+            # Recovery can finish on a fresh process after a successor has started.
+            # Provider release alone cannot attest that the worker stopped.
+            await stops.acknowledge(tx, run_id, cleanup=True)
     return released

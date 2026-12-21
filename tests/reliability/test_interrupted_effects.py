@@ -48,7 +48,7 @@ async def interrupted(stores):
             current = await stops.lookup(tx, "stop")
             assert current and current.state == stops.CancellationState.UNRESOLVED
             assert current.unresolved_calls == ("call",)
-            assert (await stops.claim(tx, "stop", scope="")) == (current, False)
+            assert (await stops.claim(tx, "stop", scope="")) == (current, None)
         saved = await stores.tool_calls.get("call")
     finally:
         release.set()

@@ -6,6 +6,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
+from uuid import uuid4
 
 from pydantic import TypeAdapter
 
@@ -14,7 +15,7 @@ import actant.runtime.effects as effects
 from actant.runtime.admission import SubmissionState
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
-from actant.runtime.notifications import claim_delivery, publish_claim, read_completion
+from actant.runtime.notifications import claim_delivery, publish_claim, verified_completion
 import actant.runtime.temporal.generations as generations
 from actant.runtime.types.threads import ThreadStatus
 
@@ -94,7 +95,11 @@ async def save(
     )
     if stop.state == CancellationState.CONFIRMED:
         if stop.run_id and await owns(tx, stop):
-            await _verdict(tx, stop.operation_id, stop.run_id)
+            verdict = await tx.receipts.get("verdict", "cancelled")
+            # A later withdrawal can become authoritative without starting
+            # a new generation. Its proof must survive this late callback.
+            if verdict is None or verdict.data.get("owner") != stop.run_id:
+                await _verdict(tx, stop.operation_id, stop.run_id)
         if await tx.receipts.get(CANCELLATION_NOTICE, stop.operation_id) is None:
             await tx.receipts.put(
                 Receipt(
@@ -257,38 +262,74 @@ async def select(
     )
 
 
+def _describes(owner: generations.Generation | None, stop: CancellationReceipt) -> bool:
+    if owner is None:
+        return stop.generation is None
+    return (
+        (owner.run_id, owner.number, owner.execution_id)
+        == (stop.run_id, stop.generation, stop.execution_id)
+        and (not owner.scope or owner.scope == stop.scope)
+        and (not owner.workflow_id or owner.workflow_id == stop.workflow_id)
+    )
+
+
+async def _outcome(tx: LockedThread, stop: CancellationReceipt) -> str | None:
+    if not stop.run_id:
+        return None
+    owner = await generations.generation(tx, stop.run_id)
+    if not _describes(owner, stop):
+        return None
+    row = await tx.receipts.get("completion", stop.run_id)
+    event = verified_completion(tx, row, owner) if row else None
+    return event.outcome if event else None
+
+
 async def owns(tx: LockedThread, stop: CancellationReceipt) -> bool:
     """Compare the persisted owner even after ordinary close or projection retention."""
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
     owner = await generations.current(tx)
-    if owner and (
-        owner != await generations.generation(tx, owner.run_id)
-        or owner.execution_id != stop.execution_id
-        or owner.scope
-        and owner.scope != stop.scope
-        or owner.workflow_id
-        and owner.workflow_id != stop.workflow_id
-    ):
+    if owner and owner != await generations.generation(tx, owner.run_id):
         return False
     return (
-        (owner.number if owner else None) == stop.generation
+        _describes(owner, stop)
         and await generations.latest_run_id(tx, thread) == stop.run_id
         and thread.active_run_id in (None, stop.run_id)
     )
 
 
+@dataclass(frozen=True)
+class Delivery:
+    """A single attempt to deliver a stable cancellation intent."""
+
+    target: CancellationReceipt
+    token: str
+
+    async def check(self, tx: LockedThread) -> tuple[CancellationReceipt, Receipt | None]:
+        row = await tx.receipts.get("stop", self.target.operation_id)
+        if row is None:
+            raise KeyError(self.target.operation_id)
+        current = _decode(tx, row)
+        if row.data.get("inflight") != self.token or self.target != current:
+            return current, None
+        return current, row
+
+
 async def advance(
     tx: LockedThread,
-    stop: CancellationReceipt,
+    delivery: Delivery,
     state: CancellationState,
     *,
     reason: str | None = None,
 ) -> CancellationReceipt:
     """An RPC that returned late cannot undo a worker acknowledgement."""
-    current = await lookup(tx, stop.operation_id)
-    if current is None:
-        raise KeyError(stop.operation_id)
-    if current.terminal or current.acknowledged:
+    current, lease = await delivery.check(tx)
+    if lease is None or current.terminal:
+        return current
+    if current.acknowledged:
+        # This attempt only checked for closure. Failure cannot undo the
+        # accepted cancellation, but the missing proof must remain visible.
+        if state == CancellationState.UNRESOLVED:
+            return await save(tx, replace(current, state=state, reason=reason))
         return current
     return await save(
         tx,
@@ -298,35 +339,62 @@ async def advance(
     )
 
 
+async def needs_close_proof(tx: LockedThread, stop: CancellationReceipt) -> bool:
+    """After handoff an acknowledged stop may still need one read-only server check."""
+    if (
+        not stop.acknowledged
+        or stop.terminal
+        or not stop.descendants_complete
+        or stop.cleanup_complete
+        or not stop.execution_id
+        or not stop.run_id
+        or stop.generation is None
+    ):
+        return False
+    head = await generations.current(tx)
+    return (
+        head is not None
+        and head.run_id != stop.run_id
+        and head.number > stop.generation
+        and await tx.receipts.get("closing", stop.run_id) is not None
+        and await _outcome(tx, stop) is not None
+    )
+
+
 async def claim(
     tx: LockedThread, operation_id: str, *, scope: str, due_by: float | None = None
-) -> tuple[CancellationReceipt, bool]:
+) -> tuple[CancellationReceipt, Delivery | None]:
     """Lease a delivery attempt. Another worker can retry after the lease expires."""
     row = await tx.receipts.get("stop", operation_id)
     if row is None or row.scope != scope:
         raise KeyError(operation_id)
     stop = _decode(tx, row)
     if stop.terminal or (due_by is not None and (row.ready_at is None or row.ready_at > due_by)):
-        return stop, False
+        return stop, None
     if stop.unresolved_calls and stop.cleanup_complete and stop.descendants_complete:
-        return stop, False  # only external evidence can settle this obligation
-    if row.data.get("inflight") and (row.ready_at or 0) > time.time():
-        return stop, False
-    if not stop.run_id or not await owns(tx, stop):
-        event = await tx.receipts.get("completion", stop.run_id) if stop.run_id else None
-        if event is not None and read_completion(event).outcome != "cancelled":
+        return stop, None  # only external evidence can settle this obligation
+    if (row.data.get("inflight") or stop.state == CancellationState.ACCEPTED) and (
+        row.ready_at or 0
+    ) > time.time():
+        return stop, None
+    if not stop.run_id or (not await owns(tx, stop) and not await needs_close_proof(tx, stop)):
+        outcome = await _outcome(tx, stop)
+        if not stop.acknowledged and outcome is not None and outcome != "cancelled":
             stop = replace(
                 stop,
                 state=CancellationState.ALREADY_FINISHED,
-                reason=read_completion(event).outcome,
+                reason=outcome,
             )
         else:
             stop = replace(stop, state=CancellationState.UNRESOLVED, reason="no matching owner")
-        return await save(tx, stop, schedule=False), False
+        return await save(tx, stop, schedule=False), None
+    delivery = Delivery(stop, uuid4().hex)
     await tx.receipts.put(
-        replace(row, data={**row.data, "inflight": True}, ready_at=time.time() + RETRY_AFTER)
+        replace(
+            row, data={**row.data, "inflight": delivery.token}, ready_at=time.time() + RETRY_AFTER
+        )
     )
-    return stop, True
+    return stop, delivery
 
 
 async def acknowledge(
@@ -340,7 +408,7 @@ async def acknowledge(
     if run_id is None:
         return
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
-    if thread.active_run_id is not None or thread.status != ThreadStatus.CANCELLED:
+    if thread.active_run_id == run_id or not await tx.receipts.get("closing", run_id):
         return
     candidates = []
     for state in (
@@ -351,12 +419,19 @@ async def acknowledge(
         candidates.extend(await tx.receipts.ordered("stop", state=state))
     if not candidates:
         return
-    event = await tx.receipts.get("completion", run_id)
-    outcome = read_completion(event).outcome if event else None
+    head = await generations.current(tx)
     unknown = await effects.unresolved(tx, run_id)
     for row in candidates:
         target = _decode(tx, row)
-        if target.run_id != run_id or not await owns(tx, target):
+        if target.run_id != run_id:
+            continue
+        outcome = await _outcome(tx, target)
+        if head and head.run_id != run_id:
+            # An acknowledgement may return after a successor has started.
+            # Historical evidence may settle this stop but grants no live authority.
+            if target.generation is None or target.generation >= head.number or outcome is None:
+                continue
+        elif thread.status != ThreadStatus.CANCELLED or not await owns(tx, target):
             continue
         resolved = replace(
             target,
@@ -399,7 +474,6 @@ async def acknowledge(
 async def refresh_verdicts(tx: LockedThread, run_id: str) -> None:
     """An old stop can settle from its own evidence after a successor has started."""
     unknown = await effects.unresolved(tx, run_id)
-    event = await tx.receipts.get("completion", run_id)
     for status in (CancellationState.ACCEPTED, CancellationState.UNRESOLVED):
         for row in await tx.receipts.ordered("stop", state=status):
             old = _decode(tx, row)
@@ -412,10 +486,9 @@ async def refresh_verdicts(tx: LockedThread, run_id: str) -> None:
                 )
             elif unknown:
                 await save(tx, current, schedule=False)
-            elif event is None:
+            elif (outcome := await _outcome(tx, old)) is None:
                 await save(tx, replace(current, reason="missing completion evidence"))
             else:
-                outcome = read_completion(event).outcome
                 cancelled = outcome == "cancelled"
                 await save(
                     tx,

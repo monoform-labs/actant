@@ -40,14 +40,13 @@ def _status(
     return status
 
 
-async def _pin(
-    stores: RuntimeStores, client: Client, stop: CancellationReceipt
-) -> CancellationReceipt:
+async def _pin(stores: RuntimeStores, client: Client, delivery: stops.Delivery) -> stops.Delivery:
     """For a pre-upgrade projection, a description only locates a candidate."""
+    stop = delivery.target
     if not stop.run_id:
         raise _Unverified("no recorded run to reserve")
     if stop.execution_id:
-        return stop
+        return delivery
     if not stop.active:
         raise _Unverified("no recorded execution for a closed run")
     if stop.generation is not None:
@@ -58,14 +57,11 @@ async def _pin(
     if candidate is None or not candidate.run_id:
         raise _Unverified("cannot verify the legacy owner")
     async with stores.thread_transaction(stop.agent_id, stop.thread_id) as tx:
-        current = await stops.lookup(tx, stop.operation_id)
-        if current is None:
-            raise KeyError(stop.operation_id)
-        if current.execution_id or current.terminal:
-            return current
-        if not await stops.owns(tx, current):
+        current, row = await delivery.check(tx)
+        if row is None or not await stops.owns(tx, current):
             raise _Unverified("owner changed before execution lookup completed")
-        return await stops.save(tx, replace(current, execution_id=candidate.run_id))
+        await tx.receipts.put(replace(row, data={**row.data, "execution_id": candidate.run_id}))
+        return replace(delivery, target=replace(current, execution_id=candidate.run_id))
 
 
 async def _closed(handle: WorkflowHandle, target: CancellationReceipt) -> bool:
@@ -113,15 +109,13 @@ async def _send(handle: WorkflowHandle, target: CancellationReceipt) -> bool:
 
 
 async def deliver(
-    stores: RuntimeStores, client: Client, stop: CancellationReceipt
+    stores: RuntimeStores, client: Client, delivery: stops.Delivery
 ) -> tuple[CancellationReceipt, bool]:
     """Persist delivery progress without holding a database lock across Temporal RPCs."""
-    if stop.terminal:
-        return stop, False
+    stop = delivery.target
     try:
-        stop = await _pin(stores, client, stop)
-        if stop.terminal:
-            return stop, False
+        delivery = await _pin(stores, client, delivery)
+        stop = delivery.target
         handle = client.get_workflow_handle(stop.workflow_id, run_id=stop.execution_id)
         if stop.acknowledged:
             return stop, await _closed(handle, stop)
@@ -130,7 +124,7 @@ async def deliver(
         async with stores.thread_transaction(stop.agent_id, stop.thread_id) as tx:
             result = await stops.advance(
                 tx,
-                stop,
+                delivery,
                 CancellationState.UNRESOLVED,
                 reason=str(error) if isinstance(error, _Unverified) else type(error).__name__,
             )
@@ -142,10 +136,13 @@ async def deliver(
         return result, False
 
     async with stores.thread_transaction(stop.agent_id, stop.thread_id) as tx:
+        current, lease = await delivery.check(tx)
+        if lease is None:
+            return current, False
         if not await stops.owns(tx, stop) or not await cancel_locked(
             tx, expected_run_id=stop.run_id
         ):
             return await stops.advance(
-                tx, stop, CancellationState.UNRESOLVED, reason="owner changed during delivery"
+                tx, delivery, CancellationState.UNRESOLVED, reason="owner changed during delivery"
             ), False
-        return await stops.advance(tx, stop, CancellationState.ACCEPTED), closed
+        return await stops.advance(tx, delivery, CancellationState.ACCEPTED), closed

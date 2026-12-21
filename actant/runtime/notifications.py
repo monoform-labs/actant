@@ -13,7 +13,8 @@ import actant.runtime.admission as admission
 from actant.runtime.completion import RunCompletion
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
-from actant.runtime.temporal.generations import disarm, generation
+from actant.runtime.temporal.generations import Generation, disarm, generation
+from actant.runtime.temporal.types import RunOutcome
 from actant.tools.base import MetadataKey
 
 _COMPLETION = TypeAdapter(RunCompletion)
@@ -22,6 +23,23 @@ RETRY_AFTER = 30.0
 
 def read_completion(row: Receipt) -> RunCompletion:
     return _COMPLETION.validate_python(row.data["event"])
+
+
+def verified_completion(
+    tx: LockedThread, row: Receipt, owner: Generation | None
+) -> RunCompletion | None:
+    """A terminal event proves only the run and generation it was recorded for."""
+    event = read_completion(row)
+    if (
+        row.kind != "completion"
+        or (row.key, tx.agent_id, tx.thread_id) != (event.run_id, event.agent_id, event.thread_id)
+        or row.position != (owner.number if owner else 0)
+        or row.scope != (owner.scope if owner else "")
+        or (owner is not None and owner.run_id != row.key)
+        or event.outcome not in set(RunOutcome)
+    ):
+        return None
+    return event
 
 
 async def record_completion(
