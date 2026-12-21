@@ -95,3 +95,16 @@ async def test_batch_reads_keep_the_transaction_and_exact_scope(stores: RuntimeS
             await asyncio.create_task(read_many(tx.receipts, "link", keys))
     with pytest.raises(RuntimeError, match="transaction"):
         await read_many(tx.receipts, "link", [])
+
+
+async def test_batch_reader_supports_stores_with_only_single_reads():
+    from unittest.mock import call, create_autospec
+
+    from actant.runtime.interfaces.receipts import ReceiptStore, read_many
+
+    store = create_autospec(ReceiptStore, instance=True)
+    saved = Receipt("parent", "two", {"thread_id": "owner"})
+    store.get.side_effect = [None, saved]
+    rows = await read_many(store, "parent", ["missing", "two", "missing"])
+    assert rows == {"two": saved}
+    assert store.get.await_args_list == [call("parent", "missing"), call("parent", "two")]
