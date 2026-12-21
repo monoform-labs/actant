@@ -652,7 +652,13 @@ class AgentRuntime:
         except KeyError:
             return None
         async with self.stores.thread_transaction(agent_id, thread_id) as tx:
-            return await stops.lookup(tx, operation_id)
+            return await stops.routed(
+                tx,
+                operation_id,
+                workflow_id=self._workflow_id(agent_id, thread_id),
+                legacy_id=self._legacy_workflow_id(agent_id, thread_id),
+                scope=self._scope,
+            )
 
     async def stage_thread_stop(
         self, tx: LockedThread, *, operation_id: str
@@ -705,10 +711,25 @@ class AgentRuntime:
             await self.stores.threads.get(agent_id, thread_id)
         except KeyError:
             raise ThreadNotFoundError(thread_id) from None
+        return await self.cancel_known_thread(
+            agent_id,
+            thread_id,
+            operation_id=uuid4().hex if operation_id is None else operation_id,
+            request_id=request_id,
+        )
+
+    async def cancel_known_thread(
+        self, agent_id: str, thread_id: str, *, operation_id: str, request_id: str | None = None
+    ) -> CancellationReceipt:
+        """Select work on an application-owned thread, even before its first submission.
+
+        The caller must establish the thread's existence and authorize control first.
+        An empty selection stays unresolved on retry. No subsequent input is targeted.
+        """
         async with self.stores.thread_transaction(agent_id, thread_id) as tx:
             target = await stops.select(
                 tx,
-                operation_id=uuid4().hex if operation_id is None else operation_id,
+                operation_id=operation_id,
                 request_id=request_id,
                 workflow_id=self._workflow_id(agent_id, thread_id),
                 legacy_id=self._legacy_workflow_id(agent_id, thread_id),

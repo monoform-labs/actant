@@ -186,6 +186,19 @@ def validate_operation(operation_id: str) -> None:
         raise ValueError("a cancellation operation ID must be 1–256 bytes")
 
 
+async def routed(
+    tx: LockedThread, operation_id: str, *, workflow_id: str, legacy_id: str | None, scope: str
+) -> CancellationReceipt | None:
+    """Apply the same address check on a retry and after a lost RPC response."""
+    validate_operation(operation_id)
+    previous = await lookup(tx, operation_id)
+    if previous and (
+        previous.workflow_id not in (workflow_id, legacy_id) or scope != previous.scope
+    ):
+        raise ValueError("cancellation operation reused with a different target")
+    return previous
+
+
 async def select(
     tx: LockedThread,
     *,
@@ -196,20 +209,16 @@ async def select(
     legacy_id: str | None = None,
 ) -> CancellationReceipt:
     """Prefer the active run, then the oldest pending input, then the closed owner."""
-    validate_operation(operation_id)
+    previous = await routed(
+        tx, operation_id, workflow_id=workflow_id, legacy_id=legacy_id, scope=scope
+    )
+    if previous:
+        if request_id != previous.request_id:
+            raise ValueError("cancellation operation reused with a different target")
+        return previous
     stop = CancellationReceipt(
         tx.agent_id, tx.thread_id, operation_id, workflow_id, request_id, scope
     )
-    previous = await lookup(tx, operation_id)
-    if previous:
-        if (
-            request_id != previous.request_id
-            or previous.workflow_id not in (workflow_id, legacy_id)
-            or scope != previous.scope
-        ):
-            raise ValueError("cancellation operation reused with a different target")
-        return previous
-
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
     active = thread.active_run_id is not None
     row = None
