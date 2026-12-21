@@ -15,6 +15,12 @@ runs the same tests in separate Python processes on one Linux runner.
   cache and JUnit report. All share the same source, locked environment
   and verified Temporal executable. Each Temporal server still gets a
   fresh database and a port assigned by the OS.
+- Each PostgreSQL container uses a separate 1 GiB tmpfs limit for data and
+  WAL. This avoids contention on the runner disk during concurrent commits.
+  PostgreSQL still uses its normal transaction and sync settings. Check disk
+  use and CPU in the job log before increasing the number of processes.
+  These databases disappear with their containers. Never use this storage
+  for persistent data.
 - The job rejects a missing, repeated or newly skipped test and checks
   module skips against discovery. Review any legitimate skip change in
   `ALLOWED_SKIPS` alongside the test. Keep service-dependent tests running.
