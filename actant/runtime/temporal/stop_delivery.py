@@ -15,7 +15,7 @@ from temporalio.client import (
 )
 from temporalio.service import RPCError, RPCStatusCode
 
-from actant.runtime import stops
+import actant.runtime.stops as stops
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.interfaces.stores import RuntimeStores
 from actant.runtime.stops import CancellationReceipt, CancellationState
