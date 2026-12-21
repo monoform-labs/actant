@@ -318,6 +318,15 @@ confirm the old allocation has closed, then open with the new spec. Follow
 the same procedure for an image or provider configuration change. Only the
 serializable settings can be compared across workers.
 
+Local keys must be individual directory names directly under the configured
+root. Directory aliases and nested names are rejected. The local provider
+assumes trusted processes and a stable filesystem on one machine.
+A local service host requires POSIX directory locking. Its own provider can
+reach it. Other providers cannot start a second host over that directory.
+Use one provider per local workspace and finish any pending close on the
+provider that launched the host. An exited host needs a new allocation
+before another tool request can use it.
+
 ### Shared workspace recovery
 
 Keep the allocation until every borrower has finished. An owner that might be

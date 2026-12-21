@@ -44,6 +44,11 @@ def _require_spec(record: SandboxRecord, wanted: str | None) -> None:
         raise RuntimeError("close the workspace before changing its specification")
 
 
+def _available(handle: Sandbox) -> bool:
+    check = getattr(type(handle), "cache_valid", None)
+    return check is None or check(handle) is True
+
+
 def _provider_id(handle: Sandbox, expected: str | None = None) -> str:
     provider_id = getattr(handle, "id", None)
     if (
@@ -100,6 +105,16 @@ class _TaggedProvider(Protocol):
     async def open_for_lease(
         self, spec: SandboxSpec, *, sandbox_id: str, lease_id: str
     ) -> Sandbox: ...
+
+
+@runtime_checkable
+class _ValidatingProvider(Protocol):
+    def validate_workspace(self, spec: SandboxSpec, *, sandbox_id: str) -> None: ...
+
+
+def _validate(provider: SandboxProvider, spec: SandboxSpec, key: str) -> None:
+    if isinstance(provider, _ValidatingProvider):
+        provider.validate_workspace(snapshot(spec), sandbox_id=key)
 
 
 @runtime_checkable
@@ -182,7 +197,11 @@ class SandboxRegistry:
     async def _verified(self, sandbox_id: str, wanted: str | None = None) -> BoundSandbox | None:
         """A recent provider check is usable only under the same durable lease."""
         verified = self._live.get(sandbox_id)
-        if verified is not None and time.monotonic() - verified.at < VERIFIED_FOR_S:
+        if (
+            verified is not None
+            and time.monotonic() - verified.at < VERIFIED_FOR_S
+            and _available(verified.sandbox)
+        ):
             current = await self._store.get(sandbox_id)
             if (
                 current is not None
@@ -202,6 +221,7 @@ class SandboxRegistry:
             current is None
             or binding != SandboxBinding.of(current)
             or handle.id != binding.provider_id
+            or not _available(handle)
         ):
             raise RuntimeError("sandbox lease changed during setup")
 
@@ -235,6 +255,7 @@ class SandboxRegistry:
                 verified
                 and verified.record.same_lease(record)
                 and time.monotonic() - verified.at < VERIFIED_FOR_S
+                and _available(verified.sandbox)
             )
             else None
         )
@@ -290,6 +311,7 @@ class SandboxRegistry:
             raise AllocationClaimed("sandbox allocation already claimed")
         try:
             provider = self.provider(reservation.spec.backend)
+            _validate(provider, reservation.spec, reservation.sandbox_id)
             if not await valid():
                 raise RuntimeError("owner closed before allocation")
         except BaseException:
@@ -421,6 +443,7 @@ class SandboxRegistry:
                 spec = record.spec
         assert spec is not None
         provider = self.provider(spec.backend)
+        _validate(provider, spec, sandbox_id)
         reservation = allocations.reserve(sandbox_id, spec, record)
         if not await self._store.exchange(record, reservation):
             winner = await allocations.competing(self._store, record, reservation)
