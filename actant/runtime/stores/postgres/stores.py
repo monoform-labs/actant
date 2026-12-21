@@ -31,6 +31,7 @@ from actant.runtime.stores.postgres.bound import (
 )
 from actant.runtime.session import message_to_parts, tool_result_content, tool_result_payload
 from actant.runtime.stores.postgres.receipts import update_batch
+from actant.runtime.stores.postgres.group import Group, message_order, read_receipt, run_order
 from actant.runtime.stores.postgres.conversion import (
     message_from_header,
     message_part_row,
@@ -99,6 +100,19 @@ class SQLAlchemyThreadStore(ProjectionStore):
             )
             return [thread_from_row(row) for row in rows]
 
+    async def list_children_many(self, parents: Sequence[str]) -> list[AgentThread]:
+        async with self._session() as session:
+            keys = list(dict.fromkeys(parents))
+            actors: list[AgentThread] = []
+            for i in range(0, len(keys), 900):
+                rows = await session.scalars(
+                    select(ActantThreadModel)
+                    .where(ActantThreadModel.parent_thread_id.in_(keys[i : i + 900]))
+                    .execution_options(populate_existing=True)
+                )
+                actors.extend(thread_from_row(row) for row in rows)
+            return actors
+
     async def list_named(self, thread_id: str) -> list[AgentThread]:
         async with self._session() as session:
             rows = await session.scalars(
@@ -114,11 +128,6 @@ class SQLAlchemyThreadStore(ProjectionStore):
                 .order_by(ActantThreadModel.updated_at.desc())
             )
             return [thread_from_row(row) for row in rows.scalars().all()]
-
-
-def _run_order():
-    m = ActantRunModel
-    return m.position.desc().nulls_last(), m.created_at.desc(), m.run_id.desc()
 
 
 class SQLAlchemyRunStore(ProjectionStore):
@@ -172,7 +181,7 @@ class SQLAlchemyRunStore(ProjectionStore):
             return await session.scalar(
                 select(ActantRunModel.run_id)
                 .where(ActantRunModel.agent_id == agent_id, ActantRunModel.thread_id == thread_id)
-                .order_by(*_run_order())
+                .order_by(*run_order())
                 .limit(1)
             )
 
@@ -199,7 +208,7 @@ class SQLAlchemyRunStore(ProjectionStore):
                     ActantRunModel.agent_id == agent_id,
                     ActantRunModel.thread_id == thread_id,
                 )
-                .order_by(*_run_order())
+                .order_by(*run_order())
             )
             return [run_from_row(row) for row in rows.scalars()]
 
@@ -258,11 +267,6 @@ async def _next_position(session: AsyncSession, agent_id: str, thread_id: str) -
         },
     )
     return (await session.execute(statement.returning(model.position))).scalar_one()
-
-
-def _message_order():
-    m = ActantMessageModel
-    return m.position.asc().nulls_first(), m.created_at, m.message_id
 
 
 async def _visible_context(
@@ -435,7 +439,7 @@ class SQLAlchemyMessageStore(ProjectionStore):
                         ActantMessageModel.agent_id == agent_id,
                         ActantMessageModel.thread_id == thread_id,
                     )
-                    .order_by(*_message_order())
+                    .order_by(*message_order())
                 )
             ).all()
             return [message_from_header(row) for row in rows]
@@ -448,7 +452,7 @@ class SQLAlchemyMessageStore(ProjectionStore):
                     select(M)
                     .options(selectinload(M.parts))
                     .where(M.agent_id == agent_id, M.thread_id == thread_id, M.turn_id == turn_id)
-                    .order_by(*_message_order())
+                    .order_by(*message_order())
                 )
             ).all()
             return [message_from_header(row) for row in rows]
@@ -461,7 +465,7 @@ class SQLAlchemyMessageStore(ProjectionStore):
                 select(model)
                 .options(selectinload(model.parts))
                 .where(visible)
-                .order_by(*_message_order())
+                .order_by(*message_order())
             )
             return [message_from_header(row) for row in rows]
 
@@ -470,9 +474,7 @@ class SQLAlchemyMessageStore(ProjectionStore):
             visible = await _visible_context(session, agent_id, thread_id, compact=compact)
             return list(
                 await session.scalars(
-                    select(ActantMessageModel.message_id)
-                    .where(visible)
-                    .order_by(*_message_order())
+                    select(ActantMessageModel.message_id).where(visible).order_by(*message_order())
                 )
             )
 
@@ -688,7 +690,7 @@ class _Receipts:
                 (self.agent_id, self.thread_id, kind, key),
                 populate_existing=True,
             )
-            return _read_receipt(row) if row is not None else None
+            return read_receipt(row) if row is not None else None
 
     async def queued_parents_match(self, link: Receipt, *, state: str) -> bool:
         """Prove canonical links agree without loading the queued message bodies."""
@@ -740,7 +742,7 @@ class _Receipts:
                     )
                     .execution_options(populate_existing=True)
                 )
-                found.update((row.key, _read_receipt(row)) for row in rows)
+                found.update((row.key, read_receipt(row)) for row in rows)
             return found
 
     async def put(self, receipt: Receipt) -> None:
@@ -795,11 +797,7 @@ class _Receipts:
             rows = await session.scalars(
                 statement.order_by(m.position, m.key).execution_options(populate_existing=True)
             )
-            return [_read_receipt(row) for row in rows]
-
-
-def _read_receipt(row: ActantReceiptModel) -> Receipt:
-    return Receipt(row.kind, row.key, row.data, row.state, row.position, row.scope, row.ready_at)
+            return [read_receipt(row) for row in rows]
 
 
 class SQLAlchemyRuntimeStores:
@@ -839,7 +837,6 @@ class SQLAlchemyRuntimeStores:
             store_session(self.threads.session_factory, write=True) as session,
             self._order.group(session, keys),
         ):
-            group = object()
             locked = {}
             connection = await session.connection()
             original = connection.get_transaction()
@@ -847,6 +844,7 @@ class SQLAlchemyRuntimeStores:
                 raise RuntimeError("missing outer transaction")
             scope = Scope(lambda: session.is_active and original.is_active)
             factory = self.threads.session_factory
+            group = Group(BoundView(session, keys[0], scope, self._order), keys) if keys else None
             for agent_id, thread_id in keys:
                 await lock_thread(session, agent_id, thread_id)
                 view = BoundView(session, (agent_id, thread_id), scope, self._order)

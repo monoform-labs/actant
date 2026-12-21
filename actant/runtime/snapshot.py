@@ -9,7 +9,7 @@ from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.notifications import verified_completion
 from actant.runtime.stops import CancellationReceipt, lookup
 from actant.runtime.temporal import generations
-from actant.runtime.types.threads import ThreadStatus
+from actant.runtime.types.threads import AgentThread, ThreadStatus
 
 
 @dataclass(frozen=True)
@@ -28,17 +28,6 @@ class ThreadSnapshot:
         return not self.owner_verified or self.active or self.queued
 
 
-async def _completion(
-    tx: LockedThread, run_id: str | None, owner: generations.Generation | None
-) -> RunCompletion | None:
-    if not run_id:
-        return None
-    row = await tx.receipts.get("completion", run_id)
-    if row is None:
-        return None
-    return verified_completion(tx, row, owner)
-
-
 async def thread_snapshot(tx: LockedThread) -> ThreadSnapshot:
     """Include a queued successor even before its workflow starts.
 
@@ -50,15 +39,31 @@ async def thread_snapshot(tx: LockedThread) -> ThreadSnapshot:
     try:
         current, owner = await generations.verified_owner(tx, thread)
     except generations.InvalidGeneration:
-        return ThreadSnapshot(
-            thread.status,
-            None,
-            thread.active_run_id is not None,
-            bool(pending),
-            None,
-            None,
-            owner_verified=False,
-        )
+        return uncertain(thread, bool(pending))
+    completion = await tx.receipts.get("completion", current) if current else None
+    return await snapshot_of(tx, thread, bool(pending), current, owner, completion)
+
+
+def uncertain(thread: AgentThread, queued: bool) -> ThreadSnapshot:
+    return ThreadSnapshot(
+        thread.status,
+        None,
+        thread.active_run_id is not None,
+        queued,
+        None,
+        None,
+        owner_verified=False,
+    )
+
+
+async def snapshot_of(
+    tx: LockedThread,
+    thread: AgentThread,
+    queued: bool,
+    current: str | None,
+    owner: generations.Generation | None,
+    completion: Receipt | None,
+) -> ThreadSnapshot:
     stop = None
     if thread.status == ThreadStatus.CANCELLED:
         proof = await tx.receipts.get("verdict", "cancelled")
@@ -68,8 +73,8 @@ async def thread_snapshot(tx: LockedThread) -> ThreadSnapshot:
         thread.status,
         current,
         thread.active_run_id is not None,
-        bool(pending),
-        await _completion(tx, current, owner),
+        queued,
+        verified_completion(tx, completion, owner) if completion else None,
         stop,
     )
 

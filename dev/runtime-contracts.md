@@ -20,3 +20,9 @@ Run `ACTANT_MEASURE_QUEUE=1 python -m pytest -q -s tests/reliability/test_admiss
 Times are diagnostics. Acquisition includes pool checkout and locking. Hold time covers the body of the transaction through commit. Elapsed time includes instrumentation. The oldest input's age is measured after the retry checks. No real delivery, model or application subscriber runs in this test.
 
 PostgreSQL compares waiting `(key, position)` pairs with the canonical parent records for those keys. It returns a single boolean. A missing or unusual record triggers the ordered decoder in the same transaction. This avoids transferring the queue or trusting a derived owner after restores and older writes. The database still examines the waiting keys on each admission. Driver row counts exclude that work. Inspect `EXPLAIN (ANALYZE, BUFFERS)` before and after collecting statistics when changing the query. An ordinary join on fresh tables can rescan all parents for every input.
+
+## Reading related threads
+
+Use `thread_views(list(locked.values()))` within a single `thread_transactions` block for a read-only projection of a group. Results are keyed by agent and thread. Run order follows the store. Use `current_run_id` to identify the recorded owner and `snapshot.busy` to include unclaimed work and uncertain owners. Re-read after any write. A displayed result cannot authorize a later change.
+
+The SQL reader checks exact locked identities, then fetches each recorded owner's generation and completion. Historical receipts and confirmed cancellations use the same validation as a single read. Adapters without grouped reads use their ordinary methods.

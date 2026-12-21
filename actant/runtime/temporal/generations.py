@@ -54,7 +54,7 @@ class InvalidGeneration(ValueError):
     """The record is present, so a legacy or missing-owner fallback is unsafe."""
 
 
-def _decode(row: Receipt | None, run_id: str | None = None) -> Generation | None:
+def decode(row: Receipt | None, run_id: str | None = None) -> Generation | None:
     if row is None:
         return None
     try:
@@ -75,12 +75,12 @@ def _decode(row: Receipt | None, run_id: str | None = None) -> Generation | None
 
 async def current(tx: LockedThread) -> Generation | None:
     row = await tx.receipts.get("owner", "current")
-    return _decode(row)
+    return decode(row)
 
 
 async def generation(tx: LockedThread, run_id: str) -> Generation | None:
     row = await tx.receipts.get("generation", run_id)
-    return _decode(row, run_id)
+    return decode(row, run_id)
 
 
 async def latest_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
@@ -96,17 +96,26 @@ async def verified_owner(
     """Check both records before granting authority or presenting proof."""
     head = await current(tx)
     run_id = head.run_id if head else await _legacy_run_id(tx, thread)
-    if run_id and head != await generation(tx, run_id):
-        raise InvalidGeneration("inconsistent generation records")
+    if run_id:
+        require_same(head, await generation(tx, run_id))
     return run_id, head
 
 
-async def _legacy_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
-    if thread.active_run_id is None:
-        legacy = await tx.receipts.get("legacy", "cancelled")
-        if legacy is not None:
-            return str(legacy.data["run_id"])
+def require_same(head: Generation | None, recorded: Generation | None) -> None:
+    if head != recorded:
+        raise InvalidGeneration("inconsistent generation records")
+
+
+def legacy_id(thread: AgentThread, legacy: Receipt | None) -> str | None:
+    if thread.active_run_id is None and legacy is not None:
+        return str(legacy.data["run_id"])
     return thread.active_run_id
+
+
+async def _legacy_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
+    if thread.active_run_id is not None:
+        return thread.active_run_id
+    return legacy_id(thread, await tx.receipts.get("legacy", "cancelled"))
 
 
 async def acquire(
