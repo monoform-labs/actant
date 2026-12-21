@@ -400,25 +400,35 @@ class SQLAlchemyMessageStore:
                 )
                 for index, part in enumerate(parts):
                     session.add(message_part_row(message_id, index, part))
-                for tc in tool_calls:
-                    session.add(
-                        ActantToolCallModel(
-                            tool_call_id=tc.id,
-                            group_id=tc.group_id,
-                            run_id=tc.run_id,
-                            agent_id=tc.agent_id,
-                            thread_id=tc.thread_id,
-                            turn_id=tc.turn_id,
-                            turn_index=tc.turn_index,
-                            name=tc.name,
-                            args=tc.args,
-                            status=tc.status.value,
-                            prompt=tc.prompt,
-                            wait_request=tc.wait_request,
-                            result=tc.result,
-                        )
-                    )
+                for tc in sorted(tool_calls, key=lambda call: call.id):
+                    if not await _insert_call(session, tc):
+                        raise ValueError("tool call ID already in use")
         return MessageRecord(message_id, agent_id, thread_id, message)
+
+
+async def _insert_call(session: AsyncSession, tc: ToolCallRecord) -> bool:
+    model = ActantToolCallModel
+    statement = (
+        insert(model)
+        .values(
+            tool_call_id=tc.id,
+            group_id=tc.group_id,
+            run_id=tc.run_id,
+            agent_id=tc.agent_id,
+            thread_id=tc.thread_id,
+            turn_id=tc.turn_id,
+            turn_index=tc.turn_index,
+            name=tc.name,
+            args=tc.args,
+            status=tc.status.value,
+            prompt=tc.prompt,
+            wait_request=tc.wait_request,
+            result=tc.result,
+        )
+        .on_conflict_do_nothing(index_elements=[model.tool_call_id])
+        .returning(model.tool_call_id)
+    )
+    return await session.scalar(statement) is not None
 
 
 class SQLAlchemyToolCallStore:
@@ -426,25 +436,13 @@ class SQLAlchemyToolCallStore:
         self.session_factory = session_factory
 
     async def save(self, tc: ToolCallRecord) -> None:
-        async with self.session_factory() as session:
-            async with session.begin():
-                session.add(
-                    ActantToolCallModel(
-                        tool_call_id=tc.id,
-                        group_id=tc.group_id,
-                        run_id=tc.run_id,
-                        agent_id=tc.agent_id,
-                        thread_id=tc.thread_id,
-                        turn_id=tc.turn_id,
-                        turn_index=tc.turn_index,
-                        name=tc.name,
-                        args=tc.args,
-                        status=tc.status.value,
-                        prompt=tc.prompt,
-                        wait_request=tc.wait_request,
-                        result=tc.result,
-                    )
-                )
+        if not await self.insert_if_absent(tc):
+            raise ValueError("tool call ID already in use")
+
+    async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
+        async with self.session_factory.begin() as session:
+            await _lock_thread(session, tc.agent_id, tc.thread_id)
+            return await _insert_call(session, tc)
 
     async def update_status(
         self,

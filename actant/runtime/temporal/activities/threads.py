@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from temporalio import activity
 
-from actant.runtime import admission, resources, stops
+import actant.runtime.admission as admission
+import actant.runtime.resources as resources
+import actant.runtime.stops as stops
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.temporal.generations import current, latest_run_id

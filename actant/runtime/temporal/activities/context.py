@@ -16,7 +16,7 @@ from actant.llm.messages import Message
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.gate import TurnGate
 from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime import resources
+import actant.runtime.resources as resources
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread
 from actant.infra.sandbox.base import ArtifactSink, Sandbox

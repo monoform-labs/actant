@@ -6,7 +6,7 @@ import json
 
 from pydantic import TypeAdapter
 
-from actant.runtime import admission
+import actant.runtime.admission as admission
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import RunTurnInput, TurnResult

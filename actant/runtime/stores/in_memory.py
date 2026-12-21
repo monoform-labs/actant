@@ -142,10 +142,25 @@ class InMemoryToolCallStore(_Writer):
     def __init__(self) -> None:
         super().__init__()
         self._records: MutableMapping[str, ToolCallRecord] = {}
+        self._reserved: set[str] = set()
+        self._staged: set[str] | None = None
 
     async def save(self, tc: ToolCallRecord) -> None:
+        if not await self.insert_if_absent(tc):
+            raise ValueError("tool call ID already in use")
+
+    async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
         async with self._lock(tc.agent_id, tc.thread_id):
-            self._records[tc.id] = deepcopy(tc)
+            return self._insert({tc.id: deepcopy(tc)})
+
+    def _insert(self, calls: dict[str, ToolCallRecord]) -> bool:
+        if any(key in self._records or key in self._reserved for key in calls):
+            return False
+        if self._staged is not None:
+            self._reserved.update(calls)
+            self._staged.update(calls)
+        self._records.update(calls)
+        return True
 
     async def update_status(
         self,
@@ -260,10 +275,11 @@ class InMemoryMessageStore(_Writer):
     ) -> MessageRecord:
         calls = {tc.id: deepcopy(tc) for tc in tool_calls}
         async with self._lock(agent_id, thread_id):
-            record = self._append_locked(agent_id, thread_id, message, turn_id)
-            if self._tool_call_store is not None:
-                self._tool_call_store._records.update(calls)
-            return record
+            if len(calls) != len(tool_calls) or (
+                self._tool_call_store is not None and not self._tool_call_store._insert(calls)
+            ):
+                raise ValueError("tool call ID already in use")
+            return self._append_locked(agent_id, thread_id, message, turn_id)
 
     async def append_tool_result(
         self,
@@ -439,16 +455,22 @@ class InMemoryRuntimeStores:
             tx.messages._turns = turns = ChainMap({}, self.messages._turns)
             tx.runs._runs = runs = ChainMap({}, self.runs._runs)
             tx.tool_calls._records = calls = ChainMap({}, self.tool_calls._records)
+            tx.tool_calls._reserved = self.tool_calls._reserved
+            staged: set[str] = set()
+            tx.tool_calls._staged = staged
             receipts = ChainMap({}, self._receipts.get(key, {}))
-            yield LockedThread(
-                agent_id,
-                thread_id,
-                tx.threads,
-                tx.runs,
-                tx.messages,
-                tx.tool_calls,
-                _Receipts(receipts),
-            )
+            try:
+                yield LockedThread(
+                    agent_id,
+                    thread_id,
+                    tx.threads,
+                    tx.runs,
+                    tx.messages,
+                    tx.tool_calls,
+                    _Receipts(receipts),
+                )
+            finally:
+                self.tool_calls._reserved.difference_update(staged)
             self._receipts.setdefault(key, {}).update(receipts.maps[0])
             self.threads._threads[key] = tx.threads._threads[key]
             self.messages._messages[key] = tx.messages._messages[key]
