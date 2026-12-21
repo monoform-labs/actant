@@ -619,6 +619,7 @@ class _AheadLLM(FakeLLM):
         super().__init__(replies, context_window_tokens=10_000)
         self.summary_s = summary_s
         self.summaries: list[list[Message]] = []
+        self.summarizing = asyncio.Event()
         self.turns: list[list[Message]] = []
         self.release = asyncio.Event()
         self.release.set()
@@ -638,6 +639,7 @@ class _AheadLLM(FakeLLM):
     ) -> Message:
         if not tools:
             self.summaries.append(list(messages))
+            self.summarizing.set()
             await self.release.wait()
             await asyncio.sleep(self.summary_s)
             if self.fail:
@@ -719,27 +721,22 @@ async def test_the_hard_limit_waits_for_the_summary_in_flight_instead_of_a_secon
 
 
 async def test_a_run_ends_without_waiting_and_the_summary_stores_itself() -> None:
-    s = _ahead([_call("a", input_tokens=6_000), _says("done", input_tokens=6_100)], summary_s=1.0)
-    started = asyncio.get_running_loop().time()
-    assert await s.run("first", _AHEAD) is RunOutcome.COMPLETED
-
-    assert asyncio.get_running_loop().time() - started < 0.5
-    assert await s.compactions() == []
-    await asyncio.sleep(1.2)
+    s = _ahead([_call("a", input_tokens=6_000), _says("done", input_tokens=6_100)])
+    llm = s.llm
+    assert isinstance(llm, _AheadLLM)
+    llm.release.clear()
+    try:
+        async with asyncio.timeout(10):
+            assert await s.run("first", _AHEAD) is RunOutcome.COMPLETED
+            await llm.summarizing.wait()
+        assert await s.compactions() == []
+        pending = s.runtime._summarizing[(_AGENT, _THREAD)]
+    finally:
+        llm.release.set()
+    await asyncio.wait_for(pending, timeout=10)
     stored = await s.stored()
     [(index, block)] = await s.compactions()
     assert index == 4 and block.kept == [m.id for m in stored[1:4]]
-
-
-async def _summary_rows(stores: InMemoryRuntimeStores) -> list[str]:
-    """The thread's message kinds once its summary is stored (or after 5 s)."""
-    kinds: list[str] = []
-    for _ in range(100):
-        kinds = [m.kind for m in await stores.messages.list_for_thread(_AGENT, _THREAD)]
-        if "compaction" in kinds:
-            break
-        await asyncio.sleep(0.05)
-    return kinds
 
 
 async def test_a_run_never_waits_on_a_summary_and_the_summary_lands_on_its_own() -> None:
@@ -747,8 +744,8 @@ async def test_a_run_never_waits_on_a_summary_and_the_summary_lands_on_its_own()
     # the summary started ahead outlives the run, which closes at once.
     llm = _AheadLLM(
         [_call("a", input_tokens=6_000), _call("b", input_tokens=6_100), _says("done")],
-        summary_s=2.0,
     )
+    llm.release.clear()
     agent = AgentDefinition(
         id=_AGENT, name="Compacting", persona=_PERSONA, llm=llm, tools=ToolRegistry([note])
     )
@@ -767,18 +764,22 @@ async def test_a_run_never_waits_on_a_summary_and_the_summary_lands_on_its_own()
                 task_queue=task_queue, context_compaction=_AHEAD, max_turns_per_run=1
             )
             runtime = AgentRuntime(client=env.client, stores=stores, config=config)
-            for text in ("first", "second"):
-                started = asyncio.get_running_loop().time()
-                workflow_id = await runtime.send_message(_AGENT, _THREAD, text)
-                handle = env.client.get_workflow_handle(workflow_id)
-                await asyncio.wait_for(handle.result(), timeout=20.0)
-                assert asyncio.get_running_loop().time() - started < 1.5
-                histories.append(await handle.fetch_history())
-            # the second run found the first's summary in flight and started none
-            assert len(llm.summaries) == 1
-            kinds = await _summary_rows(stores)
+            try:
+                for text in ("first", "second"):
+                    workflow_id = await runtime.send_message(_AGENT, _THREAD, text)
+                    handle = env.client.get_workflow_handle(workflow_id)
+                    await asyncio.wait_for(handle.result(), timeout=20.0)
+                    histories.append(await handle.fetch_history())
+                # A summary cannot finish until both one-turn workflows have closed.
+                await asyncio.wait_for(llm.summarizing.wait(), timeout=20.0)
+                assert len(llm.summaries) == 1
+                pending = await stores.messages.list_for_thread(_AGENT, _THREAD)
+                assert [m.kind for m in pending] == ["message"] * 6
+            finally:
+                llm.release.set()
             summary = env.client.get_workflow_handle(f"{workflow_id}-summary")
             await asyncio.wait_for(summary.result(), timeout=20.0)
+            kinds = [m.kind for m in await stores.messages.list_for_thread(_AGENT, _THREAD)]
             histories.append(await summary.fetch_history())
 
     # the thread had closed: the summary's workflow stored it
@@ -848,7 +849,8 @@ async def test_a_failed_background_summary_is_logged_and_changes_nothing(
     assert await s.compactions() == []
     [record] = [r for r in caplog.records if "background_failed" in r.getMessage()]
     assert f"thread={_THREAD}" in record.getMessage()
-    assert "summarizer down" in record.getMessage()
+    assert "RuntimeError" in record.getMessage()
+    assert "summarizer down" not in record.getMessage()
 
 
 # === on an app's own prompt ===
@@ -1030,3 +1032,18 @@ async def test_a_summarizer_that_fails_falls_back_to_the_agents_model() -> None:
     assert await s.run("first", CompactionConfig(summarizer="down")) is RunOutcome.COMPLETED
     [(_, block)] = await s.compactions()
     assert block.summary == "SUMMARY" and len(down.calls) == 1
+
+
+async def test_summary_fallback_log_omits_provider_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fast = _FlakySummaryLLM([])
+    setup = _Setup(
+        [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")],
+        summarizers={"fast": fast},
+    )
+    with caplog.at_level(logging.WARNING):
+        await setup.run("first", CompactionConfig(summarizer="fast", summary_tokens=1_000))
+    assert fast.failed
+    [record] = [r.getMessage() for r in caplog.records if "summary_retried" in r.getMessage()]
+    assert "provider unavailable" not in record and "RuntimeError" in record

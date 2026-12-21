@@ -8,6 +8,7 @@ dataclasses) and no live runtime objects (stores, hooks, agents).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -15,6 +16,19 @@ from actant.infra.sandbox.access import SandboxAccess
 
 
 # === Configuration ===
+
+
+def positive_duration(seconds: float) -> timedelta:
+    """The worker and the durable lease both need a representable positive timeout."""
+    if type(seconds) not in (float, int):
+        raise ValueError("expected a numeric timeout in seconds")
+    try:
+        value = timedelta(seconds=seconds)
+    except (ValueError, OverflowError) as error:
+        raise ValueError("timeout is outside the supported duration range") from error
+    if value <= timedelta(0):
+        raise ValueError("activity timeouts must be positive")
+    return value
 
 
 @dataclass(frozen=True)
@@ -25,8 +39,9 @@ class ActivityTimeouts:
     needs at least the sandbox's own open budget here. A run completion handler has
     ``tool_s`` too. A tool call that stops
     heartbeating for ``tool_heartbeat_s`` is treated as lost (its worker died), and a
-    model turn for ``turn_heartbeat_s``; set each longer than the activity's own beat,
-    every ``actant.infra.temporal.HEARTBEAT_EVERY_S``.
+    model turn for ``turn_heartbeat_s``. The heartbeat cadence adapts to shorter
+    limits. Allow for network latency and the longest interval that application
+    code might block the event loop.
     """
 
     turn_s: float = 600.0
@@ -37,8 +52,8 @@ class ActivityTimeouts:
 
     def __post_init__(self) -> None:
         limits = (self.turn_s, self.compact_s, self.tool_s)
-        if min(*limits, self.tool_heartbeat_s, self.turn_heartbeat_s) <= 0:
-            raise ValueError("activity timeouts must be positive")
+        for seconds in (*limits, self.tool_heartbeat_s, self.turn_heartbeat_s):
+            positive_duration(seconds)
 
 
 #: The ``ApplicationError`` type a thread fails with when ``CompactionConfig.summarizer``
@@ -136,6 +151,8 @@ class TemporalRuntimeConfig:
     address: str = "localhost:7233"
     namespace: str = "default"
     task_queue: str = "actant-runtime"
+    # Namespaces workflow IDs. Custom prefixes and ambiguous names are encoded.
+    # Use the ID returned by send_message or submit_message as the handle.
     workflow_id_prefix: str = "actant-thread"
     max_turns_per_run: int | None = None
     # Allow active activities to finish before worker shutdown requests cancellation.
@@ -177,6 +194,7 @@ class ActivityName(StrEnum):
 
     START_RUN = "start_run"
     RUN_TURN = "run_turn"
+    CLAIM_INBOX = "claim_inbox"
     COMPACT_CONTEXT = "compact_context"
     SUMMARIZE_CONTEXT = "summarize_context"
     STORE_SUMMARY = "store_summary"
@@ -201,6 +219,7 @@ class SignalName(StrEnum):
 
     INBOUND = "inbound"
     CANCEL = "cancel"
+    CANCEL_RUN = "cancel_run"
     RESOLVE_TOOL = "resolve_tool"
 
 
@@ -242,6 +261,7 @@ class ExecuteStatus(StrEnum):
 
     COMPLETED = "completed"
     FAILED = "failed"
+    PENDING = "pending"
 
 
 # === Workflow input ===
@@ -260,8 +280,16 @@ class InboundMessage:
     correlation_id: str | None = None
     # Stored on the message; ``CompactionConfig.keep`` names tags to keep.
     tag: str | None = None
-    # A second message with a key the thread's open execution already took is dropped.
+    # The caller's operation key survives closure in the thread receipt.
     key: str | None = None
+    # Absent on signals scheduled before durable admission.
+    request_id: str | None = None
+    position: int | None = None
+
+    @property
+    def legacy(self) -> bool:
+        """Only signals with neither field predate durable admission."""
+        return self.request_id is None and self.position is None
 
 
 @dataclass(frozen=True)
@@ -323,6 +351,17 @@ class StartRunInput:
     #: ``CompactionConfig.summarizer``, checked before the run opens: a name the worker
     #: never registered fails the thread once, rather than every run that compacts.
     summarizer: str | None = None
+    # An absent batch keeps the original local and legacy start contract.
+    opening: list[InboundMessage] | None = None
+
+
+@dataclass(frozen=True)
+class ClaimInboxInput:
+    agent_id: str
+    thread_id: str
+    run_id: str
+    batch_id: str
+    messages: list[InboundMessage]
 
 
 @dataclass(frozen=True)
@@ -330,6 +369,16 @@ class StartedRun:
     turn_count: int
     max_turns: int
     error: str | None = None
+    # No run was opened. The workflow must report a delivery failure.
+    conflict: bool = False
+    # A reordered wake can recover earlier input. A stale wake opens no run.
+    opening: list[InboundMessage] | None = None
+    skipped: bool = False
+    cancelled: bool = False
+    # Earlier histories drained legacy signals without scheduling a claim.
+    claim_interleaved: bool = False
+    # A released input can precede independent work covered by the same wake.
+    deferred: list[InboundMessage] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -359,14 +408,17 @@ class RunTurnInput:
     # The thread's compaction limits; ``None`` never measures the request.
     context_compaction: CompactionConfig | None = None
     # Set when the workflow calls this turn again after compacting for it:
-    # the turn gate already admitted it, and it must not ask to compact twice.
+    # the turn must not ask to compact twice. Eligibility is checked again.
     compacted: bool = False
     # A background summary that is ready: stored as the compaction row before
     # anything else this turn does (``ContextSummary``).
     summary: ContextSummary | None = None
-    # The turn gate already admitted this turn (it is run again after waiting
-    # on a background summary); it is measured again.
+    # A previous attempt measured this turn. The retry can carry a larger
+    # batch after a summary. This flag confers no authority to call a model.
     admitted: bool = False
+    # One-based within this run. Older scheduled activities have only the
+    # thread-wide turn_index, which may include several completed runs.
+    run_turn_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -383,9 +435,11 @@ class CompactionTrigger:
     tokens: int
     images: int
     carried: list[str] = field(default_factory=list)
-    # A background trigger's boundary: the last stored message the summary
-    # replaces. Later messages are all kept when it is stored.
+    # The last stored message the summary replaces. Older foreground
+    # triggers use the carried messages to infer this boundary.
     through: str | None = None
+    # Includes the last summary and the exact ordered prefix being replaced.
+    source_revision: str | None = None
 
 
 @dataclass(frozen=True)
@@ -471,6 +525,34 @@ class TurnResult:
     # The request passed ``CompactionConfig.background``: the turn ran, and the
     # workflow starts a summary beside the next turns if none is running.
     summarize: CompactionTrigger | None = None
+    # The winning model request only covered a prefix of this batch.
+    unconsumed: int = 0
+    # A gate refusal consumes no model turn. Older payloads used stop_reason alone.
+    held: bool = False
+    # A durable stop won before a decision. The driver must run cancellation cleanup.
+    cancelled: bool = False
+
+
+@dataclass(frozen=True)
+class ToolGroupInput:
+    agent_id: str
+    thread_id: str
+    run_id: str
+    turn_id: str
+    group_id: str
+    call_ids: list[str]
+
+    @classmethod
+    def for_turn(cls, payload: ThreadInput, turn: TurnResult) -> ToolGroupInput:
+        first = turn.tool_calls[0]
+        return cls(
+            payload.agent_id,
+            payload.thread_id,
+            first.run_id,
+            turn.turn_id,
+            first.group_id,
+            [c.id for c in turn.tool_calls],
+        )
 
 
 @dataclass(frozen=True)
@@ -479,13 +561,15 @@ class AdmitInput:
     thread_id: str
     run_id: str
     tool_call_id: str
+    allow_wait: bool = True
 
 
 @dataclass(frozen=True)
 class AdmitOutcome:
-    """Structured output of ``admit_tool``. Activity is infallible —
-    any unexpected exception is mapped to ``decision=BLOCK`` with the
-    exception text in ``reason``."""
+    """The winning admission. Application errors are stored as denials.
+
+    Storage errors propagate so the workflow can repair the whole group.
+    """
 
     tool_call_id: str
     decision: str  # AdmitDecision value
@@ -493,6 +577,8 @@ class AdmitOutcome:
     # Set when ``decision == WAIT``; the prompt the external resolver
     # should display / use. Surfaces to ``on_tool_waiting`` hook.
     wait_request: dict[str, Any] | None = None
+    # A stop can arrive while the host is publishing the approval prompt.
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -507,10 +593,10 @@ class ExecuteInput:
 
 @dataclass(frozen=True)
 class ExecuteOutcome:
-    """Structured output of ``execute_tool`` and ``resolve_tool``.
-    Activities are infallible — any
-    unexpected exception is mapped to ``status=FAILED`` with the
-    error captured in ``result``."""
+    """The saved outcome, or PENDING for a concurrent direct caller during invocation.
+
+    User code failures become results. Infrastructure failures can trigger activity retries.
+    """
 
     tool_call_id: str
     status: str  # ExecuteStatus value
@@ -548,12 +634,14 @@ class ApplyThreadCancellationInput:
     Idempotent. Walks open ``tool_calls`` and writes the
     ``session_cancelled`` placeholder so the LLM transcript invariant
     holds. Sets ``thread.status = CANCELLED`` and clears
-    ``active_run_id``. Always called on workflow cancel — even when
-    there's no active run for ``finalize_run`` to handle.
+    ``active_run_id`` if the cancelled run still owns the thread. A
+    replacement run must keep its calls, descendants and sandbox.
     """
 
     agent_id: str
     thread_id: str
+    # Older histories and cancellation before a run starts have no owner.
+    run_id: str | None = None
 
 
 # === Query views ===

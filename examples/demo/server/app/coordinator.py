@@ -11,24 +11,16 @@ from temporalio.client import Client
 import json
 import os
 import uuid
-from dataclasses import dataclass
 from typing import Any
 
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.completion import RunCompletion
 from actant.runtime.stores.in_memory import InMemoryEventPublisher
-from actant.runtime.stores.postgres import (
-    SQLAlchemyMessageStore,
-    SQLAlchemyRunStore,
-    SQLAlchemyThreadStore,
-    SQLAlchemyToolCallStore,
-    create_schema,
-)
-from actant.infra.sandbox.postgres import SQLAlchemySandboxStore
+from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores, create_schema
 from actant.runtime.types.threads import AgentThread
 from actant.tools.base import Tool
 from actant.tools.supervise import supervision_tools
@@ -58,19 +50,15 @@ _SUBAGENT_IDS = {
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://actant:actant@localhost:55435/actant_demo"
 
 
-@dataclass
-class _DemoStores:
+class _DemoStores(SQLAlchemyRuntimeStores):
     """Composite of actant stores keyed off one shared Postgres
     session factory, plus an in-process event publisher (the demo
     runs server + worker in one process). For multi-process deploys
     you'd swap in a Redis or NATS publisher."""
 
-    threads: SQLAlchemyThreadStore
-    runs: SQLAlchemyRunStore
-    messages: SQLAlchemyMessageStore
-    tool_calls: SQLAlchemyToolCallStore
-    sandboxes: SQLAlchemySandboxStore
-    publisher: InMemoryEventPublisher
+    def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
+        super().__init__(session_factory)
+        self.publisher = InMemoryEventPublisher()
 
 
 class DemoCoordinator:
@@ -303,14 +291,7 @@ async def build_coordinator() -> DemoCoordinator:
     await create_schema(engine)
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
-    stores = _DemoStores(
-        threads=SQLAlchemyThreadStore(session_factory),
-        runs=SQLAlchemyRunStore(session_factory),
-        messages=SQLAlchemyMessageStore(session_factory),
-        tool_calls=SQLAlchemyToolCallStore(session_factory),
-        sandboxes=SQLAlchemySandboxStore(session_factory),
-        publisher=InMemoryEventPublisher(),
-    )
+    stores = _DemoStores(session_factory)
 
     llm, model_id = build_llm()
 

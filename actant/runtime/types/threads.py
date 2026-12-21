@@ -62,7 +62,8 @@ class AgentRun:
     turn_count: int = 0
     max_turns: int = 25
     #: Why a run ended when the status alone does not say (an exhausted task
-    #: agent that stopped without finishing, for one).
+    #: agent that stopped without finishing, for one). A gate refusal records
+    #: this before finalization so a surviving activity cannot add an answer.
     stop_reason: str | None = None
 
     @property

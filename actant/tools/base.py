@@ -79,7 +79,7 @@ class ToolResult:
         result: dict[str, object] = {}
         if self.tool_call_id:
             result["tool_call_id"] = self.tool_call_id
-        if self.error:
+        if self.error is not None:
             result["error"] = self.error
         else:
             result["result"] = self.output
@@ -123,6 +123,14 @@ class CallContext:
     #: The worker's :class:`~actant.infra.assets.AssetStore` (``AgentRuntime(asset_store=...)``):
     #: where a tool stores media it returns, so results carry keys instead of bytes.
     asset_store: AssetStore | None = None
+    #: Stable for all attempts of a runtime call. Pass to providers that accept idempotency keys.
+    operation_id: str | None = None
+    #: Identifies this invocation to the runtime. Never send it to a provider.
+    invocation_token: str | None = field(default=None, repr=False, compare=False)
+    #: The effective function arguments the admission policy saw, after validation.
+    admitted_arguments: str | None = field(default=None, repr=False, compare=False)
+    #: A previous worker may have sent this service call. Only observe that exact run.
+    resume_service_id: str | None = field(default=None, repr=False, compare=False)
 
 
 _CURRENT: ContextVar[CallContext | None] = ContextVar("actant_current_call", default=None)

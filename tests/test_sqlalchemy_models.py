@@ -9,6 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from actant.runtime.stores.postgres import (
     ACTANT_RUNTIME_METADATA,
+    ActantMessageModel,
+    ActantReceiptModel,
     ActantRunModel,
     ActantThreadModel,
     ActantToolCallModel,
@@ -17,8 +19,9 @@ from actant.runtime.stores.postgres import (
 
 
 def test_sqlalchemy_metadata_declares_runtime_tables() -> None:
-    """Schema is projection-only — coordination tables removed."""
+    """Runtime projections include per-thread admission and recovery receipts."""
     assert set(ACTANT_RUNTIME_METADATA.tables) == {
+        "actant_receipts",
         "actant_threads",
         "actant_runs",
         "actant_messages",
@@ -39,6 +42,13 @@ def test_sqlalchemy_models_match_key_runtime_columns() -> None:
     ]
     assert [column.name for column in run_table.primary_key] == ["run_id"]
     assert [column.name for column in tool_call_table.primary_key] == ["tool_call_id"]
+    assert [column.name for column in cast(Table, ActantReceiptModel.__table__).primary_key] == [
+        "agent_id",
+        "thread_id",
+        "kind",
+        "key",
+    ]
+    assert cast(Table, ActantMessageModel.__table__).c.position.nullable
 
     thread_columns = set(thread_table.columns.keys())
     assert {

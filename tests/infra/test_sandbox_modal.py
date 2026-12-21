@@ -256,7 +256,12 @@ async def test_service_with_disk_sync_restores_then_serves_behind_a_connect_toke
 
     def post(endpoint: Endpoint, path: str, body: bytes, timeout: float) -> tuple[int, bytes]:
         posts.append((endpoint.headers[Header.AUTHORIZATION], path))
-        return (401, b"") if len(posts) == 1 else (200, b"")
+        final = host.StorageStatus(last_attempt_at=1, last_success_at=1)
+        return (
+            (401, b"")
+            if len(posts) == 1
+            else (200, host.CallResponse(text="stopped", storage=final).to_json())
+        )
 
     monkeypatch.setattr(host, "post", post)
     fake.execs.clear()
@@ -691,3 +696,194 @@ def test_a_scoped_push_stops_at_the_first_failed_copy(tmp_path: Path) -> None:
     env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
     assert subprocess.run(argv, env=env, check=False).returncode == 1
     assert log.read_text().split() == [f"{DISK_PATH}/a.py", f"{DISK_PATH}/missing.glb"]
+
+
+async def test_backend_outage_is_neither_missing_nor_a_confirmed_close(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        raise TimeoutError("no reply")
+
+    fake.Sandbox.from_id = _Aio(down)
+    spec = SandboxSpec(backend="modal")
+    with pytest.raises(RuntimeError, match="lookup"):
+        await provider.attach(spec, "sb-1")
+    opened = await provider.open(spec, sandbox_id="t")
+    assert isinstance(opened, ModalSandbox)
+    fake.sandbox.terminate = _Aio(down)
+    assert not await opened.close_checked()
+
+
+async def test_not_found_means_the_recorded_sandbox_can_be_reopened(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    class Missing(Exception):
+        pass
+
+    async def missing(*args: Any, **kwargs: Any) -> Any:
+        raise Missing
+
+    fake = _FakeModal()
+    fake.Sandbox.from_id = _Aio(missing)
+    monkeypatch.setattr(fake, "exception", SimpleNamespace(NotFoundError=Missing), raising=False)
+    _use(monkeypatch, fake)
+    with pytest.raises(KeyError):
+        await provider.attach(SandboxSpec(backend="modal"), "gone")
+
+
+async def test_managed_open_tags_the_lease_without_changing_storage(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: ModalSandboxProvider,
+) -> None:
+    from actant.infra.sandbox.registry import SandboxRegistry
+    from actant.infra.sandbox.store import InMemorySandboxStore, SandboxRecord
+
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    store = InMemorySandboxStore()
+    registry = SandboxRegistry({"modal": provider}, store)
+    record = SandboxRecord("t1", "", SandboxSpec(backend="modal"), "run", "abc123", "opening")
+    assert await store.exchange(None, record)
+
+    async def valid() -> bool:
+        return True
+
+    ready = await registry.provision(record, valid)
+    assert ready.lease_id == "abc123" and ready.provider_id
+    _, kwargs = fake.created
+    assert kwargs["tags"] == {"actant_thread": "t1", "actant_allocation": "abc123"}
+    assert kwargs["volumes"][MOUNT_PATH][2]["key_prefix"] == "sandboxes/t1/"
+
+
+async def test_tagged_open_preserves_product_setup_and_isolates_parallel_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+    from actant.infra.sandbox.base import Sandbox
+
+    staged = []
+    allocated = []
+
+    class ScanProvider(ModalSandboxProvider):
+        async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
+            await asyncio.sleep(0)
+            live = await super().open(spec, sandbox_id=sandbox_id)
+            staged.append(live.id)
+            return live
+
+    provider = ScanProvider("app", "bucket")
+
+    async def allocate(
+        spec: SandboxSpec, sandbox_id: str, *, lease_id: str | None = None
+    ) -> Sandbox:
+        await asyncio.sleep(0)
+        allocated.append((sandbox_id, lease_id))
+        handle = AsyncMock(spec=Sandbox)
+        handle.id = sandbox_id
+        return handle
+
+    monkeypatch.setattr(provider, "_open", allocate)
+    spec = SandboxSpec(backend="modal")
+    await asyncio.gather(
+        *(
+            provider.open_for_lease(spec, sandbox_id=str(i), lease_id=f"L{i}")
+            if i % 2 == 0
+            else provider.open(spec, sandbox_id=str(i))
+            for i in range(10)
+        )
+    )
+    assert sorted(staged) == [str(i) for i in range(10)]
+    assert sorted(allocated) == [(str(i), f"L{i}" if i % 2 == 0 else None) for i in range(10)]
+
+
+@pytest.mark.parametrize("action", ["borrow", "close"])
+@pytest.mark.parametrize("cold", [True, False])
+async def test_a_record_cannot_use_a_provider_id_for_another_workspace(
+    provider: ModalSandboxProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    cold: bool,
+    action: str,
+) -> None:
+    from actant.infra.sandbox.registry import SandboxRegistry
+    from actant.infra.sandbox.store import InMemorySandboxStore
+
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    spec = SandboxSpec(backend="modal")
+    live = await provider.open(spec, sandbox_id="original")
+    if cold:
+        provider._live.clear()
+    store = InMemorySandboxStore()
+    registry = SandboxRegistry({"modal": provider}, store)
+    await store.claim("other", expected=None, provider_id=live.id, spec=spec)
+    if action == "borrow":
+        with pytest.raises(RuntimeError, match="another workspace"):
+            await registry.attach("other")
+    else:
+        assert not await registry.close_checked("other")
+    current = await store.get("other")
+    assert current and current.provider_id == live.id
+    assert not fake.terminated
+    assert "other" not in registry._live
+
+
+@pytest.mark.parametrize("where", ["tags", "poll"])
+async def test_missing_provider_metadata_is_not_a_reclaim_signal(
+    provider: ModalSandboxProvider, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+
+    async def missing():
+        raise KeyError("missing configuration")
+
+    if where == "tags":
+        fake.sandbox.get_tags = _Aio(missing)
+    else:
+        fake.sandbox.poll = _Aio(missing)
+    with pytest.raises(RuntimeError):
+        await provider.attach(SandboxSpec(backend="modal"), "sb-1")
+
+
+@pytest.mark.parametrize("state", ["empty", "missing", "stale", "failed", "ok"])
+async def test_disk_sync_requires_a_successful_final_storage_receipt(monkeypatch, state):
+    from actant.infra.sandbox.protocol import CallResponse, StorageStatus
+
+    fake = _FakeModal()
+    sandbox = ModalSandbox(fake.sandbox, {}, sync_argv=["sync"], service_port=9000)
+    status = StorageStatus(
+        last_attempt_at=2,
+        last_success_at=2 if state == "ok" else 1,
+        pending=state == "failed",
+        consecutive_failures=int(state == "failed"),
+    )
+    body = CallResponse(text="stopped", storage=status if state != "missing" else None).to_json()
+    monkeypatch.setattr(host, "post", lambda *args: (200, b"" if state == "empty" else body))
+    assert await sandbox.close_checked()
+    assert len(fake.execs) == (0 if state == "ok" else 1)
+    assert fake.terminated
+
+
+@pytest.mark.parametrize("failure", ["sync", "exit", "terminate"])
+async def test_cleanup_diagnostics_do_not_publish_credentials(monkeypatch, caplog, failure):
+    from actant.infra.sandbox import ExecResult
+
+    fake = _FakeModal()
+    sandbox = ModalSandbox(fake.sandbox, {}, sync_argv=["sync"])
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("private provider data")
+
+    if failure == "exit":
+        monkeypatch.setattr(
+            sandbox, "_bounded_sync", _async(ExecResult(3, "", "private diagnostics"))
+        )
+    elif failure == "sync":
+        monkeypatch.setattr(sandbox, "_bounded_sync", fail)
+    else:
+        fake.sandbox.terminate = _Aio(fail)
+    assert (await sandbox.close_checked()) == (failure != "terminate")
+    assert caplog.records and "private" not in caplog.text

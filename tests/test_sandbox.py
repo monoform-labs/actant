@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -137,7 +136,7 @@ async def test_attaching_a_key_nobody_opened_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_owner_open_with_a_new_spec_records_it_and_keeps_the_sandbox(
+async def test_an_owner_changes_the_spec_only_after_retiring_the_live_sandbox(
     tmp_path: Path,
 ) -> None:
     store = InMemorySandboxStore()
@@ -146,9 +145,14 @@ async def test_an_owner_open_with_a_new_spec_records_it_and_keeps_the_sandbox(
     first = await registry.open("k", SandboxSpec(backend="fake"))
     later = SandboxSpec(backend="fake", push_exclude=("capture",))
 
-    assert (await registry.open("k", later)).id == first.id and provider.opened == 1
+    with pytest.raises(RuntimeError, match="specification"):
+        await registry.open("k", later)
+    assert (await registry.attach("k")).id == first.id and provider.opened == 1
+    await registry.close("k")
+    second = await registry.open("k", later)
+    assert second.id != first.id and provider.opened == 2
     record = await store.get("k")
-    assert record is not None and record.spec == later and record.provider_id == first.id
+    assert record is not None and record.spec == later and record.provider_id == second.id
 
 
 @pytest.mark.asyncio
@@ -168,17 +172,25 @@ async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_registry_keys_never_wait_on_each_other(tmp_path: Path) -> None:
-    provider = _Recording(tmp_path, latency_s=0.05)
+    keys = [f"t{i}" for i in range(100)]
+    arrived = asyncio.Barrier(len(keys))
+
+    class ConcurrentProvider(_Recording):
+        async def attach(self, spec: SandboxSpec, provider_id: str) -> Sandbox:
+            # No attach can finish until every independent key has reached the provider.
+            await arrived.wait()
+            return await super().attach(spec, provider_id)
+
+    provider = ConcurrentProvider(tmp_path)
     spec = SandboxSpec(backend="fake")
     registry = SandboxRegistry({"fake": provider}, InMemorySandboxStore())
-    keys = [f"t{i}" for i in range(100)]
-    await asyncio.gather(*(registry.open(k, spec) for k in keys))
+    opened = await asyncio.gather(*(registry.open(k, spec) for k in keys))
     _expire(registry)
 
-    started = time.monotonic()
-    await asyncio.gather(*(registry.attach(k) for k in keys))
-    assert len(provider.attached) == 100
-    assert time.monotonic() - started < 0.5  # serialized, it would take 5 s
+    async with asyncio.timeout(10):
+        attached = await asyncio.gather(*(registry.attach(k) for k in keys))
+    assert [handle.id for handle in attached] == [handle.id for handle in opened]
+    assert len(provider.attached) == len(keys)
 
 
 @pytest.mark.asyncio
@@ -201,10 +213,9 @@ async def test_two_workers_opening_one_key_keep_one_sandbox(tmp_path: Path) -> N
 
     got = await asyncio.gather(*(w.open("t", spec) for w in workers))
     record = await store.get("t")
-    assert record is not None and provider.opened == 2
+    assert record is not None and provider.opened == 1
     assert [sb.id for sb in got] == [record.provider_id, record.provider_id]
-    [loser] = {str(tmp_path / "t-1"), str(tmp_path / "t-2")} - {record.provider_id}
-    assert loser in _Closable.closed and record.provider_id not in _Closable.closed
+    assert record.provider_id not in _Closable.closed
 
 
 @pytest.mark.asyncio
@@ -329,3 +340,17 @@ async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
     assert (await sb.sync(["room.py", "jobs/a/result.json"])).returncode == 0
     with pytest.raises(ValueError, match="escapes"):
         await sb.sync(["../outside.py"])
+
+
+async def test_warm_registry_observes_a_replacement_and_a_remote_close(tmp_path: Path) -> None:
+    store = InMemorySandboxStore()
+    provider = _Recording(tmp_path)
+    old, other = [SandboxRegistry({"fake": provider}, store) for _ in range(2)]
+    before = await old.open("t", SandboxSpec(backend="fake"))
+    await other.close("t")
+    second = await other.open("t", SandboxSpec(backend="fake"))
+    assert before.id != second.id
+    assert (await old.attach("t")).id == second.id
+    await other.close("t")
+    with pytest.raises(KeyError):
+        await old.attach("t")

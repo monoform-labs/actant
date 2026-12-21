@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -24,9 +24,10 @@ from actant.runtime.stores import InMemoryRuntimeStores
 from actant.runtime.stores.postgres.conversion import set_thread_access, thread_access
 from actant.runtime.stores.postgres.models import ActantThreadModel
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.tool_grants import offered
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.activities.tools import ToolActivities
-from actant.runtime.temporal.types import StartRunInput
+from actant.runtime.temporal.types import FinalizeRunInput, StartRunInput
 from actant.tools.calls import ToolCallRecord
 from actant.tools.registry import ToolRegistry
 from runtime_fixtures import static_agents
@@ -324,15 +325,25 @@ async def _context_access(
     )
     context = ActivityContext(stores=stores, resolve_agent=static_agents({}))
 
-    async def sandbox_for(*_: object) -> LocalSandbox:
-        return LocalSandbox(Path("/tmp"))
+    owner = (await stores.threads.get("author", thread_id)).active_run_id
+    assert owner is not None
 
-    monkeypatch.setattr(context, "sandbox_for", sandbox_for)
-    record = SimpleNamespace(
-        agent_id="author", thread_id=thread_id, run_id="r", id="tc", turn_id="t"
-    )
+    async def sandbox_for(
+        *_: object, run_id: str, workspace: str | None = None
+    ) -> tuple[LocalSandbox, None]:
+        assert workspace is None
+        assert run_id == owner
+        return LocalSandbox(Path("/tmp")), None
+
+    monkeypatch.setattr(context, "borrow_sandbox", sandbox_for)
+    record = ToolCallRecord(f"tc-{owner}", "g", owner, "author", thread_id, "t", 1, "tool", {})
+    await stores.tool_calls.save(record)
+    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+        grant = await offered(tx, record)
+    assert grant is not None
     tool = SimpleNamespace(needs_sandbox=True)
-    ctx = await ToolActivities(context)._call_context(agent, tool, cast(ToolCallRecord, record))
+    ctx = await ToolActivities(context)._call_context(agent, tool, record, grant=grant)
+    assert ctx is not None
     return ctx.sandbox_access
 
 
@@ -344,8 +355,9 @@ async def test_a_thread_started_with_access_keeps_it_over_the_definitions(
     chair = SandboxAccess("author-chair", writable=["objects/chair"])
     await runs.start_run(StartRunInput("author", "chair", "r1", None, sandbox_access=chair))
     # A later start (a restart, a replay) without it keeps what was recorded.
-    await runs.start_run(StartRunInput("author", "chair", "r2", None))
-    await stores.threads.get_or_create("author", "plain")
+    await runs.finalize_run(FinalizeRunInput("author", "chair", "r1", "completed", 0))
+    assert not (await runs.start_run(StartRunInput("author", "chair", "r2", None))).conflict
+    await runs.start_run(StartRunInput("author", "plain", "r3", None))
     assert (await stores.threads.get("author", "chair")).sandbox_access == chair
     assert await _context_access(stores, "chair", monkeypatch) == chair
     assert await _context_access(stores, "plain", monkeypatch) == _DEFAULT

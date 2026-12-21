@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
-from actant.tools.base import Tool
+from actant.tools.base import Tool, ToolSchema
+
+OfferObserver = Callable[[Tool, ToolSchema], None]
 
 
 class ToolRegistry:
@@ -21,11 +23,25 @@ class ToolRegistry:
     def get(self, name: str) -> Tool | None:
         return self._tools.get(name)
 
-    def schemas_for(self, allowlist: set[str] | None = None) -> list[dict[str, object]]:
-        tools = list(self._tools.values())
-        if allowlist:
-            tools = [tool for tool in tools if tool.name in allowlist]
-        return [tool.schema for tool in tools]
+    def names_for(self, allowlist: set[str] | None = None) -> tuple[str, ...]:
+        """Snapshot the offered names in schema order before waiting for the model."""
+        return tuple(name for name in self._tools if not allowlist or name in allowlist)
+
+    def schemas_for(
+        self,
+        allowlist: set[str] | None = None,
+        *,
+        on_offer: OfferObserver | None = None,
+    ) -> list[ToolSchema]:
+        """Observe the schema actually being sent, before the provider can mutate it."""
+        schemas = []
+        for name in self.names_for(allowlist):
+            tool = self._tools[name]
+            schema = tool.schema
+            if on_offer is not None:
+                on_offer(tool, schema)
+            schemas.append(schema)
+        return schemas
 
     def __contains__(self, name: str) -> bool:
         return name in self._tools

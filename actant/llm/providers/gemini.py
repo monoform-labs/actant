@@ -12,6 +12,7 @@ from google import genai  # pyright: ignore[reportAttributeAccessIssue]
 from google.genai import types
 
 from actant.infra.blocks import InlineImageBlock, PromptBlock, TextBlock, UrlImageBlock
+from actant.llm.arguments import encode_arguments
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import env_api_key, sanitize_tool_messages, unresolved
@@ -307,7 +308,7 @@ class GeminiProvider:
                             await listener.on_text_delta(part_text)
                 function_call = getattr(part, "function_call", None)
                 if function_call is not None:
-                    args = getattr(function_call, "args", {})
+                    args = getattr(function_call, "args", None)
                     signature = self.encode_signature(
                         cast(bytes | None, getattr(part, "thought_signature", None))
                     )
@@ -317,7 +318,7 @@ class GeminiProvider:
                             or f"call_{uuid.uuid4().hex}",
                             function=ToolCallFunction(
                                 name=cast(str | None, getattr(function_call, "name", None)) or "",
-                                arguments=(json.dumps(args) if isinstance(args, dict) else ""),
+                                arguments=encode_arguments(args),
                             ),
                             thought_signature=signature,
                             extra_content=(

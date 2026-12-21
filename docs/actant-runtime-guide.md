@@ -148,12 +148,58 @@ In-memory stores are suitable for tests and local examples. Use the included
 SQLAlchemy Postgres stores, or implement the store protocols, when projections
 must survive process restarts.
 
+### Atomic projection writes
+
+Use `async with stores.thread_transaction(agent_id, thread_id) as tx` to read
+and update one thread. Use only `tx.threads`, `tx.runs`, `tx.messages` and
+`tx.tool_calls` inside the block. The thread exists on entry. A clean exit
+commits the writes together. Exceptions, including task cancellation, roll
+them back. Do model calls, tools, notifications and other remote work outside
+the block. Read fresh state inside the block before changing it.
+
+The PostgreSQL implementation needs `READ COMMITTED` so a writer that waited
+on the thread row sees the previous writer's changes. A thread transaction
+or transcript append with a different isolation level raises `ValueError`.
+Disable driver autocommit and use the default isolation on a dedicated runtime session factory.
+SQLite adapters serialize writes across a database file.
+
+Custom `RuntimeStores` implementations need the same transaction boundary
+and consistent message order. Direct transcript appends must wait for
+pending writes on the same agent and thread. Upgrade writers that share
+threads together. Apply the schema changes below before enabling these writers.
+
+Serialize `append_tool_result` lookup and insertion even outside a larger
+transaction. Return the stored message ID on retries. `tool_result_ids`
+returns the call IDs of every published result on a thread, including rows
+hidden by compaction. Cleanup can then repair only the missing pairs.
+
 ## Migrating the schema
 
-Actant owns the five tables its SQLAlchemy stores read and write, so it ships
-their migrations: an Alembic branch labelled `actant`, whose revision files
-live in the installed package. Upgrading Actant brings the DDL with it, rather
-than leaving the application to notice that a dependency changed shape.
+Actant ships the Alembic branch `actant` alongside its SQLAlchemy stores.
+Upgrade a restored copy first. Run the migrations on PostgreSQL before
+starting the new writers. Local SQLite stores add missing runtime fields
+when opened for writing. Upgrade a copy before using a read-only store.
+
+| Revision | What must survive |
+| --- | --- |
+| `69db1792b415` | Accepted requests, decisions and outstanding deliveries |
+| `58c735c8432f` | The exact sandbox allocation and unfinished provider changes |
+| `e6cf01ec67c1` | The order in which messages were appended |
+| `962b5b472b9e` | The order in which runs acquired the thread |
+
+The first revision in this table follows `2c17f5c373e8`. Existing messages
+and runs have null positions. Their previous timestamp and ID order is kept
+as a prefix. A legacy writer that continues appending after cutover can
+put new messages at the front. Drain old writers for each affected thread
+before enabling new writers. Keep workers capable of replaying existing
+workflow histories until they finish.
+
+To pause a rollout, stop admitting new work to that cohort. Keep the
+schema, drain accepted work with compatible workers and preserve pending
+obligations. These four downgrades take an exclusive table lock and refuse
+to remove populated fields or receipts. They require a fresh snapshot
+after waiting for writes. Plan lock timeouts and rehearse recovery on a
+copy. Restoring a database alone cannot undo external tool effects.
 
 An application keeps its own revisions on its own branch and embeds Actant's
 as a second `version_locations` entry. Alembic resolves that while building
@@ -200,16 +246,14 @@ exclude them from its autogenerate with `include_object`. A table present in
 the database but absent from the metadata reads as "drop this table", and a
 table in both branches gets migrated twice.
 
-**Adopting this on a database that already has the tables** -- created by
-`create_all`, or by the application's own migrations before Actant shipped
-these -- means stamping the branch once rather than running it:
-
-```python
-command.stamp(config, "actant@head")
-```
-
-That records it as applied without re-issuing the DDL. Later Actant revisions
-apply normally.
+**Adopting existing tables.** Stamping a revision records an assertion
+about the database. It runs no DDL. Verify the tables, columns, keys and
+indexes against a clean migration to that exact revision. Record only the
+verified revision, then apply later changes. For example, a layout verified
+at `2c17f5c373e8` must start from that revision, even if the installed
+package includes newer revisions. If a revision is already tracked, follow
+the normal upgrade path. Check the runtime schema separately from the
+application's autogeneration.
 
 ## Run a worker
 
@@ -273,6 +317,63 @@ await thread.cancel()
 State reads persisted projections, including total turns, current run, and cancellation.
 Inbox size is unknown because a completed workflow may have left Temporal retention. Projection stores provide richer readable
 history. Cancellation is durable and projection cleanup is idempotent.
+
+### Application writes from tools
+
+A tool that launches application work can use `await require_invocation(tx, ctx)` from
+`actant.runtime`. Pass the current call context and the locked writer of its owning
+thread. It returns the verified call record for checking the method and arguments.
+A stop, changed grant or displaced invocation invalidates the check. Reserve the
+application operation in the same transaction. After a slow external call, check again
+before admitting children. This check confers no authority across transactions.
+
+### Stopping a delegated child
+
+A parent tool can ask `await runtime.stop_delegation(ctx, child_agent_id, child_thread_id)`
+to stop one of its children. Authorize the child in the application first. The runtime
+checks the live tool and the saved parent links while holding both thread locks. It
+selects the current run and all waiting instructions together. A retry of that tool
+can only redeliver the same selection. One invocation cannot both send and stop.
+
+Only `CancellationState.CONFIRMED` proves cleanup of the selected work.
+`ALREADY_FINISHED` reports an idle child. Delivery may still be pending or
+unresolved. A missing link or newer admission can invalidate the proof and raise.
+Keep those outcomes visible to the caller. An independent future instruction can
+start another run. A permanent shutdown requires an application fence.
+
+### Stopping a group of application-owned threads
+
+An application that closes a room or batch can fence its own writers, then select
+the active run and **every** unclaimed message in each member. Use a fresh operation
+ID per closure. The operation is scoped to one agent and thread. Retain the exact
+membership and operation ID in the application transaction. Abort on any exception.
+In this sketch the application supplies the two ownership checks and membership storage.
+
+```python
+from actant.runtime import thread_drained, write_checkpoint
+
+async with stores.thread_transactions([root, *members]) as locked:
+    await app.verify_and_record_closure(locked, owner, operation, members)
+    for member in members:
+        await runtime.stage_thread_stop(locked[member], operation_id=operation)
+
+for agent, thread in members:
+    await runtime.dispatch_thread_stop(agent, thread, operation_id=operation)
+
+async with stores.thread_transactions([root, *members]) as locked:
+    await app.require_same_closure(locked, owner, operation, members)
+    ready = [await thread_drained(locked[key], operation_id=operation) for key in members]
+    if all(ready):
+        await write_checkpoint(locked[root], "drained", operation)
+```
+
+Dispatch joins the same lease on retry. A recovery worker may already have attempted it.
+`thread_drained` checks pending messages, calls, uncertain effects and cleanup evidence.
+Pass the operation ID to also require the selection, its terminal receipts and unchanged
+owner and inbox position. A newer admission invalidates the old observation even if already
+closed. Missing or mismatched proof can raise. Keep the fence until proof succeeds, including
+on timeout or interrupted delivery. These checks cover work recorded by Actant. Adapters must
+also account for any writers outside the thread protocol and quiesce pre-upgrade workers.
 
 ## Resolve deferred tools
 
@@ -357,8 +458,13 @@ runtime = AgentRuntime(
 )
 ```
 
-The gate runs in the turn activity before every model call, after the run's
-inbound messages are persisted. `TurnStart` carries `agent_id`, `thread_id`,
+The gate checks eligibility before each fresh turn request. It can run again
+for the same turn after compaction, a lost worker, or an invalidated provider
+response. Keep the check idempotent. Charge by actual usage. Replaying a saved
+answer or hold skips the check. With context compaction enabled, the gate can
+run before the new messages are stored so that
+they can follow a summary. A refused turn still stores those messages before
+it ends. `TurnStart` carries `agent_id`, `thread_id`,
 `run_id`, `turn_id`, and `turn_index`. Returning `None` lets the turn proceed.
 Returning a reason ends the run without calling the model: the run finalizes
 `exhausted` with the reason as `stop_reason`, and `RunCompletion.stop_reason`

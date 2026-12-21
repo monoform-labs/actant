@@ -1,17 +1,19 @@
 """Runtime store interfaces.
 
-The Temporal runtime owns durable execution (inbox, leases, scheduling).
-Stores hold projections — threads, runs, messages, and tool calls —
-written from inside activities and read by application code.
+Temporal schedules execution. Thread transactions commit decisions and
+delivery obligations together with their application-facing projections.
 """
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message
+from actant.runtime.interfaces.receipts import Due, ReceiptStore
 from actant.runtime.types.threads import (
     AgentRun,
     AgentThread,
@@ -31,10 +33,18 @@ class ThreadStore(Protocol):
     async def update(self, thread: AgentThread) -> None: ...
 
     async def list_children(self, thread_id: str) -> list[AgentThread]:
-        """Direct children across agents; parent thread IDs identify the lineage."""
+        """Candidate children across agents. Check the parent identity before acting."""
+        ...
+
+    async def list_named(self, thread_id: str) -> list[AgentThread]:
+        """Every matching agent projection for this thread name."""
         ...
 
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]: ...
+
+
+class RunIdReserved(RuntimeError):
+    """A competing transaction may still publish this run ID or give it back."""
 
 
 class RunStore(Protocol):
@@ -46,10 +56,20 @@ class RunStore(Protocol):
         run_id: str,
         max_turns: int,
     ) -> AgentRun:
-        """The new run; if ``run_id`` exists already, that run, unchanged."""
+        """Return the new run or the unchanged original on replay.
+
+        The minimum initial budget is one turn. A replay keeps the original
+        budget even if the requested limit changed.
+        A writer that cannot wait for another thread to finish reserving an
+        ID raises RunIdReserved. Never expose that thread's uncommitted run.
+        """
         ...
 
     async def get(self, run_id: str) -> AgentRun: ...
+
+    async def latest_id(self, agent_id: str, thread_id: str) -> str | None:
+        """The newest retained run ID, including a run that has already closed."""
+        ...
 
     async def update(self, run: AgentRun) -> None: ...
 
@@ -112,7 +132,17 @@ class MessageStore(Protocol):
         tool_call_id: str,
         name: str,
         result: object,
-    ) -> MessageRecord: ...
+    ) -> MessageRecord:
+        """Publish one JSON result per (agent, thread, call), including retries.
+
+        A JSON object is stored as supplied. A scalar or list is stored under
+        the key ``value`` as in existing transcripts.
+        """
+        ...
+
+    async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
+        """Call IDs with a durable result in this transcript, including compacted history."""
+        ...
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
         """The full transcript, compaction rows included: for viewing and replay."""
@@ -129,9 +159,17 @@ class MessageStore(Protocol):
         compacted returns every row."""
         ...
 
+    async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
+        """The ordered immutable rows used by an ordinary or compacting model request."""
+        ...
+
 
 class ToolCallStore(Protocol):
     async def save(self, tc: ToolCallRecord) -> None: ...
+
+    async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
+        """Reserve this call ID without displacing a prior call, in any thread."""
+        ...
 
     async def update_status(
         self,
@@ -164,7 +202,9 @@ class ToolCallStore(Protocol):
     async def get_open_for_thread(self, agent_id: str, thread_id: str) -> list[ToolCallRecord]: ...
 
 
-class RuntimeStores(Protocol):
+class ThreadProjections(Protocol):
+    """The projections that change together at a run boundary."""
+
     @property
     def threads(self) -> ThreadStore: ...
 
@@ -176,6 +216,47 @@ class RuntimeStores(Protocol):
 
     @property
     def tool_calls(self) -> ToolCallStore: ...
+
+
+@dataclass(frozen=True, slots=True)
+class LockedThread:
+    agent_id: str
+    thread_id: str
+    threads: ThreadStore
+    runs: RunStore
+    messages: MessageStore
+    tool_calls: ToolCallStore
+    receipts: ReceiptStore
+    group: object = field(default_factory=object, repr=False, compare=False)
+
+
+# Workflow code uses the key without importing a concrete store.
+Identity = tuple[str, str]
+
+
+class RuntimeStores(ThreadProjections, Protocol):
+    def thread_transactions(
+        self, identities: Sequence[Identity]
+    ) -> AbstractAsyncContextManager[dict[Identity, LockedThread]]:
+        """Lock related identities in a canonical order and publish their writes together."""
+        ...
+
+    async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
+        """Find work to recheck within a thread transaction, oldest due first."""
+        ...
+
+    def thread_transaction(
+        self, agent_id: str, thread_id: str
+    ) -> AbstractAsyncContextManager[LockedThread]:
+        """Serialize this thread's writers and commit their projections together.
+
+        The thread exists when the block starts. Use the yielded stores only
+        in this task and only inside this block. Never hold the transaction
+        across a model, tool or callback. For more than one thread, use
+        ``thread_transactions``. Reacquiring a held key, locking out of
+        order and nesting SQLite writers can deadlock.
+        """
+        ...
 
     @property
     def sandboxes(self) -> SandboxStore:

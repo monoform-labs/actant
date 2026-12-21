@@ -311,6 +311,55 @@ started with `ThreadInput(sandbox_id="scan_42")`. An exec's `timeout` must stay
 under the ten-minute tool activity. Mounted buckets write whole files only
 (no append, no seek), which is what `write` promises anyway.
 
+Retry `open` with the original specification. Earlier registries could
+record a changed spec while the old deployment kept running. The registry
+now rejects a mismatch before contacting the provider. Drain the borrowers,
+confirm the old allocation has closed, then open with the new spec. Follow
+the same procedure for an image or provider configuration change. Only the
+serializable settings can be compared across workers.
+
+Local keys must be individual directory names directly under the configured
+root. Directory aliases and nested names are rejected. The local provider
+assumes trusted processes and a stable filesystem on one machine.
+A local service host requires POSIX directory locking. Its own provider can
+reach it. Other providers cannot start a second host over that directory.
+Use one provider per local workspace and finish any pending close on the
+provider that launched the host. An exited host needs a new allocation
+before another tool request can use it.
+
+### Shared workspace recovery
+
+Keep the allocation until every borrower has finished. An owner that might be
+delayed can capture `handle, binding = await registry.open_bound(key, spec)`.
+Use
+`await registry.close_checked(key, binding=binding)` to confirm release of
+that allocation. A false result means inspect the current lease before doing
+more work. Never switch a failed conditional close to a name-only close.
+The older `close(key)` requests cleanup by name and logs an unconfirmed result.
+
+For a local worker dedicated to this allocation, construct its `ActivityContext`
+with `sandboxes=registry, application_workspace=binding` and give its thread
+the corresponding `sandbox_id`. The first tool and its retries must resume the
+same allocation. A missing or replaced allocation stops the tool. This setting
+applies to every sandbox borrower on that context. Use a separate context for
+other workspaces. The application still owns release and must wait for its
+borrowers to finish.
+
+The store reserves a key before calling the provider. A crash or missing
+reply can leave an unresolved reservation. Stop the owners and borrowers,
+inspect `observed = await stores.sandboxes.get(key)` and retain that exact
+record securely. A failed close marked `release` can be retried with the
+original binding. If an allocation or close remains uncertain, verify the
+provider has no resource left and cannot still honor an old request. Check
+the allocation tag where supported and retain the provider audit externally.
+
+Only after that verification, call
+`await reconcile_application_sandbox_absence(stores, observed, evidence=reference)`
+from `actant.runtime`. The reference should identify the audit without
+including secrets. Use the same record and reference after a lost reply.
+The verdict uses the runtime receipt store and clears only the matching
+reservation. A ready sandbox or a managed run has a separate lifecycle.
+
 `scrub_env` names variables (service keys from `secrets`) that `exec` removes
 from the agent's own commands. It is best effort, not a security boundary.
 
@@ -378,24 +427,54 @@ agent = AgentDefinition(
 ```
 
 A method returns a `str`, an object with `.text` and `.images` (image file
-paths or bytes, sent as image content blocks), or any JSON value. An exception
-becomes a failed result with the traceback tail. Arguments are validated
-against the signature, so a parameter typed as a pydantic model arrives as
-that model. `RemoteRunner(endpoint, service, key, init)` calls a host you
-reach yourself, and `call_host(endpoint, service, method, args, key=...)`
-makes one call (with `await sandbox.endpoint()`). Every runner returns the same
-`CallResponse` (`text`, `images`, `error`, `storage`); `tools()` turns it into a
-`ToolResult`. From orchestration code, call a runner directly:
+paths or bytes), or a JSON value. The runner returns a `CallResponse`.
+Direct callers should inspect `error` and `uncertain` before using the result.
+Treat exception text from a remote service as private. A runtime tool records
+an unresolved effect on a service exception or lost reply.
+
+Use `RemoteRunner(endpoint, service, key, init)` for a fixed host or
+`call_host(endpoint, service, method, args, key=...)` for one request.
+An orchestration step can also use the thread's sandbox.
+
 ```python
 async with SandboxRunner("pipeline") as runner:
     result = await runner.call("stage", {}, key=thread_id, sandbox=sandbox)
 ```
 
-`RemoteRunner` and `SandboxRunner` reuse asynchronous HTTP connection pools;
-use an async context manager, or call `await runner.close()` when their owning
-worker or stage ends. HTTP calls have a total deadline, not only a socket-idle
-timeout. A transport failure reports that the call may have executed and is
-never automatically retried; only a rejected sandbox credential is refreshed.
+`RemoteRunner` and `SandboxRunner` pool connections. Use an async context
+manager or call `await runner.close()` when the worker or stage ends. A sandbox
+runner refreshes a credential once on the host's explicit authentication
+refusal. Disable automatic POST retries and redirects in any extra transport
+or proxy you supply.
+
+#### Recovering service tools
+
+Upgrade service hosts and sandbox images before the workers. Drain old
+workers and outstanding service calls first. Keep a host and its keys local
+to one trust domain. A key identifies one set of `init` values until host
+shutdown, even after a failed open. Choose a new key when they change.
+A new runtime tool dispatch uses `/v1/verified`. The host validates the
+original input and checks the resulting JSON values against admission.
+Keep constructors and validators deterministic and free of external writes.
+Changes to the service, instance, fixed endpoint or its headers require a
+fresh offer. Drain before changing code or the meaning of a key.
+
+The runtime may take over interrupted setup. After a possible invocation,
+built-in remote runners can only observe a retained call through `/v1/resume`.
+A lost observer leaves that work alone. A missing or mismatched result,
+an unsupported host, or an interrupted local or custom runner can leave
+an unresolved effect. Inspect `actant.runtime.tool_effect` and reconcile
+only after ruling out more work and obtaining external evidence for the same operation. Cancellation can
+leave a write in progress. A synchronous method can finish after the
+cancellation grace period.
+
+An ordinary `runner.call` can start work even with the same `call_id` after
+the host restarts or evicts a result. Direct callers that might lose a reply
+should save a distinct ID and the exact request before dispatch. On the two
+built-in remote runners use `await runner.resume(...)` with the same method,
+arguments, key, sandbox and ID to observe it. Deduplicate irreversible writes
+at the destination across independent tool requests and delayed sends.
+Never infer absence from a missing host record.
 
 A sandbox serves several named services from one host (`python -m
 actant.infra.sandbox.entry '{"host": {"services": {"name": "pkg.mod:Class"}}}'`, an
@@ -433,11 +512,14 @@ JSON of an `actant.infra.sandbox.StorageStatus` (read it with
 | `consecutive_failures` | Failed pushes since the last success |
 | `pending` | Completed calls not yet covered by a successful push |
 
-Warn when `consecutive_failures` is non-zero. The final push on shutdown is
-bounded the same way, so shutdown finishes even when storage is unreachable;
-`Sandbox.sync` and `close` never wait without bound. Each pull of a restore runs
-once; s5cmd retries a failed request (one part of an object) on its own, and
-progress (`restore: 812/1040 objects`) goes to the sandbox's stderr. A restore
+Warn when `consecutive_failures` is non-zero. The final host reply reports
+the last push. Without a matching success, Modal attempts a final disk sync
+before termination. A checked close confirms termination only. Verify durable
+storage separately for critical data. Both forced termination and a hung
+method can prevent a graceful final push.
+
+Each restore pulls once. s5cmd retries a failed request (one part of an object)
+on its own, and progress (`restore: 812/1040 objects`) goes to the sandbox's stderr. A restore
 that fails or outlasts its budget fails startup. Restored files take
 their objects' mtimes, so a push uploads only files changed since.
 
