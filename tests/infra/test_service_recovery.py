@@ -137,3 +137,36 @@ async def test_bad_auth_body_does_not_resubmit_a_call() -> None:
     assert not rotating.refreshes
     assert result.uncertain
     assert sent == ["/credential/v1/call"]
+
+
+def test_pooled_blocking_transport_cannot_repeat_an_ambiguous_send(monkeypatch) -> None:
+    import time
+    from actant.infra.sandbox import host
+
+    sent = []
+
+    class Connection:
+        sock = None
+
+        def __init__(self, *args, **kwargs):
+            self.sock = self
+
+        def settimeout(self, timeout):
+            pass
+
+        def request(self, verb, path, body, headers):
+            sent.append(body)
+            raise OSError("write outcome unknown")
+
+        def close(self):
+            self.sock = None
+
+    pooled = Connection()
+    monkeypatch.setattr(
+        host, "_idle", {("https", "private.invalid"): [(pooled, time.monotonic())]}
+    )
+    monkeypatch.setattr(host, "HTTPSConnection", Connection)
+    monkeypatch.setattr(host.select, "select", lambda *args: ([], [], []))
+    with pytest.raises(OSError):
+        host.post(TARGET, Route.CALL, b"work", 1)
+    assert pooled.sock is None and sent == [b"work"]

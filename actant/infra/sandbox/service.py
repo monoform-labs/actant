@@ -76,8 +76,8 @@ def _wire_fields(fields: Mapping[str, object]) -> dict[str, object]:
 class Runner(Protocol):
     """Runs one service method. ``needs_sandbox`` says :meth:`call` needs ``sandbox``;
     ``key`` names the host-side instance where the runner does not fix one. ``call_id``
-    (``CallRequest.call_id``) is stable across sends of the same call, so a host runs it
-    once; ``None`` is a fresh id."""
+    (``CallRequest.call_id``) identifies a call while retained on the host.
+    ``None`` gives a fresh id. Only ``resume`` guarantees observation without dispatch."""
 
     needs_sandbox: bool
 

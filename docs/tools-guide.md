@@ -419,24 +419,54 @@ agent = AgentDefinition(
 ```
 
 A method returns a `str`, an object with `.text` and `.images` (image file
-paths or bytes, sent as image content blocks), or any JSON value. An exception
-becomes a failed result with the traceback tail. Arguments are validated
-against the signature, so a parameter typed as a pydantic model arrives as
-that model. `RemoteRunner(endpoint, service, key, init)` calls a host you
-reach yourself, and `call_host(endpoint, service, method, args, key=...)`
-makes one call (with `await sandbox.endpoint()`). Every runner returns the same
-`CallResponse` (`text`, `images`, `error`, `storage`); `tools()` turns it into a
-`ToolResult`. From orchestration code, call a runner directly:
+paths or bytes), or a JSON value. The runner returns a `CallResponse`.
+Direct callers should inspect `error` and `uncertain` before using the result.
+Treat exception text from a remote service as private. A runtime tool records
+an unresolved effect on a service exception or lost reply.
+
+Use `RemoteRunner(endpoint, service, key, init)` for a fixed host or
+`call_host(endpoint, service, method, args, key=...)` for one request.
+An orchestration step can also use the thread's sandbox.
+
 ```python
 async with SandboxRunner("pipeline") as runner:
     result = await runner.call("stage", {}, key=thread_id, sandbox=sandbox)
 ```
 
-`RemoteRunner` and `SandboxRunner` reuse asynchronous HTTP connection pools;
-use an async context manager, or call `await runner.close()` when their owning
-worker or stage ends. HTTP calls have a total deadline, not only a socket-idle
-timeout. A transport failure reports that the call may have executed and is
-never automatically retried; only a rejected sandbox credential is refreshed.
+`RemoteRunner` and `SandboxRunner` pool connections. Use an async context
+manager or call `await runner.close()` when the worker or stage ends. A sandbox
+runner refreshes a credential once on the host's explicit authentication
+refusal. Disable automatic POST retries and redirects in any extra transport
+or proxy you supply.
+
+#### Recovering service tools
+
+Upgrade service hosts and sandbox images before the workers. Drain old
+workers and outstanding service calls first. Keep a host and its keys local
+to one trust domain. A key identifies one set of `init` values until host
+shutdown, even after a failed open. Choose a new key when they change.
+A new runtime tool dispatch uses `/v1/verified`. The host validates the
+original input and checks the resulting JSON values against admission.
+Keep constructors and validators deterministic and free of external writes.
+Changes to the service, instance, fixed endpoint or its headers require a
+fresh offer. Drain before changing code or the meaning of a key.
+
+The runtime may take over interrupted setup. After a possible invocation,
+built-in remote runners can only observe a retained call through `/v1/resume`.
+A lost observer leaves that work alone. A missing or mismatched result,
+an unsupported host, or an interrupted local or custom runner can leave
+an unresolved effect. Inspect `actant.runtime.tool_effect` and reconcile
+only after ruling out more work and obtaining external evidence for the same operation. Cancellation can
+leave a write in progress. A synchronous method can finish after the
+cancellation grace period.
+
+An ordinary `runner.call` can start work even with the same `call_id` after
+the host restarts or evicts a result. Direct callers that might lose a reply
+should save a distinct ID and the exact request before dispatch. On the two
+built-in remote runners use `await runner.resume(...)` with the same method,
+arguments, key, sandbox and ID to observe it. Deduplicate irreversible writes
+at the destination across independent tool requests and delayed sends.
+Never infer absence from a missing host record.
 
 A sandbox serves several named services from one host (`python -m
 actant.infra.sandbox.entry '{"host": {"services": {"name": "pkg.mod:Class"}}}'`, an
@@ -474,11 +504,14 @@ JSON of an `actant.infra.sandbox.StorageStatus` (read it with
 | `consecutive_failures` | Failed pushes since the last success |
 | `pending` | Completed calls not yet covered by a successful push |
 
-Warn when `consecutive_failures` is non-zero. The final push on shutdown is
-bounded the same way, so shutdown finishes even when storage is unreachable;
-`Sandbox.sync` and `close` never wait without bound. Each pull of a restore runs
-once; s5cmd retries a failed request (one part of an object) on its own, and
-progress (`restore: 812/1040 objects`) goes to the sandbox's stderr. A restore
+Warn when `consecutive_failures` is non-zero. The final host reply reports
+the last push. Without a matching success, Modal attempts a final disk sync
+before termination. A checked close confirms termination only. Verify durable
+storage separately for critical data. Both forced termination and a hung
+method can prevent a graceful final push.
+
+Each restore pulls once. s5cmd retries a failed request (one part of an object)
+on its own, and progress (`restore: 812/1040 objects`) goes to the sandbox's stderr. A restore
 that fails or outlasts its budget fails startup. Restored files take
 their objects' mtimes, so a push uploads only files changed since.
 

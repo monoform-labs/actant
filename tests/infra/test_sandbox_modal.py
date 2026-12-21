@@ -256,7 +256,12 @@ async def test_service_with_disk_sync_restores_then_serves_behind_a_connect_toke
 
     def post(endpoint: Endpoint, path: str, body: bytes, timeout: float) -> tuple[int, bytes]:
         posts.append((endpoint.headers[Header.AUTHORIZATION], path))
-        return (401, b"") if len(posts) == 1 else (200, b"")
+        final = host.StorageStatus(last_attempt_at=1, last_success_at=1)
+        return (
+            (401, b"")
+            if len(posts) == 1
+            else (200, host.CallResponse(text="stopped", storage=final).to_json())
+        )
 
     monkeypatch.setattr(host, "post", post)
     fake.execs.clear()
@@ -841,3 +846,44 @@ async def test_missing_provider_metadata_is_not_a_reclaim_signal(
         fake.sandbox.poll = _Aio(missing)
     with pytest.raises(RuntimeError):
         await provider.attach(SandboxSpec(backend="modal"), "sb-1")
+
+
+@pytest.mark.parametrize("state", ["empty", "missing", "stale", "failed", "ok"])
+async def test_disk_sync_requires_a_successful_final_storage_receipt(monkeypatch, state):
+    from actant.infra.sandbox.protocol import CallResponse, StorageStatus
+
+    fake = _FakeModal()
+    sandbox = ModalSandbox(fake.sandbox, {}, sync_argv=["sync"], service_port=9000)
+    status = StorageStatus(
+        last_attempt_at=2,
+        last_success_at=2 if state == "ok" else 1,
+        pending=state == "failed",
+        consecutive_failures=int(state == "failed"),
+    )
+    body = CallResponse(text="stopped", storage=status if state != "missing" else None).to_json()
+    monkeypatch.setattr(host, "post", lambda *args: (200, b"" if state == "empty" else body))
+    assert await sandbox.close_checked()
+    assert len(fake.execs) == (0 if state == "ok" else 1)
+    assert fake.terminated
+
+
+@pytest.mark.parametrize("failure", ["sync", "exit", "terminate"])
+async def test_cleanup_diagnostics_do_not_publish_credentials(monkeypatch, caplog, failure):
+    from actant.infra.sandbox import ExecResult
+
+    fake = _FakeModal()
+    sandbox = ModalSandbox(fake.sandbox, {}, sync_argv=["sync"])
+
+    async def fail(*args, **kwargs):
+        raise RuntimeError("private provider data")
+
+    if failure == "exit":
+        monkeypatch.setattr(
+            sandbox, "_bounded_sync", _async(ExecResult(3, "", "private diagnostics"))
+        )
+    elif failure == "sync":
+        monkeypatch.setattr(sandbox, "_bounded_sync", fail)
+    else:
+        fake.sandbox.terminate = _Aio(fail)
+    assert (await sandbox.close_checked()) == (failure != "terminate")
+    assert caplog.records and "private" not in caplog.text

@@ -64,6 +64,7 @@ import actant.infra.sandbox.entry as entry
 import actant.infra.sandbox.host as host
 from actant.infra.sandbox.access import SETUP_TIMEOUT_S, AccessSetup, SandboxAccess, run_argv
 from actant.infra.temporal import heartbeating
+from actant.infra.json_values import decode_object
 from actant.infra.sandbox.base import (
     Endpoint,
     Entry,
@@ -77,6 +78,7 @@ from actant.infra.sandbox.base import (
     inside as _inside,
 )
 from actant.infra.sandbox.protocol import (
+    CallResponse,
     EntryConfig,
     Header,
     HostConfig,
@@ -715,16 +717,15 @@ class ModalSandbox:
             try:
                 pushed = await self._bounded_sync(self._sync_argv)
                 if pushed.returncode:
-                    tail = pushed.stderr[-500:]
-                    _log.warning("%r: final push exited %d: %s", self, pushed.returncode, tail)
+                    _log.warning("%r: final push exited %d", self, pushed.returncode)
             except Exception:  # noqa: BLE001 -- close never raises
-                _log.warning("%r: final push failed", self, exc_info=True)
+                _log.warning("%r: final push failed", self)
         # ``terminate`` only requests the stop; wait so ``attach`` sees it finished.
         # ``wait`` raises for a sandbox that ended by timeout; that is still closed.
         try:
             await asyncio.wait_for(self._sandbox.terminate.aio(), API_SLACK_S)
         except Exception:  # noqa: BLE001 -- close never raises
-            _log.warning("%r: terminate failed", self, exc_info=True)
+            _log.warning("%r: terminate failed", self)
             return False
         try:
             await asyncio.wait_for(self._sandbox.wait.aio(raise_on_termination=False), API_SLACK_S)
@@ -745,11 +746,25 @@ class ModalSandbox:
                 assert endpoint is not None
                 # The host's final push may wait for a running one: two timeouts.
                 timeout = 2 * self._sync_timeout + API_SLACK_S
-                status, _ = await asyncio.to_thread(
+                status, data = await asyncio.to_thread(
                     host.post, endpoint, Route.SHUTDOWN, b"{}", timeout
                 )
-                if status != HTTPStatus.UNAUTHORIZED:
-                    return status == HTTPStatus.OK
+                if status == HTTPStatus.UNAUTHORIZED:
+                    continue
+                if status != HTTPStatus.OK:
+                    return False
+                reply = CallResponse.model_validate(decode_object(data.decode()), strict=True)
+                storage = reply.storage
+                if reply != CallResponse(text="stopped", storage=storage):
+                    return False
+                return self._sync_argv is None or (
+                    storage is not None
+                    and storage.last_attempt_at is not None
+                    and storage.last_success_at == storage.last_attempt_at
+                    and not storage.pending
+                    and not storage.consecutive_failures
+                    and storage.last_error is None
+                )
         return False
 
     def __repr__(self) -> str:
