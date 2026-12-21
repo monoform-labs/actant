@@ -8,6 +8,8 @@ message fails validation at the boundary instead of deep inside a handler.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import uuid
 from enum import StrEnum
 from typing import Any
@@ -20,6 +22,8 @@ class Route(StrEnum):
     CALL = "/v1/call"
     #: ``POST`` a :class:`CancelRequest`: the caller gave up on that call; stop it.
     CANCEL = "/v1/cancel"
+    #: Observe a matching run. Never start one, even after a host restart.
+    RESUME = "/v1/resume"
     #: Close every instance, push storage once more, answer, and exit.
     SHUTDOWN = "/v1/shutdown"
 
@@ -46,6 +50,27 @@ class CallRequest(_Message):
     #: another; a different request under a known id is refused (409). A caller that may
     #: send a call again (a retried tool call) gives it a stable id; the default is fresh.
     call_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1)
+
+    def fingerprint(self) -> str:
+        """Match JSON types even where Python equality conflates them."""
+        return wire_digest(self.model_dump())
+
+
+def wire_digest(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class ResumeRequest(_Message):
+    """Cannot be interpreted as a call, even on a host without this route."""
+
+    model_config = ConfigDict(extra="forbid")
+    call_id: str = Field(min_length=1)
+    fingerprint: str = Field(pattern="^[a-f0-9]{64}$")
+
+    @classmethod
+    def for_call(cls, request: CallRequest) -> ResumeRequest:
+        return cls(call_id=request.call_id, fingerprint=request.fingerprint())
 
 
 class CancelRequest(_Message):
@@ -98,8 +123,15 @@ class CallResponse(_Message):
     #: Only from a host that pushes storage; absent on the wire otherwise.
     storage: StorageStatus | None = None
 
+    #: Sent only on a successful resume. Names the exact call observed.
+    observed: str | None = None
+    #: The host or transport lost the outcome after the call could have started.
+    uncertain: bool = False
+
     def to_json(self) -> bytes:
-        exclude = {"storage"} if self.storage is None else None
+        exclude = {name for name in ("storage", "observed") if getattr(self, name) is None}
+        if not self.uncertain:
+            exclude.add("uncertain")
         return self.model_dump_json(exclude=exclude).encode()
 
 

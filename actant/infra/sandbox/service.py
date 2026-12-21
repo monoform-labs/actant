@@ -31,11 +31,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Protocol
 
-from pydantic import ValidationError
+from actant.infra.json_values import decode_object
 
 if TYPE_CHECKING:
     import httpx
@@ -43,7 +44,13 @@ if TYPE_CHECKING:
 import actant.infra.sandbox.host as host
 from actant.infra.temporal import heartbeating
 from actant.infra.sandbox.base import Endpoint, Sandbox
-from actant.infra.sandbox.protocol import CallRequest, CallResponse, CancelRequest, Route
+from actant.infra.sandbox.protocol import (
+    CallRequest,
+    CallResponse,
+    CancelRequest,
+    ResumeRequest,
+    Route,
+)
 
 DEFAULT_CALL_TIMEOUT_S = 600.0
 #: Concurrent connections one runner holds to service hosts. A call past the cap waits
@@ -93,7 +100,51 @@ class LocalRunner:
         return await host.call_method(self.instance, method, args)
 
 
-class RemoteRunner:
+class _HostRunner(ABC):
+    service: str
+    init: dict[str, object]
+
+    @abstractmethod
+    def _key(self, key: str | None) -> str | None: ...
+
+    @abstractmethod
+    async def _dispatch(
+        self, request: CallRequest | ResumeRequest, sandbox: Sandbox | None
+    ) -> CallResponse: ...
+
+    async def call(
+        self,
+        method: str,
+        args: Mapping[str, object],
+        *,
+        key: str | None = None,
+        sandbox: Sandbox | None = None,
+        call_id: str | None = None,
+    ) -> CallResponse:
+        target = self._key(key)
+        if target is None:
+            return CallResponse(error="SandboxRunner.call needs a key")
+        request = _call(self.service, target, self.init, method, args, call_id)
+        return await self._dispatch(request, sandbox)
+
+    async def resume(
+        self,
+        method: str,
+        args: Mapping[str, object],
+        *,
+        key: str | None = None,
+        sandbox: Sandbox | None = None,
+        call_id: str,
+    ) -> CallResponse:
+        """Only observe the retained request. Losing the observer cannot stop it."""
+        target = self._key(key)
+        if target is None or not call_id:
+            return _unknown()[1]
+        request = _call(self.service, target, self.init, method, args, call_id)
+        return await self._dispatch(ResumeRequest.for_call(request), sandbox)
+
+
+class RemoteRunner(_HostRunner):
     """Runs methods of the host's ``service``. ``key`` names the host-side instance,
     created from ``init`` on its first call."""
 
@@ -128,21 +179,16 @@ class RemoteRunner:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
-    async def call(
-        self,
-        method: str,
-        args: Mapping[str, object],
-        *,
-        key: str | None = None,
-        sandbox: Sandbox | None = None,
-        call_id: str | None = None,
+    def _key(self, key: str | None) -> str:
+        return self.key
+
+    async def _dispatch(
+        self, request: CallRequest | ResumeRequest, sandbox: Sandbox | None
     ) -> CallResponse:
-        del key, sandbox
-        request = _call(self.service, self.key, self.init, method, args, call_id)
         return (await _send(self.endpoint, request, self.timeout, self._client))[1]
 
 
-class SandboxRunner:
+class SandboxRunner(_HostRunner):
     """Runs methods of ``service`` (a name in ``SandboxSpec.services``) on ``sandbox``'s
     host, one instance per ``key`` (a tool passes its thread id), created from ``init``.
     A connect credential the host rejects is refreshed once through
@@ -183,26 +229,24 @@ class SandboxRunner:
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
-    async def call(
-        self,
-        method: str,
-        args: Mapping[str, object],
-        *,
-        key: str | None = None,
-        sandbox: Sandbox | None = None,
-        call_id: str | None = None,
+    def _key(self, key: str | None) -> str | None:
+        return key
+
+    async def _dispatch(
+        self, request: CallRequest | ResumeRequest, sandbox: Sandbox | None
     ) -> CallResponse:
+        timeout, client = self.timeout, self._client
         endpoint = await sandbox.endpoint() if sandbox is not None else None
         if sandbox is None or endpoint is None:
+            if isinstance(request, ResumeRequest):
+                return _unknown()[1]
             return CallResponse(error="this sandbox serves no services (SandboxSpec.services)")
-        if key is None:
-            return CallResponse(error="SandboxRunner.call needs a key")
-        request = _call(self.service, key, self.init, method, args, call_id)
-        status, response = await _send(endpoint, request, self.timeout, self._client)
-        if status == HTTPStatus.UNAUTHORIZED:  # rejected before running: safe to retry
+        status, response = await _send(endpoint, request, timeout, client)
+        if status == HTTPStatus.UNAUTHORIZED:
             endpoint = await sandbox.endpoint(refresh=True)
-            assert endpoint is not None
-            _, response = await _send(endpoint, request, self.timeout, self._client)
+            if endpoint is None:
+                return _unknown()[1]
+            _, response = await _send(endpoint, request, timeout, client)
         return response
 
 
@@ -233,12 +277,15 @@ def _call(
     request = CallRequest(
         service=service, key=key, init=dict(init), method=method, args=dict(args)
     )
-    return request if call_id is None else request.model_copy(update={"call_id": call_id})
+    if call_id is not None:
+        request = request.model_copy(update={"call_id": call_id})
+    # Capture the exact wire values before resolving or refreshing a credential.
+    return CallRequest.model_validate(decode_object(request.model_dump_json()), strict=True)
 
 
 async def _send(
     endpoint: Endpoint,
-    request: CallRequest,
+    request: CallRequest | ResumeRequest,
     timeout: float,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[int | None, CallResponse]:
@@ -249,7 +296,7 @@ async def _send(
 
 async def _post(
     endpoint: Endpoint,
-    request: CallRequest,
+    request: CallRequest | ResumeRequest,
     timeout: float,
     client: httpx.AsyncClient | None = None,
 ) -> tuple[int | None, CallResponse]:
@@ -260,28 +307,62 @@ async def _post(
     if client is None:
         async with httpx.AsyncClient(trust_env=False) as owned:
             return await _post(endpoint, request, timeout, owned)
+    observing = isinstance(request, ResumeRequest)
+    route = Route.RESUME if observing else Route.CALL
     try:
         async with asyncio.timeout(timeout):
             response = await client.post(
-                endpoint.url.rstrip("/") + Route.CALL,
+                endpoint.url.rstrip("/") + route,
                 content=request.model_dump_json().encode(),
                 headers={"Content-Type": "application/json", **endpoint.headers},
                 timeout=timeout,
+                follow_redirects=False,
             )
         status, data = response.status_code, response.content
     except asyncio.CancelledError:
-        await _abandon(endpoint, request.call_id, client)
+        if not observing:
+            await _abandon(endpoint, request.call_id, client)
         raise
-    except (OSError, httpx.HTTPError) as error:
-        await _abandon(endpoint, request.call_id, client)
-        return None, CallResponse(
-            error=f"service host call to {endpoint.url} failed and may have run: {error}"
-        )
+    except (OSError, httpx.HTTPError):
+        if not observing:
+            await _abandon(endpoint, request.call_id, client)
+        return _unknown()
+    return _reply(status, data, request.fingerprint if observing else None)
+
+
+def _unknown() -> tuple[None, CallResponse]:
+    return None, CallResponse(
+        error="service host did not confirm the result and the call may have run",
+        uncertain=True,
+    )
+
+
+def _reply(status: int, data: bytes, expected: str | None) -> tuple[int | None, CallResponse]:
+    """A proxy status or incomplete body cannot confirm either success or rejection."""
     try:
-        return status, CallResponse.model_validate_json(data)
-    except ValidationError:
-        tail = data[-1000:].decode(errors="replace")
-        return status, CallResponse(error=f"service host returned HTTP {status}: {tail}")
+        value = decode_object(data.decode("utf-8"))
+        if not {"text", "images", "error", "terminal"} <= value.keys():
+            return _unknown()
+        response = CallResponse.model_validate(value, strict=True)
+    except (ValueError, RecursionError):
+        return _unknown()
+    if status == HTTPStatus.UNAUTHORIZED and response == CallResponse(
+        error="bad or missing bearer token"
+    ):
+        return status, response
+    if response.observed != expected or (response.terminal and response.error is not None):
+        return _unknown()
+    if status == HTTPStatus.OK:
+        # Older hosts can report an exception after partial execution without a flag.
+        if response.error is not None:
+            return status, response.model_copy(update={"uncertain": True})
+        if response.uncertain:
+            return _unknown()
+        return status, response
+    if response.error and response == CallResponse(error=response.error):
+        if status == HTTPStatus.NOT_FOUND and response.error.startswith("unknown service"):
+            return status, response
+    return _unknown()
 
 
 async def _abandon(endpoint: Endpoint, call_id: str, client: httpx.AsyncClient) -> None:
@@ -290,12 +371,14 @@ async def _abandon(endpoint: Endpoint, call_id: str, client: httpx.AsyncClient) 
 
     async def send() -> None:
         with contextlib.suppress(Exception):
-            await client.post(
-                endpoint.url.rstrip("/") + Route.CANCEL,
-                content=CancelRequest(call_id=call_id).model_dump_json().encode(),
-                headers={"Content-Type": "application/json", **endpoint.headers},
-                timeout=CANCEL_SEND_S,
-            )
+            async with asyncio.timeout(CANCEL_SEND_S):
+                await client.post(
+                    endpoint.url.rstrip("/") + Route.CANCEL,
+                    content=CancelRequest(call_id=call_id).model_dump_json().encode(),
+                    headers={"Content-Type": "application/json", **endpoint.headers},
+                    timeout=CANCEL_SEND_S,
+                    follow_redirects=False,
+                )
 
     # Shielded: a caller cancelled again stops waiting, and the cancel is still sent.
     await asyncio.shield(asyncio.ensure_future(send()))

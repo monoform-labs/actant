@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from collections.abc import Mapping
@@ -51,6 +52,7 @@ from actant.tools.admission import (
 from actant.tools.base import MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 from actant.tools.function import FunctionTool, FunctionToolInvocation
+from actant.tools.service import ServiceTool
 
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
@@ -188,7 +190,10 @@ class ToolActivities:
         tool = agent.allowed_tool(record.name)
         if tool is None:
             raise _Refusal("Tool not found")
-        if retried_host() and getattr(tool, "retry_safe", False) is not True:
+        # A fresh local run has no shared service operation ID with the lost run.
+        if retried_host() and (
+            isinstance(tool, ServiceTool) or getattr(tool, "retry_safe", False) is not True
+        ):
             raise _Refusal("a retried hosting activity requires a retry_safe tool")
         return agent, tool, self._check_policy(agent, tool, permitted.contract)
 
@@ -286,6 +291,13 @@ class ToolActivities:
             if not setup:
                 return await self._observed(record)
             try:
+                recovering = setup.prior_invocation and isinstance(tool, ServiceTool)
+                if (
+                    recovering
+                    and getattr(tool, "needs_sandbox", False)
+                    and (not permitted or not permitted.workspace)
+                ):
+                    raise ValueError("recovery requires the admitted service workspace")
                 ctx = await self._call_context(
                     agent,
                     tool,
@@ -296,6 +308,14 @@ class ToolActivities:
                 )
                 if ctx is None:
                     return await self._observed(record)
+                if recovering:
+                    target = setup.operation_id
+                    if setup.publication is None:
+                        # No prior effect receipt. Older workers used these two fields.
+                        if ":" in record.thread_id or ":" in record.id:
+                            raise ValueError("ambiguous legacy service id")
+                        target = f"{record.thread_id}:{record.id}"
+                    ctx = replace(ctx, resume_service_id=target)
                 with calling(ctx):
                     invocation = await tool.build(record.args, ctx)
             except Exception:  # noqa: BLE001

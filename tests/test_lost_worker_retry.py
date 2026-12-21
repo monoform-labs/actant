@@ -30,7 +30,7 @@ from actant.runtime.temporal.types import ExecuteInput, ExecuteOutcome, RunTurnI
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from actant.runtime.types.threads import RunStatus
 from actant.infra.sandbox import Endpoint, RemoteRunner, host
-from actant.infra.sandbox.protocol import CallRequest, Route
+from actant.infra.sandbox.protocol import CallRequest, ResumeRequest, Route
 from actant.tools import ToolRegistry, tools
 from actant.tools.calls import ToolCallStatus
 from runtime_fixtures import lose_first_turn_heartbeats, static_agents
@@ -114,10 +114,11 @@ class _Place:
 
 
 class _Serving(host.Host):
-    async def call(self, request: CallRequest) -> Any:
-        if request.call_id in self.calls:
-            _Place.gate.set()  # the lost call, sent again, finishes only once it attached
-        return await super().call(request)
+    async def resume(self, request: ResumeRequest) -> Any:
+        entry = self.calls.get(request.call_id)
+        if entry and entry.fingerprint == request.fingerprint:
+            _Place.gate.set()  # Finish only once the retry observes the lost call.
+        return await super().resume(request)
 
 
 async def test_a_service_call_lost_with_its_worker_attaches_to_its_run_and_the_run_goes_on() -> (

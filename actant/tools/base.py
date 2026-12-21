@@ -129,6 +129,8 @@ class CallContext:
     invocation_token: str | None = field(default=None, repr=False, compare=False)
     #: The effective function arguments the admission policy saw, after validation.
     admitted_arguments: str | None = field(default=None, repr=False, compare=False)
+    #: A previous worker may have sent this service call. Only observe that exact run.
+    resume_service_id: str | None = field(default=None, repr=False, compare=False)
 
 
 _CURRENT: ContextVar[CallContext | None] = ContextVar("actant_current_call", default=None)

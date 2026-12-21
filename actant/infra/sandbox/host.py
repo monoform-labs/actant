@@ -20,6 +20,7 @@ its own code makes (setup, stages, checks) on another, without filtering.
 Protocol (JSON bodies, typed in :mod:`actant.infra.sandbox.protocol`)::
 
     POST /v1/call CallRequest -> CallResponse
+    POST /v1/resume ResumeRequest -> observe a retained call without dispatch
     POST /v1/cancel CancelRequest -> stop that call (its method sees CancelledError)
     POST /v1/shutdown         -> close instances, push, exit
 
@@ -90,6 +91,7 @@ from actant.infra.sandbox.protocol import (
     Image,
     InlineSource,
     PushConfig,
+    ResumeRequest,
     Route,
     ServiceConfig,
     StorageStatus,
@@ -250,7 +252,7 @@ def encode_output(output: object) -> CallResponse:
 def failure(error: BaseException) -> CallResponse:
     """An exception as a response the model can correct from; the tail keeps it short."""
     tail = "".join(traceback.format_exception(error)[-3:])
-    return CallResponse(error=f"{type(error).__name__}: {error}\n{tail}")
+    return CallResponse(error=f"{type(error).__name__}: {error}\n{tail}", uncertain=True)
 
 
 #: The service the host call running in this context serves (``"tools"``), set around each
@@ -409,7 +411,7 @@ class _Call:
     """One call id's run: the request that started it, and its task. A call cancelled
     before it arrived has no request and a cancelled task."""
 
-    request: CallRequest | None
+    fingerprint: str | None
     task: asyncio.Future[CallResponse]
     #: ``time.monotonic()`` when the task finished.
     finished: float | None = None
@@ -467,6 +469,13 @@ class Host:
             raise
 
     async def call(self, request: CallRequest) -> tuple[HTTPStatus, CallResponse]:
+        try:
+            request = CallRequest.model_validate(request.model_dump(), strict=True).model_copy(
+                deep=True
+            )
+            fingerprint = request.fingerprint()
+        except (TypeError, ValueError, RecursionError):
+            return HTTPStatus.BAD_REQUEST, CallResponse(error="invalid service request")
         if request.service not in self.services:
             return HTTPStatus.NOT_FOUND, CallResponse(
                 error=f"unknown service {request.service!r}; served: {sorted(self.services)}"
@@ -478,18 +487,33 @@ class Host:
         entry = self.calls.get(request.call_id)
         if entry is None:
             self._forget_finished()
-            entry = _Call(request, asyncio.create_task(self._run(request)))
+            entry = _Call(fingerprint, asyncio.create_task(self._run(request)))
             entry.task.add_done_callback(entry.finish)
             self.calls[request.call_id] = entry
-        elif entry.request is not None and entry.request != request:
+        return await self._observe(entry, fingerprint)
+
+    async def resume(self, request: ResumeRequest) -> tuple[HTTPStatus, CallResponse]:
+        """Hold the selected task even if the host evicts it as it completes."""
+        entry = self.calls.get(request.call_id)
+        if entry is None or entry.fingerprint is None:
+            return HTTPStatus.GONE, CallResponse(error="no retained service call")
+        status, result = await self._observe(entry, request.fingerprint)
+        if status == HTTPStatus.OK:
+            result = result.model_copy(update={"observed": entry.fingerprint})
+        return status, result
+
+    async def _observe(self, entry: _Call, fingerprint: str) -> tuple[HTTPStatus, CallResponse]:
+        if entry.fingerprint is not None and entry.fingerprint != fingerprint:
             return HTTPStatus.CONFLICT, CallResponse(
-                error=f"call id {request.call_id!r} already names a different call"
+                error="call id already names a different call"
             )
         # Shielded: a caller that goes away leaves the call running for a retry to attach.
         await asyncio.wait([entry.task])  # never cancels it
         if entry.task.cancelled():
-            return HTTPStatus.OK, CallResponse(error="cancelled: its caller gave up on it")
-        return HTTPStatus.OK, entry.task.result()
+            return HTTPStatus.OK, CallResponse(
+                error="cancelled: its caller gave up on it", uncertain=True
+            )
+        return HTTPStatus.OK, entry.task.result().model_copy(deep=True)
 
     async def cancel(self, call_id: str) -> CallResponse:
         """Stop ``call_id``: cancel its task, so an ``async def`` method sees
@@ -659,6 +683,12 @@ class Host:
         except (ValueError, asyncio.IncompleteReadError) as error:
             bad = CallResponse(error=f"malformed request: {error}")
             return HTTPStatus.BAD_REQUEST, bad, True
+        if path == Route.RESUME:
+            try:
+                request = ResumeRequest.model_validate_json(body)
+            except ValidationError:
+                return HTTPStatus.BAD_REQUEST, CallResponse(error="bad resume request"), close
+            return *(await self.resume(request)), close
         if path == Route.CANCEL:
             try:
                 call_id = CancelRequest.model_validate_json(body).call_id
