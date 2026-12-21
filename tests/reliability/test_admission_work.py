@@ -72,3 +72,44 @@ async def test_admission_after_rollback_has_one_durable_result():
         assert saved == attempted
         assert repair.transactions == 1
         print(f"attempts=2 repair={repair}")
+
+
+async def test_claiming_an_ordered_prefix_has_bounded_sql():
+    from temporalio.converter import DataConverter
+
+    async with postgres_stores("claim_" + uuid4().hex) as stores:
+        runtime = AgentRuntime(client=Mock(), stores=stores)
+        async with stores.thread_transaction("a", "t") as tx:
+            for index in range(129):
+                await runtime.admit_message(tx, "x" * 256, key=f"msg-{index}")
+            offered = [
+                admission.decode(tx, row).message for row in await tx.receipts.ordered("inbox")
+            ]
+            with measure(stores) as work:
+                selected = await admission.available(tx, list(reversed(offered[:128])))
+                assert selected == offered[:128]
+                await admission.claim(tx, selected, run_id="r", generation=1, execution_id="e")
+                await admission.verify_batch(tx, "r", selected)
+            assert work.statements <= 20
+            assert await admission.available(tx, offered) == offered[128:]
+            encoded = await DataConverter.default.encode([selected])
+            print(f"inputs={len(selected)} {work} bytes={sum(p.ByteSize() for p in encoded)}")
+
+
+async def test_partial_update_aborts_the_entire_writer_even_if_caught():
+    from dataclasses import replace
+    from actant.runtime.interfaces.receipts import Receipt, replace_many
+
+    async with postgres_stores("partial_" + uuid4().hex) as stores:
+        original = [Receipt("input", str(i), {"index": i}, position=i) for i in range(2)]
+        async with stores.thread_transaction("a", "t") as tx:
+            for row in original:
+                await tx.receipts.put(row)
+        with pytest.raises(RuntimeError, match="transaction"):
+            async with stores.thread_transaction("a", "t") as tx:
+                await tx.receipts.put(replace(original[1], state="withdrawn"))
+                changes = [(r, replace(r, state="claimed")) for r in original]
+                with pytest.raises(ValueError, match="changed"):
+                    await replace_many(tx.receipts, changes)
+        async with stores.thread_transaction("a", "t") as tx:
+            assert await tx.receipts.ordered("input") == original

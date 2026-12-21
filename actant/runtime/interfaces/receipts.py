@@ -50,3 +50,38 @@ async def read_many(store: ReceiptStore, kind: str, keys: Sequence[str]) -> dict
         if row is not None:
             rows[key] = row
     return rows
+
+
+@runtime_checkable
+class _PrefixReader(Protocol):
+    async def ordered_through(self, kind: str, *, state: str, position: int) -> list[Receipt]: ...
+
+
+async def read_prefix(
+    store: ReceiptStore, kind: str, *, state: str, position: int
+) -> list[Receipt]:
+    if isinstance(store, _PrefixReader):
+        return await store.ordered_through(kind, state=state, position=position)
+    rows = await store.ordered(kind, state=state)
+    return [row for row in rows if row.position <= position]
+
+
+@runtime_checkable
+class _BatchWriter(Protocol):
+    async def replace_many(self, changes: Sequence[tuple[Receipt, Receipt]]) -> None: ...
+
+
+async def replace_many(store: ReceiptStore, changes: Sequence[tuple[Receipt, Receipt]]) -> None:
+    """Apply already verified changes in the writer that read the originals."""
+    identities = {(old.kind, old.key) for old, _ in changes}
+    if len(identities) != len(changes) or any(
+        (old.kind, old.key, old.scope, old.position)
+        != (new.kind, new.key, new.scope, new.position)
+        for old, new in changes
+    ):
+        raise ValueError("batch updates must preserve distinct receipt identities")
+    if isinstance(store, _BatchWriter):
+        await store.replace_many(changes)
+    else:
+        for _, replacement in changes:
+            await store.put(replacement)

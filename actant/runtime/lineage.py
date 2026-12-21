@@ -335,12 +335,15 @@ class Opening:
 async def partition(tx: LockedThread, batch: list[InboundMessage]) -> Opening:
     # An unread claim can return to the head of an otherwise homogeneous
     # queue after the checks at admission. Keep the entire suffix in order.
+    parents = await read_many(
+        tx.receipts, "parent", [m.request_id for m in batch if m.request_id is not None]
+    )
     first = True
     link = None
     for index, message in enumerate(batch):
         if message.request_id is None:
             continue
-        requested = await read(tx, "parent", message.request_id, position=message.position)
+        requested = _decode(parents.get(message.request_id), position=message.position)
         if not first and requested != link:
             return Opening(batch[:index], link, batch[index:])
         first, link = False, requested

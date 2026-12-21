@@ -74,3 +74,23 @@ async def test_signal_order_cannot_skip_input_or_publish_an_unseen_suffix(stores
         assert await admission.available(tx, messages) == messages[1:]
         first = await admission.lookup(tx, messages[0].request_id)
         assert first and first.terminal and first.turn_id == "turn" and first.run_id == "r"
+
+
+@pytest.mark.parametrize("failure", ["withdrawn", "duplicate", "changed"])
+async def test_rejected_tail_cannot_leave_a_partial_claim(stores, failure):
+    from test_batch_replay import admit
+
+    first = await admit(stores, "first")
+    last = await admit(stores, "last")
+    async with stores.thread_transaction("a", "t") as tx:
+        if failure == "withdrawn":
+            assert last.request_id is not None
+            await admission.cancel_pending(tx, last.request_id)
+        elif failure == "duplicate":
+            last = first
+        else:
+            last = replace(last, content="changed")
+        with pytest.raises(ValueError):
+            await admission.claim(tx, [first, last], run_id="r", generation=1, execution_id="e")
+        assert await admission.available(tx, [first]) == [first]
+        assert not await tx.receipts.ordered("inbox", state="claimed")

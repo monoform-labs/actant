@@ -30,6 +30,7 @@ from actant.runtime.stores.postgres.bound import (
     lock_thread,
 )
 from actant.runtime.session import message_to_parts, tool_result_content, tool_result_payload
+from actant.runtime.stores.postgres.receipts import update_batch
 from actant.runtime.stores.postgres.conversion import (
     message_from_header,
     message_part_row,
@@ -765,7 +766,23 @@ class _Receipts:
                 )
             )
 
+    async def replace_many(self, changes: Sequence[tuple[Receipt, Receipt]]) -> None:
+        async with self._view.use(write=True) as session:
+            if session.get_bind().dialect.name == "postgresql":
+                await update_batch(session, self._view.key, changes)
+            else:
+                for _, replacement in changes:
+                    await self.put(replacement)
+
     async def ordered(self, kind: str, *, state: str | None = None) -> list[Receipt]:
+        return await self._ordered(kind, state=state, through=None)
+
+    async def ordered_through(self, kind: str, *, state: str, position: int) -> list[Receipt]:
+        return await self._ordered(kind, state=state, through=position)
+
+    async def _ordered(
+        self, kind: str, *, state: str | None, through: int | None
+    ) -> list[Receipt]:
         async with self._view.use() as session:
             m = ActantReceiptModel
             statement = select(m).where(
@@ -773,6 +790,8 @@ class _Receipts:
             )
             if state is not None:
                 statement = statement.where(m.state == state)
+            if through is not None:
+                statement = statement.where(m.position <= through)
             rows = await session.scalars(
                 statement.order_by(m.position, m.key).execution_options(populate_existing=True)
             )

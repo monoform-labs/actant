@@ -16,7 +16,7 @@ from actant.infra.blocks import BLOCKS
 import actant.runtime.notes as notes
 from actant.runtime.addresses import receiving_route
 from actant.runtime.carry import Carried
-from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.receipts import Receipt, read_many, read_prefix, replace_many
 from actant.runtime.interfaces.stores import LockedThread
 import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
@@ -312,11 +312,13 @@ async def _refuse(tx: LockedThread, item: Envelope, scope: str, reason: str) -> 
 async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[InboundMessage]:
     """Recover the accepted prefix and refuse grants incompatible with a committed owner."""
     carried = Carried(offered)
+    keys = [msg.request_id for msg in offered if msg.request_id and msg.position is not None]
+    hints = await read_many(tx.receipts, "inbox", keys)
     bound = 0
     for msg in offered:
         if not msg.request_id or msg.position is None:
             continue
-        item = await tx.receipts.get("inbox", msg.request_id)
+        item = hints.get(msg.request_id)
         if item is None or item.position != msg.position:
             # A stale hint conveys no authority. Retrying the whole local
             # activity would block independent, valid requests behind it.
@@ -326,12 +328,10 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
             bound = max(bound, item.position)
     if not bound:
         return carried.messages()
-    rows = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+    rows = await read_prefix(tx.receipts, "inbox", state=SubmissionState.ACCEPTED, position=bound)
     route = receiving_route()
     binding: ThreadInput | AgentThread | None = None
     for row in rows:
-        if row.position > bound:
-            break
         item = decode(tx, row)
         if route is not None and route != (row.scope, item.receipt.workflow_id):
             break
@@ -358,7 +358,12 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
 
 async def _owned(tx: LockedThread, message: InboundMessage) -> tuple[Receipt, Envelope]:
     assert message.request_id is not None
-    row = await tx.receipts.get("inbox", message.request_id)
+    return _check_input(tx, message, await tx.receipts.get("inbox", message.request_id))
+
+
+def _check_input(
+    tx: LockedThread, message: InboundMessage, row: Receipt | None
+) -> tuple[Receipt, Envelope]:
     if row is None:
         raise ValueError("missing accepted input")
     item = decode(tx, row)
@@ -375,12 +380,13 @@ async def verify_inputs(tx: LockedThread, run_id: str, messages: list[InboundMes
     owner = await generations.generation(tx, run_id)
     if owner is None or owner.run_id != run_id:
         raise ValueError("missing owner for claimed input")
+    rows = await read_many(tx.receipts, "inbox", [m.request_id for m in durable if m.request_id])
     seen: set[str] = set()
     for message in durable:
         if not message.request_id or message.request_id in seen:
             raise ValueError("missing or repeated input identity")
         seen.add(message.request_id)
-        row, item = await _owned(tx, message)
+        row, item = _check_input(tx, message, rows.get(message.request_id))
         r = item.receipt
         if (
             r.state != SubmissionState.CLAIMED
@@ -432,8 +438,14 @@ async def claim(
         return
     pending = await _unread(tx, run_id)
     last = max((p.claim_order or 0 for p in pending), default=0)
+    keys = [m.request_id for m in durable if m.request_id is not None]
+    if len(set(keys)) != len(keys):
+        raise ValueError("input was already claimed")
+    rows = await read_many(tx.receipts, "inbox", keys)
+    changes: list[tuple[Receipt, Receipt]] = []
     for index, message in enumerate(durable, start=last + 1):
-        row, item = await _owned(tx, message)
+        assert message.request_id is not None
+        row, item = _check_input(tx, message, rows.get(message.request_id))
         if item.receipt.state != SubmissionState.ACCEPTED:
             raise ValueError("input was already claimed")
         receipt = replace(
@@ -443,9 +455,9 @@ async def claim(
             generation=generation,
             execution_id=execution_id,
         )
-        await tx.receipts.put(
-            encode(replace(item, receipt=receipt, claim_order=index), scope=row.scope)
-        )
+        updated = encode(replace(item, receipt=receipt, claim_order=index), scope=row.scope)
+        changes.append((row, updated))
+    await replace_many(tx.receipts, changes)
 
 
 async def cover(
