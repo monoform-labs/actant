@@ -18,7 +18,7 @@ from dataclasses import dataclass, field, replace
 from itertools import count
 
 from actant.infra.blocks import BLOCKS, Block, CompactionBlock
-from actant.core import JSONObject, new_id
+from actant.core import JSONObject
 from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
 from actant.runtime.session import tool_result_blocks
@@ -264,29 +264,32 @@ class InMemoryMessageStore(_Writer):
         name: str,
         result: object,
     ) -> MessageRecord:
-        del turn_id
-        existing = next(
-            (
-                m
-                for m in self._messages.get((agent_id, thread_id), [])
-                if m.role == "tool" and m.tool_call_id == tool_call_id
-            ),
-            None,
-        )
-        if existing is not None:
-            return MessageRecord(new_id("msg"), agent_id, thread_id, deepcopy(existing))
-        blocks = tool_result_blocks(result)
-        return await self._append(
-            agent_id,
-            thread_id,
-            Message(
-                role="tool",
-                content=list(blocks) if blocks else _json_text(result),
-                tool_call_id=tool_call_id,
-                name=name,
-                tag=f"tool:{name}",
-            ),
-        )
+        async with self._lock(agent_id, thread_id):
+            rows = self._messages.get((agent_id, thread_id), [])
+            for message in rows:
+                if message.role == "tool" and message.tool_call_id == tool_call_id:
+                    assert message.id is not None
+                    return MessageRecord(message.id, agent_id, thread_id, deepcopy(message))
+            blocks = tool_result_blocks(result)
+            return self._append_locked(
+                agent_id,
+                thread_id,
+                Message(
+                    role="tool",
+                    content=list(blocks) if blocks else _json_text(result),
+                    tool_call_id=tool_call_id,
+                    name=name,
+                    tag=f"tool:{name}",
+                ),
+                turn_id,
+            )
+
+    async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
+        return {
+            m.tool_call_id
+            for m in self._messages.get((agent_id, thread_id), [])
+            if m.role == "tool" and m.tool_call_id is not None
+        }
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
         return deepcopy(self._messages.get((agent_id, thread_id), []))

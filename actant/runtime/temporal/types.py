@@ -474,11 +474,34 @@ class TurnResult:
 
 
 @dataclass(frozen=True)
+class ToolGroupInput:
+    agent_id: str
+    thread_id: str
+    run_id: str
+    turn_id: str
+    group_id: str
+    call_ids: list[str]
+
+    @classmethod
+    def for_turn(cls, payload: ThreadInput, turn: TurnResult) -> ToolGroupInput:
+        first = turn.tool_calls[0]
+        return cls(
+            payload.agent_id,
+            payload.thread_id,
+            first.run_id,
+            turn.turn_id,
+            first.group_id,
+            [c.id for c in turn.tool_calls],
+        )
+
+
+@dataclass(frozen=True)
 class AdmitInput:
     agent_id: str
     thread_id: str
     run_id: str
     tool_call_id: str
+    allow_wait: bool = True
 
 
 @dataclass(frozen=True)

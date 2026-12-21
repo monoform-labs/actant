@@ -113,7 +113,13 @@ class MessageStore(Protocol):
         tool_call_id: str,
         name: str,
         result: object,
-    ) -> MessageRecord: ...
+    ) -> MessageRecord:
+        """Publish one result per (agent, thread, call), even across concurrent retries."""
+        ...
+
+    async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
+        """Call IDs with a durable result in this transcript, including compacted history."""
+        ...
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
         """The full transcript, compaction rows included: for viewing and replay."""

@@ -303,7 +303,12 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities() -> None:
             if event.HasField("marker_recorded_event_attributes"):
                 markers.append(event.marker_recorded_event_attributes.marker_name)
         assert scheduled == ["run_turn", "admit_tool", "execute_tool", "run_turn"]
-        assert markers == ["core_local_activity"] * 3
+        assert markers == [
+            "core_local_activity",
+            "core_patch",
+            "core_local_activity",
+            "core_local_activity",
+        ]
 
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         assert [(m.role, m.content) for m in messages] == [

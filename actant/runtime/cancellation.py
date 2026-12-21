@@ -9,12 +9,50 @@ still in flight wrote after it. Idempotent, so running it twice is harmless.
 
 from __future__ import annotations
 
-from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime.types.threads import ThreadStatus
-from actant.tools.calls import ToolCallStatus
+from actant.runtime.interfaces.stores import RuntimeStores, ThreadProjections
+from actant.runtime.types.threads import AgentThread, ThreadStatus
+from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 #: The result an open tool call is closed with: no tool ran to completion.
 CANCELLED_RESULT = {"status": "cancelled", "reason": "session_cancelled"}
+
+
+async def repair_calls(
+    tx: ThreadProjections,
+    thread: AgentThread,
+    records: list[ToolCallRecord],
+    *,
+    cancelled: bool,
+    reason: str | None = None,
+) -> None:
+    """Close unresolved calls and publish the winning result for each call."""
+    if not records:
+        return
+    paired = await tx.messages.tool_result_ids(thread.agent_id, thread.id)
+    terminal = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
+    for record in sorted(records, key=lambda item: (item.turn_index, item.id)):
+        if (record.agent_id, record.thread_id) != (thread.agent_id, thread.id):
+            continue
+        if record.status not in terminal:
+            await tx.tool_calls.update_status(
+                record.id,
+                ToolCallStatus.COMPLETED if cancelled else ToolCallStatus.FAILED,
+                result=dict(CANCELLED_RESULT)
+                if cancelled
+                else {"error": f"run failed; tool outcome uncertain: {reason or 'unknown'}"},
+            )
+            # A surviving worker may have finished while we were closing this call.
+            record = await tx.tool_calls.get(record.id)
+        if record.id in paired:
+            continue
+        await tx.messages.append_tool_result(
+            record.agent_id,
+            record.thread_id,
+            record.turn_id,
+            record.id,
+            record.name,
+            record.result if record.result is not None else {"error": "No result"},
+        )
 
 
 async def record_cancelled(stores: RuntimeStores, agent_id: str, thread_id: str) -> None:

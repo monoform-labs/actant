@@ -168,6 +168,11 @@ and consistent message order. Direct transcript appends must wait for
 pending writes on the same agent and thread. Upgrade writers that share
 threads together. The built-in stores need no schema migration for this.
 
+Serialize `append_tool_result` lookup and insertion even outside a larger
+transaction. Return the stored message ID on retries. `tool_result_ids`
+returns the call IDs of every published result on a thread, including rows
+hidden by compaction. Cleanup can then repair only the missing pairs.
+
 ## Migrating the schema
 
 Actant owns the five tables its SQLAlchemy stores read and write, so it ships

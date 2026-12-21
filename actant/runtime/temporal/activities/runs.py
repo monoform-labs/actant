@@ -20,6 +20,7 @@ from actant.infra.temporal import heartbeating
 from actant.llm.base import LLMClient
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall as LLMToolCall
+from actant.runtime.cancellation import repair_calls
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     ModelView,
@@ -56,7 +57,7 @@ from actant.runtime.temporal.types import (
 from actant.runtime.types.context import TurnContext
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
 from actant.tools.base import MetadataKey
-from actant.tools.calls import ToolCallRecord, ToolCallStatus
+from actant.tools.calls import ToolCallRecord
 
 FINISH_REMINDER = (
     "<finish_required>\n"
@@ -319,7 +320,7 @@ class RunActivities:
         except StreamCancelled as exc:
             raise ApplicationError("turn cancelled", non_retryable=True) from exc
 
-        group_id = new_id("group")[:12]
+        group_id = new_id("group")
         records = [
             ToolCallRecord(
                 id=tool_call.id,
@@ -743,36 +744,15 @@ class RunActivities:
         """Close a run and repair cancelled calls. True when a completion handler is still to
         be told, by ``notify_run_completed``; with none, observers are notified here."""
         if payload.outcome in {RunOutcome.CANCELLED.value, RunOutcome.FAILED.value}:
-            records = await self.context.stores.tool_calls.get_by_run(payload.run_id)
-            terminal = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
-            for record in sorted(records, key=lambda item: (item.turn_index, item.id)):
-                result = record.result
-                if record.status not in terminal:
-                    cancelled = payload.outcome == RunOutcome.CANCELLED.value
-                    result = (
-                        {"status": "cancelled", "reason": "session_cancelled"}
-                        if cancelled
-                        else {
-                            "error": f"run failed; tool outcome uncertain: {payload.stop_reason or 'unknown'}"
-                        }
-                    )
-                    await self.context.stores.tool_calls.update_status(
-                        record.id,
-                        ToolCallStatus.COMPLETED if cancelled else ToolCallStatus.FAILED,
-                        result=result,
-                    )
-                # A surviving timed-out activity may have won the terminal transition.
-                record = await self.context.stores.tool_calls.get(record.id)
-                result = record.result
-                # Idempotent store operation also repairs a turn persisted before its
-                # activity died, and a tool group whose finalization failed.
-                await self.context.stores.messages.append_tool_result(
-                    record.agent_id,
-                    record.thread_id,
-                    record.turn_id,
-                    record.id,
-                    record.name,
-                    result if result is not None else {"error": "No result"},
+            async with self.context.stores.thread_transaction(
+                payload.agent_id, payload.thread_id
+            ) as tx:
+                await repair_calls(
+                    tx,
+                    await tx.threads.get(payload.agent_id, payload.thread_id),
+                    await tx.tool_calls.get_by_run(payload.run_id),
+                    cancelled=payload.outcome == RunOutcome.CANCELLED.value,
+                    reason=payload.stop_reason,
                 )
 
         await self.context.stores.runs.finish(

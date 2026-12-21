@@ -77,6 +77,7 @@ from actant.runtime.temporal.types import (
     ThreadInput,
     ThreadOutcome,
     ThreadStateView,
+    ToolGroupInput,
     TurnResult,
 )
 
@@ -527,7 +528,9 @@ class AgentThreadWorkflow:
         #    sorted-by-id order, closing the transcript invariant.
         await workflow.execute_local_activity_method(
             ToolActivities.finalize_tool_group,
-            group_id,
+            ToolGroupInput.for_turn(payload, turn)
+            if workflow.patched("actant-scoped-tool-groups-v1")
+            else group_id,
             start_to_close_timeout=_FINALIZE_TIMEOUT,
             retry_policy=RetryPolicy(maximum_attempts=2),
         )

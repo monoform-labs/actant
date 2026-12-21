@@ -8,7 +8,7 @@ this the only way to have it was a second agent loop, which then drifts from the
 So this is a second *caller*, not a second loop: the same `start_run`, `run_turn` and
 `finalize_run`, branching on the same `TurnResult` fields, with `await` where the workflow
 has `execute_activity`. What it gives up is exactly what Temporal was providing: nothing
-survives the process, a tool awaiting a human has only this call's timeout, and a crash is a
+survives the process, a tool requiring human approval is blocked, and a crash is a
 traceback rather than a replayable history.
 
     stores = InMemoryRuntimeStores()
@@ -39,6 +39,7 @@ from actant.runtime.temporal.types import (
     StartRunInput,
     StoreSummaryInput,
     ThreadInput,
+    ToolGroupInput,
     TurnResult,
 )
 
@@ -266,13 +267,11 @@ class LocalThreadRuntime:
     async def _run_tool_group(self, payload: ThreadInput, turn: TurnResult) -> bool:
         """Admit every call, run what may run, then finalize the group once.
 
-        The workflow's version suspends durably on a tool awaiting a human. Here there is no
-        one to wake, so an `AWAIT_HUMAN` tool is left to its admission result and the group
-        finalizes without it: a local run is not the place to ask for approval.
+        A local call cannot be resumed by an external approval. Deny the request
+        during admission so there is never a suspended tool after the run ends.
         """
 
         run_id = turn.tool_calls[0].run_id
-        group_id = turn.tool_calls[0].group_id
 
         admits = await asyncio.gather(
             *(
@@ -282,6 +281,7 @@ class LocalThreadRuntime:
                         thread_id=payload.thread_id,
                         run_id=run_id,
                         tool_call_id=spec.id,
+                        allow_wait=False,
                     )
                 )
                 for spec in turn.tool_calls
@@ -310,5 +310,5 @@ class LocalThreadRuntime:
         if failure is not None:
             raise failure
 
-        await self._tools.finalize_tool_group(group_id)
+        await self._tools.finalize_tool_group(ToolGroupInput.for_turn(payload, turn))
         return terminal

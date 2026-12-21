@@ -22,6 +22,7 @@ from actant.runtime.temporal.types import (
     ExecuteOutcome,
     ExecuteStatus,
     ResolveToolInput,
+    ToolGroupInput,
 )
 from actant.runtime.types.context import TurnContext
 from actant.tools.admission import (
@@ -95,6 +96,10 @@ class ToolActivities:
         if decision.kind == ToolDecisionKind.DENY:
             return await self._deny(record, events, decision.reason or "Tool call denied")
         if decision.kind == ToolDecisionKind.AWAIT_HUMAN:
+            if not payload.allow_wait:
+                return await self._deny(
+                    record, events, "Human approval requires a durable workflow"
+                )
             request = decision.wait_request
             request_data = request.to_dict() if request is not None else None
             prompt = decision.reason or invocation.get_description()
@@ -362,9 +367,25 @@ class ToolActivities:
         return ToolResult.ok(output)
 
     @activity.defn(name=ActivityName.FINALIZE_TOOL_GROUP)
-    async def finalize_tool_group(self, group_id: str) -> None:
-        """Append one canonical tool-result message for every group member."""
-        records = await self.context.stores.tool_calls.get_group(group_id)
+    async def finalize_tool_group(self, group_id: ToolGroupInput | str) -> None:
+        """Old activities carry only a short group ID, which is not unique."""
+        calls = self.context.stores.tool_calls
+        terminal = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
+        if isinstance(group_id, str):
+            # A different run can still be executing a colliding group.
+            records = [r for r in await calls.get_group(group_id) if r.status in terminal]
+        else:
+            owner = group_id
+            records = [
+                r
+                for r in await calls.get_by_run(owner.run_id)
+                if (r.agent_id, r.thread_id, r.turn_id, r.group_id)
+                == (owner.agent_id, owner.thread_id, owner.turn_id, owner.group_id)
+            ]
+            if sorted(r.id for r in records) != sorted(owner.call_ids) or any(
+                r.status not in terminal for r in records
+            ):
+                raise ValueError("tool group is incomplete or has changed ownership")
         for record in sorted(records, key=lambda item: item.id):
             result = record.result if isinstance(record.result, dict) else {"error": "No result"}
             await self.context.stores.messages.append_tool_result(

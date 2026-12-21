@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -45,8 +44,6 @@ from actant.runtime.types.threads import (
     ThreadStatus,
 )
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
-
-logger = logging.getLogger(__name__)
 
 
 class SQLAlchemyThreadStore:
@@ -227,65 +224,38 @@ class SQLAlchemyMessageStore:
         name: str,
         result: object,
     ) -> MessageRecord:
-        # Idempotent on (agent_id, thread_id, tool_call_id). The
-        # transcript should never have two tool messages for the same
-        # call. We look up by the tool_result part's tool_call_id since
-        # that's where the cross-message link lives.
-        async with self.session_factory() as session:
-            existing_message_id = (
-                await session.scalars(
-                    select(ActantMessagePartModel.message_id)
-                    .join(
-                        ActantMessageModel,
-                        ActantMessageModel.message_id == ActantMessagePartModel.message_id,
-                    )
-                    .where(
-                        ActantMessageModel.agent_id == agent_id,
-                        ActantMessageModel.thread_id == thread_id,
-                        ActantMessageModel.role == "tool",
-                        ActantMessagePartModel.kind == PartKind.TOOL_RESULT.value,
-                        ActantMessagePartModel.tool_call_id == tool_call_id,
-                    )
-                    .limit(1)
+        # The lookup and insert share the same lock as cancellation repair.
+        async with self.session_factory.begin() as session:
+            await _lock_thread(session, agent_id, thread_id)
+            existing = await session.scalar(
+                select(ActantMessageModel)
+                .join(ActantMessageModel.parts)
+                .where(
+                    ActantMessageModel.agent_id == agent_id,
+                    ActantMessageModel.thread_id == thread_id,
+                    ActantMessageModel.role == "tool",
+                    ActantMessagePartModel.kind == PartKind.TOOL_RESULT.value,
+                    ActantMessagePartModel.tool_call_id == tool_call_id,
                 )
-            ).first()
-            if existing_message_id is not None:
-                logger.warning(
-                    "actant.message_store.duplicate_tool_result_skipped "
-                    "agent=%s thread=%s tool_call_id=%s",
-                    agent_id,
-                    thread_id,
-                    tool_call_id,
-                )
-                row = (
-                    await session.scalars(
-                        select(ActantMessageModel)
-                        .options(selectinload(ActantMessageModel.parts))
-                        .where(ActantMessageModel.message_id == existing_message_id)
-                    )
-                ).one()
+                .limit(1)
+            )
+            if existing is not None:
                 return MessageRecord(
-                    row.message_id,
-                    agent_id,
-                    thread_id,
-                    message_from_header(row),
+                    existing.message_id, agent_id, thread_id, message_from_header(existing)
                 )
 
-        message_id = new_id("msg")
-        async with self.session_factory() as session:
-            async with session.begin():
-                await _lock_thread(session, agent_id, thread_id)
-                session.add(
-                    ActantMessageModel(
-                        message_id=message_id,
-                        agent_id=agent_id,
-                        thread_id=thread_id,
-                        turn_id=turn_id,
-                        role="tool",
-                        tag=f"tool:{name}",
-                    )
+            message_id = new_id("msg")
+            session.add(
+                ActantMessageModel(
+                    message_id=message_id,
+                    agent_id=agent_id,
+                    thread_id=thread_id,
+                    turn_id=turn_id,
+                    role="tool",
+                    tag=f"tool:{name}",
                 )
-                session.add(tool_result_part_row(message_id, tool_call_id, name, result))
+            )
+            session.add(tool_result_part_row(message_id, tool_call_id, name, result))
         return MessageRecord(
             message_id,
             agent_id,
@@ -297,6 +267,20 @@ class SQLAlchemyMessageStore:
                 name=name,
             ),
         )
+
+    async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
+        async with self.session_factory() as session:
+            ids = await session.scalars(
+                select(ActantMessagePartModel.tool_call_id)
+                .join(ActantMessageModel)
+                .where(
+                    ActantMessageModel.agent_id == agent_id,
+                    ActantMessageModel.thread_id == thread_id,
+                    ActantMessageModel.role == "tool",
+                    ActantMessagePartModel.kind == PartKind.TOOL_RESULT.value,
+                )
+            )
+            return {call_id for call_id in ids if call_id is not None}
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
         async with self.session_factory() as session:
