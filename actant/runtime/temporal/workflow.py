@@ -819,7 +819,7 @@ class AgentThreadWorkflow:
                 workflow.logger.warning(
                     "actant.compaction.background_failed thread=%s error=%s",
                     self._thread_id,
-                    error.__cause__ or error,
+                    type(error.__cause__ or error).__name__,
                 )
         return self._ready_summary()
 
@@ -948,7 +948,9 @@ async def _store(store: StoreSummaryInput) -> None:
     except ActivityError as error:
         if _cancelled_activity(error):
             raise
-        workflow.logger.warning("storing a summary failed: %s", error.__cause__ or error)
+        workflow.logger.warning(
+            "actant.compaction.store_failed error=%s", type(error.__cause__ or error).__name__
+        )
 
 
 # Convenience name so callers don't have to know the class location for

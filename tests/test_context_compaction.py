@@ -1031,3 +1031,18 @@ async def test_a_summarizer_that_fails_falls_back_to_the_agents_model() -> None:
     assert await s.run("first", CompactionConfig(summarizer="down")) is RunOutcome.COMPLETED
     [(_, block)] = await s.compactions()
     assert block.summary == "SUMMARY" and len(down.calls) == 1
+
+
+async def test_summary_fallback_log_omits_provider_content(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fast = _FlakySummaryLLM([])
+    setup = _Setup(
+        [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")],
+        summarizers={"fast": fast},
+    )
+    with caplog.at_level(logging.WARNING):
+        await setup.run("first", CompactionConfig(summarizer="fast", summary_tokens=1_000))
+    assert fast.failed
+    [record] = [r.getMessage() for r in caplog.records if "summary_retried" in r.getMessage()]
+    assert "provider unavailable" not in record and "RuntimeError" in record

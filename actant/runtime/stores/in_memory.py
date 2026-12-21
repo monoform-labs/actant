@@ -7,7 +7,14 @@ from __future__ import annotations
 
 import asyncio
 from collections import ChainMap
-from collections.abc import AsyncIterator, Collection, Iterator, MutableMapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    AsyncIterator,
+    Collection,
+    Iterator,
+    MutableMapping,
+    Sequence,
+)
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
@@ -479,18 +486,24 @@ class InMemoryEventPublisher:
         self._subscribers: dict[str, list[asyncio.Queue[JSONObject]]] = {}
 
     async def publish(self, channel: str, event: JSONObject) -> None:
-        self.events.setdefault(channel, []).append(event)
-        for queue in self._subscribers.get(channel, []):
-            await queue.put(event)
+        # Stage independent snapshots before publishing to the unbounded queues.
+        history = deepcopy(event)
+        deliveries = [(queue, deepcopy(history)) for queue in self._subscribers.get(channel, [])]
+        self.events.setdefault(channel, []).append(history)
+        for queue, snapshot in deliveries:
+            queue.put_nowait(snapshot)
 
-    async def subscribe(self, channel: str) -> AsyncIterator[JSONObject]:
+    async def subscribe(self, channel: str) -> AsyncGenerator[JSONObject, None]:
         queue: asyncio.Queue[JSONObject] = asyncio.Queue()
         self._subscribers.setdefault(channel, []).append(queue)
         try:
             while True:
                 yield await queue.get()
         finally:
-            self._subscribers[channel].remove(queue)
+            subscribers = self._subscribers[channel]
+            subscribers.remove(queue)
+            if not subscribers:
+                del self._subscribers[channel]
 
 
 @dataclass

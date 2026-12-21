@@ -976,7 +976,7 @@ class RunActivities:
             if not fast:
                 raise
             # A provider may refuse an answer that reaches the cap rather than return it.
-            summary, reason = None, str(error)
+            summary, reason = None, type(error.__cause__ or error).__name__
         if summary is None:
             await self._require_summary(payload, foreground=foreground)
             # Cut short at the cap, or the summarizer failed: written again, whole, on the

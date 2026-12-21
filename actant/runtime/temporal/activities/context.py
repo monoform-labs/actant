@@ -161,5 +161,7 @@ class ActivityContext:
     ) -> RuntimeEvents:
         return RuntimeEvents(
             thread.id,
-            ScopedEventSink(self.event_sink, thread.agent_id, run_id, turn_id, turn_index),
+            ScopedEventSink(
+                self.event_sink, thread.agent_id, run_id, turn_id, turn_index, thread_id=thread.id
+            ),
         )
