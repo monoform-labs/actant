@@ -17,6 +17,7 @@ import pytest
 from pydantic import ValidationError
 from runtime_fixtures import postgres_stores
 from sqlalchemy import text
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from actant.infra.assets import AssetReference
@@ -46,6 +47,17 @@ def postgres_schema() -> str:
 async def stores(postgres_schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
     async with postgres_stores(postgres_schema) as backend:
         yield backend
+
+
+async def test_failed_schema_creation_leaves_the_existing_store_intact(
+    stores: SQLAlchemyRuntimeStores, postgres_schema: str
+) -> None:
+    original = await stores.threads.get_or_create("a", "t")
+    with pytest.raises(DBAPIError) as collision:
+        async with postgres_stores(postgres_schema):
+            pytest.fail("a second test must never share an existing schema")
+    assert getattr(collision.value.orig, "sqlstate", None) == "42P06"  # duplicate_schema
+    assert await stores.threads.get_or_create("a", "t") == original
 
 
 async def test_typed_blocks_usage_and_tool_results_round_trip(

@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy.schema import CreateSchema, DropSchema
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from temporalio.client import WorkflowExecutionStatus
@@ -96,12 +96,17 @@ async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]
     engine = create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
     try:
         async with engine.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-            await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all)
-        yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+            await connection.execute(CreateSchema(schema))
+            # The namespace was created in this transaction. No table can
+            # exist yet and a failed setup rolls back the schema as well.
+            await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all, checkfirst=False)
+        try:
+            yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+        finally:
+            # Never drop another test's schema if CREATE failed above.
+            async with engine.begin() as connection:
+                await connection.execute(DropSchema(schema, cascade=True))
     finally:
-        async with engine.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
 
 
