@@ -102,3 +102,42 @@ async def test_queued_links_are_checked_in_inbox_order(stores, position, data, e
         await tx.receipts.put(Receipt("parent", "2", data, position=position))
         with pytest.raises(lineage.LineageConflict, match=error):
             await runtime.admit_message(tx, "another", key="next")
+
+
+async def test_mixed_writer_and_restored_links_always_use_committed_evidence(stores):
+    from actant.runtime.interfaces.receipts import Receipt
+
+    runtime = AgentRuntime(client=Mock(), stores=stores)
+    async with stores.thread_transaction("a", "t") as tx:
+        first = await runtime.admit_message(tx, "first", key="first")
+        link = await tx.receipts.get("parent", first.request_id)
+        assert link is not None
+        # An older writer omitted the optional fields. A noncanonical link still decodes.
+        await tx.receipts.put(Receipt("parent", first.request_id, {"thread_id": None}, position=1))
+        await runtime.admit_message(tx, "second", key="second")
+    async with stores.thread_transaction("a", "t") as tx:
+        await tx.receipts.put(Receipt("parent", first.request_id, {"thread_id": "p"}, position=1))
+    async with stores.thread_transaction("a", "t") as tx:
+        with pytest.raises(lineage.LineageConflict, match="different parent"):
+            await runtime.admit_message(tx, "third", key="third")
+        await tx.receipts.put(link)
+        assert (await runtime.admit_message(tx, "third", key="third")).position == 3
+
+
+async def test_same_numeric_value_cannot_hide_a_damaged_generation(stores):
+    from dataclasses import replace
+
+    runtime = AgentRuntime(client=Mock(), stores=stores)
+    await RunActivities(context(stores)).start_run(StartRunInput("a", "p", "owner", 2))
+    async with stores.thread_transactions([("a", "p"), ("a", "child")]) as group:
+        child, parent = group["a", "child"], group["a", "p"]
+        first = await runtime.admit_message(
+            child, "first", parent_thread_id="p", parent=parent, key="one"
+        )
+        link = await child.receipts.get("parent", first.request_id)
+        assert link and link.data["generation"] == 1
+        await child.receipts.put(replace(link, data={**link.data, "generation": 1.0}))
+        with pytest.raises(lineage.InvalidLink):
+            await runtime.admit_message(
+                child, "second", parent_thread_id="p", parent=parent, key="two"
+            )

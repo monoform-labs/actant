@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
+from typing import Protocol, runtime_checkable
 
 from pydantic import StrictInt, TypeAdapter, ValidationError
 
@@ -269,25 +270,45 @@ async def _attach(
             if not await _same_delegation(parent, active, related):
                 raise LineageConflict("a different parent owns the active run")
 
-    pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
-    earlier = [row for row in pending if row.key != receipt.request_id]
-    parents = await read_many(tx.receipts, "parent", [row.key for row in earlier])
-    for row in earlier:
-        other = _decode(parents.get(row.key), position=row.position)
-        if other is not None and not await _same_delegation(parent, other, related):
-            raise LineageConflict("queued work belongs to a different parent")
     link = Receipt(
         "parent",
         receipt.request_id,
         _PARENT.dump_python(related, mode="json"),
         position=receipt.position,
     )
+    await _check_pending(tx, link, related, parent)
     if thread_id is not None and not related.matches(thread):
         thread.parent_thread_id = thread_id
         thread.parent_turn_id = turn_id
         thread.parent_tool_call_id = tool_call_id
         await tx.threads.update(thread)
     await tx.receipts.put(link)
+
+
+@runtime_checkable
+class _ParentProbe(Protocol):
+    async def queued_parents_match(self, link: Receipt, *, state: str) -> bool: ...
+
+
+async def _check_pending(
+    tx: LockedThread, link: Receipt, related: Parent, parent: LockedThread | None
+) -> None:
+    # Only exact equality to a known valid encoding can prove agreement. Older encodings,
+    # damaged positions and automatic continuations all go through the ordered decoder.
+    if isinstance(tx.receipts, _ParentProbe):
+        if _decode(
+            link, position=link.position
+        ) == related and await tx.receipts.queued_parents_match(
+            link, state=SubmissionState.ACCEPTED
+        ):
+            return
+    pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+    earlier = [row for row in pending if row.key != link.key]
+    parents = await read_many(tx.receipts, "parent", [row.key for row in earlier])
+    for row in earlier:
+        other = _decode(parents.get(row.key), position=row.position)
+        if other is not None and not await _same_delegation(parent, other, related):
+            raise LineageConflict("queued work belongs to a different parent")
 
 
 @dataclass(frozen=True)

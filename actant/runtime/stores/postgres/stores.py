@@ -9,8 +9,8 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, tuple_, update
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Text, ColumnElement, and_, case, func, literal, or_, select, tuple_, update
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
@@ -688,6 +688,39 @@ class _Receipts:
                 populate_existing=True,
             )
             return _read_receipt(row) if row is not None else None
+
+    async def queued_parents_match(self, link: Receipt, *, state: str) -> bool:
+        """Prove canonical links agree without loading the queued message bodies."""
+        async with self._view.use() as session:
+            if session.get_bind().dialect.name != "postgresql":
+                return False
+            inbox = ActantReceiptModel
+            waiting = (
+                select(inbox.key, inbox.position)
+                .where(
+                    inbox.agent_id == self.agent_id,
+                    inbox.thread_id == self.thread_id,
+                    inbox.kind == "inbox",
+                    inbox.state == state,
+                    inbox.key != link.key,
+                )
+                .cte("waiting")
+            )
+            # JSONB equality considers 1 and 1.0 equal. The strict generation decoder
+            # distinguishes them, so compare the canonical PostgreSQL output bytewise.
+            expected = literal(link.data, type_=JSONB).cast(Text).collate("C")
+            # Compare sets instead of joining two ranges. A cold planner can
+            # otherwise choose a nested scan of every parent for each input.
+            keys = select(func.array_agg(waiting.c.key)).scalar_subquery().cast(ARRAY(Text))
+            matches = select(inbox.key, inbox.position).where(
+                inbox.agent_id == self.agent_id,
+                inbox.thread_id == self.thread_id,
+                inbox.kind == link.kind,
+                inbox.key == keys.any_(),
+                inbox.data.cast(Text) == expected,
+            )
+            conflict = select(waiting).except_(matches).exists()
+            return await session.scalar(select(conflict)) is False
 
     async def get_many(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]:
         async with self._view.use() as session:
