@@ -66,6 +66,36 @@ async def _matches_opening(child: LockedThread, owner: Generation, link: lineage
     )
 
 
+async def _head(tx: LockedThread) -> Generation | None:
+    head = await current(tx)
+    if head is None or head != await generation(tx, head.run_id):
+        return None
+    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+    if (thread.active_run_id is not None) != (thread.status == ThreadStatus.ACTIVE):
+        return None
+    return head if thread.active_run_id in (None, head.run_id) else None
+
+
+def _reply_key(child: LockedThread, event: RunCompletion) -> str:
+    return "reply/" + admission.operation_id(child.agent_id, child.thread_id, event.run_id)
+
+
+async def _recorded(
+    parent: LockedThread, child: LockedThread, event: RunCompletion, sent: Receipt
+) -> ReportState:
+    """Replaying an acknowledgement requires the matching half of the parent write."""
+    if sent.state in (ReportState.CLOSED, ReportState.SUPERSEDED):
+        if sent.data == {"key": None}:
+            return ReportState(sent.state)
+    elif sent.state in (ReportState.PENDING, ReportState.PASSIVE, ReportState.QUEUED):
+        key = _reply_key(child, event)
+        if sent.data == {"key": key}:
+            note = await notes.read_note(parent, key)
+            if note and note.key == key:
+                return ReportState(sent.state)
+    return ReportState.UNVERIFIED
+
+
 async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletion) -> ChildReport:
     """Preflight for an expensive harvest. Check again before issuing any wake."""
     if (
@@ -87,20 +117,28 @@ async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletio
         raise lineage.LineageConflict("the report targets a different parent")
     sent = await child.receipts.get("report", event.run_id)
     if sent:
-        return ChildReport(ReportState(sent.state))
-    outcome = await thread_snapshot(child)
-    if outcome.busy or outcome.run_id != event.run_id:
-        return ChildReport(ReportState.SUPERSEDED)
-    if await current(child) != owner or not await _matches_opening(child, owner, link):
+        return ChildReport(await _recorded(parent, child, event, sent))
+    latest = await _head(child)
+    if latest is None:
         return ChildReport(ReportState.UNVERIFIED)
-    head = await current(parent)
-    if not head or not await lineage.owns(parent, head.run_id, head.number, link):
+    if latest.run_id != event.run_id and latest.number > owner.number:
+        return ChildReport(ReportState.SUPERSEDED)
+    if latest != owner or not await _matches_opening(child, owner, link):
+        return ChildReport(ReportState.UNVERIFIED)
+    outcome = await thread_snapshot(child)
+    if outcome.active or outcome.run_id != event.run_id:
+        return ChildReport(ReportState.UNVERIFIED)
+    if outcome.queued:
+        return ChildReport(ReportState.SUPERSEDED)
+    head = await _head(parent)
+    if head is None:
+        return ChildReport(ReportState.UNVERIFIED)
+    relation = await lineage.relation(parent, head.run_id, head.number, link)
+    if relation == lineage.Relation.UNKNOWN:
+        return ChildReport(ReportState.UNVERIFIED)
+    if relation == lineage.Relation.INDEPENDENT:
         return ChildReport(ReportState.SUPERSEDED)
     thread = await parent.threads.get(parent.agent_id, parent.thread_id)
-    if thread.active_run_id not in (None, head.run_id) or head != await generation(
-        parent, head.run_id
-    ):
-        return ChildReport(ReportState.UNVERIFIED)
     if (
         thread.status == ThreadStatus.CANCELLED
         or await parent.receipts.get("closing", head.run_id)
@@ -113,7 +151,7 @@ async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletio
 async def record(
     child: LockedThread, event: RunCompletion, state: ReportState, *, key: str | None = None
 ) -> None:
-    if state == ReportState.READY:
+    if state in (ReportState.READY, ReportState.UNVERIFIED):
         raise ValueError("a report has not been routed yet")
     if await child.receipts.get("report", event.run_id) is None:
         await child.receipts.put(Receipt("report", event.run_id, {"key": key}, state=state))
@@ -139,7 +177,7 @@ async def route(
         await record(child, event, result.state)
         return result.state, None
 
-    key = "reply/" + admission.operation_id(child.agent_id, child.thread_id, event.run_id)
+    key = _reply_key(child, event)
     if await notes.read_note(parent, key) or await admission.accepted_message(parent, key):
         raise lineage.LineageConflict("reply key already in use")
     note = await notes.post_note(parent, key, content, tag)

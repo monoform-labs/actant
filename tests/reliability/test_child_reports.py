@@ -292,3 +292,88 @@ async def test_unverified_report_does_not_disclose_or_publish_an_answer(stores, 
     async with stores.thread_transaction("a", "child") as tx:
         assert not await tx.receipts.ordered("report")
     runtime.dispatch_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("target", ["child", "parent"])
+@pytest.mark.parametrize("problem", ["number", "active", "missing"])
+async def test_inconsistent_projection_is_not_proof_of_a_successor(
+    stores, family, monkeypatch, target, problem
+):
+    from actant.runtime import reports
+
+    runtime, _, event = family
+    async with stores.thread_transaction("a", target) as tx:
+        old = await tx.receipts.get("owner", "current")
+        assert old
+        thread = await tx.threads.get("a", target)
+        original = replace(thread)
+        if problem == "number":
+            await tx.receipts.put(replace(old, data={**old.data, "number": 42}))
+        if problem == "active":
+            thread.active_run_id = "unexpected" if target == "child" else None
+            await tx.threads.update(thread)
+    read = reports.current
+    if problem == "missing":
+
+        async def gone(tx):
+            return None if tx.thread_id == target else await read(tx)
+
+        monkeypatch.setattr(reports, "current", gone)
+    result = await runtime.child_report("a", "parent", event)
+    assert result.state == ReportState.UNVERIFIED and not result.summary
+    assert (
+        await runtime.report_child("a", "parent", event, "ignore", tag="report")
+        == ReportState.UNVERIFIED
+    )
+    async with stores.thread_transaction("a", "child") as tx:
+        assert not await tx.receipts.ordered("report")
+    runtime.dispatch_message.assert_not_awaited()
+
+    monkeypatch.setattr(reports, "current", read)
+    async with stores.thread_transaction("a", target) as tx:
+        await tx.receipts.put(old)
+        await tx.threads.update(original)
+    assert (await runtime.child_report("a", "parent", event)).summary == "ok"
+    for _ in range(2):
+        assert (
+            await runtime.report_child("a", "parent", event, "ok", tag="report")
+            == ReportState.PENDING
+        )
+    async with stores.thread_transaction("a", "parent") as tx:
+        assert len(await tx.receipts.ordered("note")) == 1
+
+
+@pytest.mark.parametrize(
+    ("state", "key"),
+    [
+        ("queued", "expected"),
+        ("queued", "wrong"),
+        ("pending", None),
+        ("passive", ""),
+        ("ready", None),
+        ("closed", "wrong"),
+        ("superseded", "wrong"),
+        ("future", None),
+    ],
+)
+async def test_damaged_delivery_never_earns_an_acknowledgement(stores, family, state, key):
+    from actant.runtime.interfaces.receipts import Receipt
+
+    runtime, _, event = family
+    if key == "expected":
+        from actant.runtime import admission
+
+        key = "reply/" + admission.operation_id("a", "child", event.run_id)
+    row = Receipt("report", event.run_id, {"key": key}, state=state)
+    async with stores.thread_transaction("a", "child") as tx:
+        await tx.receipts.put(row)
+    assert (await runtime.child_report("a", "parent", event)).state == ReportState.UNVERIFIED
+    assert (
+        await runtime.report_child("a", "parent", event, "ignore", tag="report")
+        == ReportState.UNVERIFIED
+    )
+    async with stores.thread_transaction("a", "child") as tx:
+        assert await tx.receipts.get("report", event.run_id) == row
+    async with stores.thread_transaction("a", "parent") as tx:
+        assert not await tx.receipts.ordered("note")
+    runtime.dispatch_message.assert_not_awaited()
