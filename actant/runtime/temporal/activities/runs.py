@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import cast
 
 from temporalio import activity
@@ -52,7 +52,7 @@ from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved, ThreadProjections
 import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 import actant.runtime.temporal.generations as generations
-from actant.runtime.temporal.ownership import can_replace, owns_execution
+from actant.runtime.temporal.ownership import can_replace, owns_execution, worker_owns_run
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.call_ids import allocate_calls, stored_calls
 from actant.runtime.temporal.activities.decisions import (
@@ -60,6 +60,7 @@ from actant.runtime.temporal.activities.decisions import (
     decide,
     decision,
     fingerprint,
+    preparing,
     require_revision,
     reserve_inputs,
 )
@@ -93,6 +94,14 @@ FINISH_REMINDER = (
 STOPPED_WITHOUT_FINISHING = "stopped without finishing"
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _TurnAttempt:
+    """One activity delivery can rebuild several model requests."""
+
+    announced: bool = False
+    stream: RuntimeEvents | None = None
 
 
 class _Phases:
@@ -323,15 +332,19 @@ class RunActivities:
                     if activity.in_activity() and activity.info().attempt > 1
                     else []
                 )
+                attempt = _TurnAttempt()
                 try:
                     for _ in range(3):
                         try:
-                            return await self._run_turn(payload, stored)
+                            return await self._run_turn(payload, stored, attempt)
                         except ContextChanged:
                             # No assistant, tool, reminder or charge was committed. Rebuild
                             # the request without charging the gate or storing a summary twice.
                             if (saved := await self._decision(payload)) is not None:
                                 return saved
+                            if attempt.stream is not None:
+                                await attempt.stream.on_stream_reset()
+                                attempt.stream = None
                             payload = replace(
                                 payload, admitted=True, compacted=False, summary=None
                             )
@@ -363,22 +376,25 @@ class RunActivities:
         ) as tx:
             thread = await tx.threads.get(payload.agent_id, payload.thread_id)
             run = await tx.runs.get(payload.run_id)
-            if not _owns_run(thread, run) or thread.turn_count not in (
-                payload.turn_index - 1,
-                payload.turn_index,
+            if (
+                not _owns_run(thread, run)
+                or not await worker_owns_run(tx, payload.run_id)
+                or thread.turn_count
+                not in (
+                    payload.turn_index - 1,
+                    payload.turn_index,
+                )
             ):
                 return _stale_turn(payload)
-            saved = await decision(tx, payload)
-            if (
-                opening
-                and saved is None
-                and not payload.new_messages
-                and _can_start(payload, thread, run)
-            ):
+            starting = opening and _can_start(payload, thread, run)
+            saved = await decision(tx, payload, starting=starting)
+            if starting and saved is None and not payload.new_messages:
                 await notes.flush(tx)
             return saved
 
-    async def _run_turn(self, payload: RunTurnInput, stored: list[Message]) -> TurnResult:
+    async def _run_turn(
+        self, payload: RunTurnInput, stored: list[Message], attempt: _TurnAttempt
+    ) -> TurnResult:
         """The turn, after any inbound messages an earlier attempt ``stored``."""
         phases = _Phases()
         agent = await self.context.agent(payload.agent_id, payload.thread_id)
@@ -500,7 +516,7 @@ class RunActivities:
             )
             if trigger is not None:
                 # An overlapping gate or answer may have won during preparation.
-                if not await self._still_pending(payload, run):
+                if not await self._still_pending(payload):
                     return await self._finish_turn(payload, agent, events)
                 return TurnResult(
                     turn_id=payload.turn_id,
@@ -530,15 +546,19 @@ class RunActivities:
         )
 
         revision = fingerprint([*source_ids, *(m.id for m in deferred)])
-        await require_revision(self.context.stores.messages, payload, revision)
-        await events.on_turn_start(payload.turn_index, payload.turn_id)
+        if self.context.event_sink is not None and not attempt.announced:
+            if not await self._still_pending(payload, revision=revision):
+                return await self._finish_turn(payload, agent, events)
+            await events.on_turn_start(payload.turn_index, payload.turn_id)
+            attempt.announced = True
         # A retry can finish during a slow gate, asset lookup or event callback.
         # Check again before spending another model request. A request already
         # in flight still needs the commit-time ownership check below.
-        if not await self._still_pending(payload, run):
+        if not await self._still_pending(payload, revision=revision):
             return await self._finish_turn(payload, agent, events)
         phases.end("events")
         phases.log(payload.agent_id, payload.turn_index)
+        attempt.stream = events
         assistant = await agent.complete(
             context.messages,
             events,
@@ -547,11 +567,21 @@ class RunActivities:
 
         return await self._finish_turn(payload, agent, events, assistant, ahead, revision=revision)
 
-    async def _still_pending(self, payload: RunTurnInput, run: AgentRun) -> bool:
-        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
-        if self.context.turn_gate is not None:
-            run = await self.context.stores.runs.get(payload.run_id)
-        return _can_start(payload, thread, run)
+    async def _still_pending(self, payload: RunTurnInput, *, revision: str | None = None) -> bool:
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            run = await tx.runs.get(payload.run_id)
+            if not _can_start(payload, thread, run) or not await worker_owns_run(
+                tx, payload.run_id
+            ):
+                return False
+            if not await preparing(tx, payload):
+                return False
+            if revision is not None:
+                await require_revision(tx.messages, payload, revision)
+            return True
 
     async def _finish_turn(
         self,
@@ -571,9 +601,14 @@ class RunActivities:
         ) as tx:
             thread = await tx.threads.get(payload.agent_id, payload.thread_id)
             run = await tx.runs.get(payload.run_id)
-            if not _owns_run(thread, run) or thread.turn_count not in (
-                payload.turn_index - 1,
-                payload.turn_index,
+            if (
+                not _owns_run(thread, run)
+                or not await worker_owns_run(tx, payload.run_id)
+                or thread.turn_count
+                not in (
+                    payload.turn_index - 1,
+                    payload.turn_index,
+                )
             ):
                 return _stale_turn(payload)
             if (winner := await decision(tx, payload)) is not None:
@@ -633,15 +668,21 @@ class RunActivities:
             )
 
         if assistant is not None:
+            if self.context.event_sink is not None and not await self._current(
+                payload, answered=True
+            ):
+                return _stale_turn(payload)
             await events.on_assistant_message(assistant)
             if self.context.event_sink is not None:
                 # Any one publication can outlive the run. The store lock
                 # must never span a listener or the model call.
                 for record in records:
-                    if not await self._current(payload, run):
+                    if not await self._current(payload, answered=True):
                         return _stale_turn(payload)
                     await events.on_tool_call(record.id, record.name, record.args)
-                if (records or result.reminded or ahead) and not await self._current(payload, run):
+                if (records or result.reminded or ahead) and not await self._current(
+                    payload, answered=True
+                ):
                     return _stale_turn(payload)
         else:
             logger.info(
@@ -655,9 +696,20 @@ class RunActivities:
             await events.on_user_message(FINISH_REMINDER)
         return replace(result, unconsumed=unconsumed) if unconsumed else result
 
-    async def _current(self, payload: RunTurnInput, run: AgentRun) -> bool:
-        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
-        return _owns_run(thread, run) and thread.turn_count == payload.turn_index
+    async def _current(self, payload: RunTurnInput, *, answered: bool) -> bool:
+        """Check between publications. No listener runs under this lock."""
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            expected = payload.turn_index if answered else payload.turn_index - 1
+            if thread.turn_count != expected or thread.active_run_id != payload.run_id:
+                return False
+            try:
+                run = await tx.runs.get(payload.run_id)
+            except KeyError:
+                return False
+            return _owns_run(thread, run) and await worker_owns_run(tx, payload.run_id)
 
     async def _close_turn(
         self,
@@ -1050,7 +1102,9 @@ class RunActivities:
         ) as tx:
             thread = await tx.threads.get(payload.agent_id, payload.thread_id)
             run = await tx.runs.get(payload.run_id)
-            if not _can_start(payload, thread, run):
+            if not _can_start(payload, thread, run) or not await worker_owns_run(
+                tx, payload.run_id
+            ):
                 return False
             stored = await tx.messages.list_for_turn(
                 payload.agent_id, payload.thread_id, payload.turn_id
@@ -1094,8 +1148,13 @@ class RunActivities:
                     ),
                     ordinal=run.turn_count,
                 )
-        for message in pending:
-            await events.on_user_message(cast(str | list[Block], message.content))
+        if pending and self.context.event_sink is not None:
+            if not await self._current(payload, answered=False):
+                return False
+            for message in pending:
+                await events.on_user_message(cast(str | list[Block], message.content))
+                if not await self._current(payload, answered=False):
+                    return False
         return True
 
     async def _prepare(
@@ -1133,6 +1192,7 @@ class RunActivities:
             if (
                 thread.active_run_id not in (None, run_id)
                 or await generations.latest_run_id(tx, thread) != run_id
+                or not await worker_owns_run(tx, run_id)
             ):
                 return False
             try:

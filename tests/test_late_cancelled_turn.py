@@ -138,7 +138,9 @@ async def test_late_cleanup_leaves_successor_and_its_calls_alone(
     await env.run(activities.start_run, start)
 
     async def replace_run() -> None:
-        await activities.finalize_run(FinalizeRunInput(agent.id, "thread", "old", "cancelled", 0))
+        await env.run(
+            activities.finalize_run, FinalizeRunInput(agent.id, "thread", "old", "cancelled", 0)
+        )
         await activities.start_run(StartRunInput(agent.id, "thread", "new", 5))
         await activities.run_turn(RunTurnInput(agent.id, "thread", "new", "next", 1))
         await stores.tool_calls.update_status(call.id, ToolCallStatus.WAITING)

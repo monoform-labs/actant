@@ -9,7 +9,11 @@ from temporalio.client import WorkflowExecutionDescription, WorkflowExecutionSta
 from temporalio.service import RPCError, RPCStatusCode
 
 from actant.runtime.addresses import delivery_scope
-from actant.runtime.temporal.generations import Generation
+from actant.runtime.interfaces.stores import LockedThread
+from actant.runtime.temporal.generations import Generation, current, generation
+from actant.runtime.temporal.types import ActivityName
+
+_WORKER_ACTIVITIES = frozenset(ActivityName)
 
 _CLOSED = {
     WorkflowExecutionStatus.COMPLETED,
@@ -68,6 +72,28 @@ def owns_execution(owner: Generation) -> bool:
         bool(owner.workflow_id and owner.execution_id)
         and (info.workflow_id, info.workflow_run_id) == (owner.workflow_id, owner.execution_id)
         and owner.scope == delivery_scope(info.namespace, info.task_queue)
+    )
+
+
+async def worker_owns_run(tx: LockedThread, run_id: str) -> bool:
+    """Check the immutable start and the current owner alongside the caller's projection."""
+    owner = await current(tx)
+    original = await generation(tx, run_id)
+    if owner is None:
+        # A pre-generation workflow has only the active projection to check.
+        return original is None
+    if owner != original or owner.run_id != run_id:
+        return False
+    if owns_execution(owner):
+        return True
+    if owner.workflow_id or owner.execution_id or owner.scope or not activity.in_activity():
+        return False
+    # A local driver may itself run inside an application activity. A
+    # scheduled Actant worker cannot take over a local generation.
+    info = activity.info()
+    return (
+        info.activity_type not in _WORKER_ACTIVITIES
+        and info.workflow_type != "AgentThreadWorkflow"
     )
 
 

@@ -18,6 +18,7 @@ from actant.runtime.addresses import receiving_route
 from actant.runtime.carry import Carried
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
 from actant.runtime.types.threads import AgentThread
 
@@ -74,6 +75,9 @@ class Envelope:
     receipt: MessageReceipt
     message: InboundMessage
     settings: ThreadInput
+    # A carried legacy copy can move its matching durable input to an
+    # earlier slot. Keep the order of the actual claims until the turn reads them.
+    claim_order: int | None = None
 
 
 _ENVELOPE = TypeAdapter(Envelope)
@@ -92,7 +96,10 @@ def decode(row: Receipt) -> Envelope:
 
 def subject(tx: LockedThread, row: Receipt) -> MessageReceipt:
     """A secondary key is authoritative only inside its original thread and position."""
-    item = decode(row)
+    return _subject(tx, row, decode(row))
+
+
+def _subject(tx: LockedThread, row: Receipt, item: Envelope) -> MessageReceipt:
     receipt = item.receipt
     if (
         (receipt.agent_id, receipt.thread_id) != (tx.agent_id, tx.thread_id)
@@ -337,9 +344,63 @@ async def _owned(tx: LockedThread, message: InboundMessage) -> tuple[Receipt, En
     if row is None:
         raise ValueError("missing accepted input")
     item = decode(row)
+    _subject(tx, row, item)
     if item.message != message:
         raise ValueError("the claimed message changed")
     return row, item
+
+
+async def verify_inputs(tx: LockedThread, run_id: str, messages: list[InboundMessage]) -> None:
+    """Only a claimed, unread input can enter a fresh model request."""
+    durable = [m for m in messages if not m.legacy]
+    if not durable:
+        return
+    owner = await generations.generation(tx, run_id)
+    if owner is None or owner.run_id != run_id:
+        raise ValueError("missing owner for claimed input")
+    seen: set[str] = set()
+    for message in durable:
+        if not message.request_id or message.request_id in seen:
+            raise ValueError("missing or repeated input identity")
+        seen.add(message.request_id)
+        row, item = await _owned(tx, message)
+        r = item.receipt
+        if (
+            r.state != SubmissionState.CLAIMED
+            or r.turn_id is not None
+            or (r.run_id, r.generation, r.execution_id)
+            != (run_id, owner.number, owner.execution_id)
+            or (
+                owner.workflow_id
+                and (r.workflow_id, row.scope) != (owner.workflow_id, owner.scope)
+            )
+        ):
+            raise ValueError("input belongs to a different owner or turn")
+
+
+async def _unread(tx: LockedThread, run_id: str) -> list[Envelope]:
+    pending: list[Envelope] = []
+    for row in await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED):
+        item = decode(row)
+        if item.receipt.run_id == run_id and item.receipt.turn_id is None:
+            _subject(tx, row, item)
+            pending.append(item)
+    return pending
+
+
+async def verify_batch(tx: LockedThread, run_id: str, messages: list[InboundMessage]) -> None:
+    """Only admissions still unread when this attempt starts belong to this request."""
+    pending = await _unread(tx, run_id)
+    supplied = [m for m in messages if not m.legacy]
+    if any(item.claim_order is None for item in pending):
+        # An already open run may predate ordered claims. Membership is
+        # verifiable, but inferring order from acceptance can reverse a carry.
+        matches = {m.request_id for m in supplied} == {p.receipt.request_id for p in pending}
+    else:
+        pending.sort(key=lambda item: item.claim_order or 0)
+        matches = supplied == [p.message for p in pending]
+    if not matches:
+        raise ValueError("the turn does not match the outstanding input batch")
 
 
 async def claim(
@@ -350,9 +411,12 @@ async def claim(
     generation: int,
     execution_id: str | None,
 ) -> None:
-    for message in batch:
-        if message.request_id is None:
-            continue
+    durable = [m for m in batch if m.request_id is not None]
+    if not durable:
+        return
+    pending = await _unread(tx, run_id)
+    last = max((p.claim_order or 0 for p in pending), default=0)
+    for index, message in enumerate(durable, start=last + 1):
         row, item = await _owned(tx, message)
         if item.receipt.state != SubmissionState.ACCEPTED:
             raise ValueError("input was already claimed")
@@ -363,7 +427,9 @@ async def claim(
             generation=generation,
             execution_id=execution_id,
         )
-        await tx.receipts.put(encode(replace(item, receipt=receipt), scope=row.scope))
+        await tx.receipts.put(
+            encode(replace(item, receipt=receipt, claim_order=index), scope=row.scope)
+        )
 
 
 async def cover(

@@ -41,6 +41,8 @@ def _inputs(payload: RunTurnInput) -> list[str]:
 
 async def _current(tx: LockedThread, payload: RunTurnInput) -> tuple[Receipt | None, int]:
     row = await tx.receipts.get("turn", payload.turn_id)
+    if row is None or row.state == "preparing":
+        await admission.verify_inputs(tx, payload.run_id, payload.new_messages)
     if row is None:
         return None, 0
     saved = row.data["inputs"]
@@ -57,6 +59,18 @@ async def _current(tx: LockedThread, payload: RunTurnInput) -> tuple[Receipt | N
 async def reserve_inputs(tx: LockedThread, payload: RunTurnInput) -> bool:
     """Once the larger batch is stored a smaller attempt can no longer publish."""
     row, count = await _current(tx, payload)
+    return await _reserve(tx, payload, row, count)
+
+
+async def preparing(tx: LockedThread, payload: RunTurnInput) -> bool:
+    """A larger retry can supersede a request while the first worker is preparing it."""
+    row, count = await _current(tx, payload)
+    return row is not None and row.state == "preparing" and count == len(payload.new_messages)
+
+
+async def _reserve(
+    tx: LockedThread, payload: RunTurnInput, row: Receipt | None, count: int
+) -> bool:
     if row is not None and (row.state != "preparing" or count > len(payload.new_messages)):
         return False
     if row is None or count < len(payload.new_messages):
@@ -72,13 +86,57 @@ async def reserve_inputs(tx: LockedThread, payload: RunTurnInput) -> bool:
     return True
 
 
-async def decision(tx: LockedThread, payload: RunTurnInput) -> TurnResult | None:
+async def _select(tx: LockedThread, payload: RunTurnInput) -> None:
+    """A run can advance the slot, but two turn IDs cannot compete for it."""
+    selected = await tx.receipts.get("turn_head", payload.run_id)
+    if selected is not None and selected.position >= payload.turn_index:
+        if (selected.position, selected.data["turn_id"]) != (payload.turn_index, payload.turn_id):
+            raise ValueError("the active turn already has a different identity")
+        return
+    await tx.receipts.put(
+        Receipt(
+            "turn_head", payload.run_id, {"turn_id": payload.turn_id}, position=payload.turn_index
+        )
+    )
+
+
+async def decision(
+    tx: LockedThread, payload: RunTurnInput, *, starting: bool = False
+) -> TurnResult | None:
     row, count = await _current(tx, payload)
     if row is None or row.state == "preparing":
+        if starting:
+            await admission.verify_batch(tx, payload.run_id, payload.new_messages)
+            await _select(tx, payload)
+            if not await _reserve(tx, payload, row, count):
+                raise ValueError("a pending turn cannot shorten its input batch")
         return None
     result = _RESULT.validate_python(row.data["result"])
-    await admission.release(tx, payload.run_id, payload.new_messages[count:])
+    if count < len(payload.new_messages):
+        await _return_suffix(tx, payload, row, count)
     return replace(result, unconsumed=max(0, len(payload.new_messages) - count))
+
+
+async def _return_suffix(
+    tx: LockedThread, payload: RunTurnInput, row: Receipt, count: int
+) -> None:
+    """Repeated reads may report the same suffix, but must never release a later claim."""
+    previous = row.data.get("released", [])
+    if not isinstance(previous, list):
+        raise ValueError("invalid saved turn suffix")
+    released = _inputs(payload)[count:]
+    common = min(len(previous), len(released))
+    if previous[:common] != released[:common]:
+        raise ValueError("a turn retry changed the returned input suffix")
+    if len(released) <= len(previous):
+        return
+    # A new suffix is possible during compaction, before the workflow
+    # advances. A later turn owns any newly claimed messages after that.
+    await _select(tx, payload)
+    extra = payload.new_messages[count + len(previous) :]
+    await admission.verify_inputs(tx, payload.run_id, extra)
+    await admission.release(tx, payload.run_id, extra)
+    await tx.receipts.put(replace(row, data={**row.data, "released": released}))
 
 
 async def decide(
@@ -101,13 +159,15 @@ async def decide(
         reason=result.stop_reason,
     )
     await admission.release(tx, payload.run_id, payload.new_messages[count:])
+    fingerprints = _inputs(payload)
     await tx.receipts.put(
         Receipt(
             "turn",
             payload.turn_id,
             {
                 "run_id": payload.run_id,
-                "inputs": _inputs(payload)[:count],
+                "inputs": fingerprints[:count],
+                "released": fingerprints[count:],
                 "requests": [item.request_id for item in payload.new_messages[:count]],
                 "revision": revision,
                 "ordinal": ordinal,

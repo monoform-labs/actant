@@ -85,3 +85,53 @@ async def test_unstable_context_has_a_bounded_failure(stores):
     assert len(model.calls) == 3
     assert (await stores.runs.get("run")).turn_count == 0
     assert [m.content for m in await stores.messages.list_for_turn("a", "t", "turn")] == ["work"]
+
+
+@pytest.mark.parametrize("change", ["listener", "provider", "control"])
+@pytest.mark.parametrize("compact", [False, True])
+async def test_rebuild_keeps_one_turn_start_and_resets_only_invalidated_streams(
+    stores, change, compact
+):
+    events = []
+
+    async def direct():
+        await stores.messages.append_user("a", "t", "late note", tag="direct")
+
+    class Sink:
+        async def publish(self, channel, event):
+            kind = event["type"]
+            events.append(kind)
+            if kind == "turn_start" and change == "listener" and events.count(kind) == 1:
+                await direct()
+
+    class Model(FakeLLM):
+        async def complete(self, *args, **kwargs):
+            answer = await super().complete(*args, **kwargs)
+            if len(self.calls) == 1 and change == "provider":
+                await direct()
+            return answer
+
+    stale = FakeResponse(text="obsolete", text_chunks=["old"])
+    fresh = FakeResponse(text="up to date", text_chunks=["fresh"])
+    model = Model([stale, fresh] if change == "provider" else [fresh])
+    runs = RunActivities(context(stores, model, event_sink=Sink()))
+    await runs.start_run(StartRunInput("a", "t", "r", 4))
+    turn = RunTurnInput(
+        "a",
+        "t",
+        "r",
+        "turn",
+        1,
+        [InboundMessage("question")],
+        context_compaction=CompactionConfig() if compact else None,
+    )
+    result = await runs.run_turn(turn)
+    assert not result.stop_reason
+    assert events == ["user_message", "turn_start"] + (
+        ["text_delta", "stream_reset"] if change == "provider" else []
+    ) + ["text_delta", "assistant_message"]
+    assert len(model.calls) == (2 if change == "provider" else 1)
+    assert [m.content for m in model.calls[-1][1]] == ["question"] + (
+        ["late note"] if change != "control" else []
+    )
+    assert (await stores.messages.list_for_thread("a", "t"))[-1].content == "up to date"
