@@ -27,7 +27,10 @@ jobs:
           POSTGRES_PASSWORD: actant-test-only
           POSTGRES_DB: actant_core_test
         ports: [5432]
+        # Four independent test clusters share one runner disk. Keep WAL
+        # and data on bounded, disposable storage with normal commit settings.
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
           --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d actant_core_test"
           --health-interval 2s --health-timeout 5s --health-retries 30
       pg2: *test-db
@@ -80,7 +83,23 @@ jobs:
             postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg2.ports['5432'] }}/actant_core_test
             postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg3.ports['5432'] }}/actant_core_test
             postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg4.ports['5432'] }}/actant_core_test
-        run: uv run --no-sync python -m dev.ci.run "$RUNNER_TEMP/actant-ci"
+        run: time uv run --no-sync python -m dev.ci.run "$RUNNER_TEMP/actant-ci"
+
+      - name: Report test database storage and CPU use
+        if: success() || failure()
+        env:
+          DATABASES: >-
+            ${{ job.services.pg1.id }} ${{ job.services.pg2.id }}
+            ${{ job.services.pg3.id }} ${{ job.services.pg4.id }}
+        run: |
+          for database in $DATABASES; do
+            docker exec "$database" sh -ec '
+              df -kPT "$PGDATA"
+              if [ -r /sys/fs/cgroup/cpu.stat ]; then
+                cat /sys/fs/cgroup/cpu.stat
+              fi
+            '
+          done
 
       - name: Save test inventory, timings and JUnit reports
         if: success() || failure()
