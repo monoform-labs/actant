@@ -80,11 +80,13 @@ async def test_retirement_requires_both_server_observations(monkeypatch, failure
     from temporalio.service import RPCError, RPCStatusCode
 
     owner = Generation(1, "opaque", "w", "old", StartedRun(0, 3))
-    info = SimpleNamespace(workflow_id="w", workflow_run_id="candidate")
+    from dataclasses import replace
+    from temporalio.testing import ActivityEnvironment
+
+    env = ActivityEnvironment()
+    env.info = replace(env.info, workflow_id="w", workflow_run_id="candidate")
     client = Mock()
     monkeypatch.setattr(activity, "client", lambda: client, raising=False)
-    monkeypatch.setattr(activity, "in_activity", lambda: True)
-    monkeypatch.setattr(activity, "info", lambda: info)
     before = SimpleNamespace(
         id="w",
         run_id="old",
@@ -107,6 +109,6 @@ async def test_retirement_requires_both_server_observations(monkeypatch, failure
     client.get_workflow_handle.return_value.describe = AsyncMock(side_effect=[before, after])
     if failure == "unavailable":
         with pytest.raises(RPCError):
-            await can_replace(owner)
+            await env.run(can_replace, owner)
     else:
-        assert not await can_replace(owner)
+        assert not await env.run(can_replace, owner)

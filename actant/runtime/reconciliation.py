@@ -3,6 +3,7 @@
 import actant.runtime.effects as effects
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
+from actant.runtime.evidence import require_reference
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import RuntimeStores
 
@@ -58,12 +59,13 @@ async def reconcile_sandbox_absence(
     First quiesce its worker, verify provider absence and rule out any late open.
     This never calls the provider. Persist the verdict before clearing the exact lease.
     """
+    require_reference(evidence)
     if (
-        transition not in ("allocating", "unknown", "closing")
+        not isinstance(lease_id, str)
+        or not isinstance(provider_id, str)
+        or transition not in ("allocating", "unknown", "closing")
         or bool(provider_id) != (transition == "closing")
         or not lease_id
-        or not evidence.strip()
-        or len(evidence.encode()) > 512
     ):
         raise ValueError("expected a held lease and a short external evidence reference")
     record = await stores.sandboxes.get(thread_id)

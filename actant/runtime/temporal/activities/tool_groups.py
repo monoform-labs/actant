@@ -1,6 +1,7 @@
 """Publish a complete tool group only under its original thread lock."""
 
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
+from actant.runtime.effects import open_attempts
 from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.temporal.types import ToolGroupInput, TurnResult
 from actant.tools.calls import ToolCallStatus
@@ -67,6 +68,10 @@ async def _publish(stores: RuntimeStores, owner: ToolGroupInput, *, legacy: bool
             not records
             or sorted(r.id for r in records) != sorted(owner.call_ids)
             or any(r.status not in TERMINAL for r in records)
+            or any(
+                effect.call_id in owner.call_ids
+                for effect in await open_attempts(tx, owner.run_id)
+            )
         ):
             if legacy:
                 return

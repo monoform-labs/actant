@@ -7,9 +7,10 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import StrictBool, StrictInt, TypeAdapter
 
 from actant.runtime.admission import operation_id as scoped_id
+from actant.runtime.evidence import require_reference
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.generations import generation, latest_run_id
@@ -35,31 +36,89 @@ class ToolEffect:
     run_id: str
     call_id: str
     expected: ToolCallStatus
-    attempt: int
-    retry_safe: bool
+    attempt: StrictInt
+    retry_safe: StrictBool
     token: str
     state: EffectState = EffectState.PREPARING
     decision_id: str | None = None
-    applied: bool | None = None
+    applied: StrictBool | None = None
     evidence: str | None = None
+    turn_id: str | None = None
+    # A replacement can fail during setup while an older invocation is still live.
+    prior_invocation: StrictBool = False
 
 
 _EFFECT = TypeAdapter(ToolEffect)
 
 
+def _operation(agent: str, thread: str, run: str, turn: str, call: str) -> str:
+    key = json.dumps(["tool", run, turn, call], separators=(",", ":"))
+    return scoped_id(agent, thread, key)
+
+
 def operation_id(record: ToolCallRecord) -> str:
-    key = json.dumps(["tool", record.run_id, record.turn_id, record.id], separators=(",", ":"))
-    return scoped_id(record.agent_id, record.thread_id, key)
+    return _operation(record.agent_id, record.thread_id, record.run_id, record.turn_id, record.id)
+
+
+def _decode(tx: LockedThread, row: Receipt) -> ToolEffect:
+    try:
+        effect = _EFFECT.validate_python(row.data)
+    except ValueError:
+        raise ValueError("malformed tool effect receipt") from None
+    if (
+        row.key != effect.call_id
+        or row.state != effect.state
+        or row.position != effect.attempt
+        or effect.attempt < 0
+        or not effect.token
+        or effect.expected not in (ToolCallStatus.RUNNING, ToolCallStatus.WAITING)
+        or (effect.decision_id is not None and effect.expected != ToolCallStatus.WAITING)
+        or (
+            effect.turn_id is not None
+            and effect.operation_id
+            != _operation(tx.agent_id, tx.thread_id, effect.run_id, effect.turn_id, effect.call_id)
+        )
+    ):
+        raise ValueError("inconsistent tool effect identity")
+    if effect.state == EffectState.RECONCILED:
+        if effect.applied is None or effect.evidence is None:
+            raise ValueError("missing external verdict")
+        require_reference(effect.evidence)
+    elif effect.applied is not None or effect.evidence is not None:
+        raise ValueError("unexpected external verdict")
+    if (
+        "prior_invocation" not in row.data
+        and effect.attempt > 1
+        and effect.state in (EffectState.PREPARING, EffectState.INVOKING)
+    ):
+        # An old retry receipt did not preserve this distinction.
+        return replace(effect, prior_invocation=True)
+    return effect
 
 
 async def lookup(tx: LockedThread, call_id: str) -> ToolEffect | None:
     row = await tx.receipts.get("effect", call_id)
-    return _EFFECT.validate_python(row.data) if row else None
+    return _decode(tx, row) if row else None
 
 
-async def unresolved(tx: LockedThread, run_id: str) -> tuple[str, ...]:
+async def unresolved(
+    tx: LockedThread, run_id: str, *, reported: set[str] | None = None
+) -> tuple[str, ...]:
+    """A missing claim is never evidence that the provider settled the operation."""
     rows = await tx.receipts.ordered("effect", state=EffectState.UNRESOLVED)
-    return tuple(row.key for row in rows if row.data["run_id"] == run_id)
+    pending = {row.key for row in rows if row.data["run_id"] == run_id}
+    index = await tx.receipts.get("effect_review", run_id)
+    obligations = index.data if index else {}
+    for key in (set(obligations) | (reported or set())) - pending:
+        effect = await lookup(tx, key)
+        if (
+            effect is None
+            or effect.run_id != run_id
+            or effect.state != EffectState.RECONCILED
+            or (key in obligations and obligations[key] != effect.operation_id)
+        ):
+            pending.add(key)
+    return tuple(sorted(pending))
 
 
 async def record_verdict(
@@ -71,11 +130,31 @@ async def record_verdict(
     evidence: str,
 ) -> ToolEffect:
     """Store one externally verified outcome without changing the original transcript."""
-    if type(applied) is not bool or not evidence.strip() or len(evidence.encode()) > 512:
-        raise ValueError("expected a boolean verdict and a short external evidence reference")
+    require_reference(evidence)
+    if type(applied) is not bool:
+        raise ValueError("expected a boolean verdict")
     current = await lookup(tx, call_id)
     if not current or current.operation_id != operation_id:
         raise KeyError(call_id)
+    # Earlier receipts omitted the turn. They need the original call to
+    # reconstruct the operation key, including this exact agent and thread.
+    try:
+        call = await tx.tool_calls.get(call_id)
+    except KeyError:
+        if current.turn_id is None:
+            raise ValueError("cannot verify a legacy effect without the original call") from None
+    else:
+        if (call.agent_id, call.thread_id, call.run_id, call.id) != (
+            tx.agent_id,
+            tx.thread_id,
+            current.run_id,
+            call_id,
+        ) or _operation(
+            tx.agent_id, tx.thread_id, current.run_id, call.turn_id, call_id
+        ) != current.operation_id:
+            raise ValueError("effect does not describe the recorded call")
+        if current.turn_id is None and current.state == EffectState.UNRESOLVED:
+            current = replace(current, turn_id=call.turn_id)
     if current.state == EffectState.RECONCILED:
         if current.applied == applied and current.evidence == evidence:
             return current
@@ -105,17 +184,51 @@ async def interrupt(tx: LockedThread, record: ToolCallRecord) -> ToolEffect | No
             False,
             uuid4().hex,
             EffectState.INVOKING,
+            turn_id=record.turn_id,
         )
     if effect.run_id != record.run_id:
         raise ValueError("tool effect belongs to another run")
-    if effect.state == EffectState.PREPARING:
+    return await _retire(tx, effect)
+
+
+async def open_attempts(tx: LockedThread, run_id: str) -> list[ToolEffect]:
+    """The call projection can be absent or look terminal during interrupted recovery."""
+    attempts = []
+    for state in (EffectState.PREPARING, EffectState.INVOKING):
+        for row in await tx.receipts.ordered("effect", state=state):
+            if row.data.get("run_id") == run_id:
+                attempts.append(_decode(tx, row))
+    return attempts
+
+
+async def retire_open(tx: LockedThread, run_id: str) -> dict[str, ToolEffect]:
+    unknown = {}
+    for effect in await open_attempts(tx, run_id):
+        if result := await _retire(tx, effect):
+            unknown[result.call_id] = result
+    return unknown
+
+
+async def _retire(tx: LockedThread, effect: ToolEffect) -> ToolEffect | None:
+    if effect.state == EffectState.PREPARING and not effect.prior_invocation:
         await _store(tx, replace(effect, state=EffectState.FAILED))
-    if effect.state == EffectState.INVOKING:
+        return None
+    if effect.state == EffectState.UNRESOLVED:
+        return effect
+    if effect.state in (EffectState.PREPARING, EffectState.INVOKING):
         return await _store(tx, replace(effect, state=EffectState.UNRESOLVED))
     return None
 
 
 async def _store(tx: LockedThread, effect: ToolEffect) -> ToolEffect:
+    if effect.state == EffectState.UNRESOLVED:
+        # Keep the operation even after a projection is pruned. Reconciliation
+        # is the only disposition that satisfies this independent obligation.
+        index = await tx.receipts.get("effect_review", effect.run_id)
+        obligations = dict(index.data) if index else {}
+        if obligations.setdefault(effect.call_id, effect.operation_id) != effect.operation_id:
+            raise ValueError("contradictory operation requiring review")
+        await tx.receipts.put(Receipt("effect_review", effect.run_id, obligations))
     await tx.receipts.put(
         Receipt(
             "effect",
@@ -179,6 +292,11 @@ async def claim(
             or previous.state not in (EffectState.PREPARING, EffectState.INVOKING)
         ):
             return None
+        prior_invocation = (
+            previous.state == EffectState.INVOKING or previous.prior_invocation
+            if previous
+            else attempt > 1
+        )
         effect = ToolEffect(
             operation_id(record),
             record.run_id,
@@ -188,11 +306,10 @@ async def claim(
             retry_safe,
             uuid4().hex,
             decision_id=decision_id,
+            turn_id=record.turn_id,
+            prior_invocation=prior_invocation,
         )
-        unknown = previous is None and attempt > 1 and not retry_safe
-        if previous and previous.state == EffectState.INVOKING:
-            unknown = not (previous.retry_safe and retry_safe)
-        if unknown:
+        if prior_invocation and (not retry_safe or (previous and not previous.retry_safe)):
             result = ToolResult.fail(
                 interrupted, operation_id=effect.operation_id, effect="unresolved"
             )
@@ -253,7 +370,7 @@ async def finish(
         status = ToolCallStatus.COMPLETED if result.is_success() else ToolCallStatus.FAILED
         result.tool_call_id = record.id
         state = EffectState.COMPLETED if result.is_success() else EffectState.FAILED
-        if uncertain:
+        if uncertain or (effect.prior_invocation and not result.is_success()):
             state = EffectState.UNRESOLVED
             result.metadata.update(operation_id=effect.operation_id, effect=state.value)
         finish_call = (

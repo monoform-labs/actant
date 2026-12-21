@@ -1353,6 +1353,7 @@ class RunActivities:
                         tx,
                         thread,
                         await tx.tool_calls.get_by_run(run_id),
+                        run_id=run_id,
                         cancelled=status == RunStatus.CANCELLED,
                         reason=payload.stop_reason,
                     )

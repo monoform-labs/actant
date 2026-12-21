@@ -84,7 +84,12 @@ async def retire(tx: LockedThread, thread: AgentThread, owner: Generation) -> bo
 
     reason = "workflow closed before finalization"
     await repair_calls(
-        tx, thread, await tx.tool_calls.get_by_run(run_id), cancelled=False, reason=reason
+        tx,
+        thread,
+        await tx.tool_calls.get_by_run(run_id),
+        run_id=run_id,
+        cancelled=False,
+        reason=reason,
     )
     if run is not None:
         await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)

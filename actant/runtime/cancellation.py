@@ -18,15 +18,34 @@ from actant.tools.calls import ToolCallRecord, ToolCallStatus
 CANCELLED_RESULT = {"status": "cancelled", "reason": "session_cancelled"}
 
 
+def _lost_result(
+    unknown: effects.ToolEffect | None,
+    *,
+    cancelled: bool,
+    reason: str | None,
+) -> dict[str, object]:
+    result: dict[str, object] = (
+        dict(CANCELLED_RESULT)
+        if cancelled
+        else {"error": f"run failed; tool outcome uncertain: {reason or 'unknown'}"}
+    )
+    if unknown:
+        result["metadata"] = {"effect": unknown.state.value, "operation_id": unknown.operation_id}
+        result.setdefault("error", "External effect unknown. Verify before repeating.")
+    return result
+
+
 async def repair_calls(
     tx: LockedThread,
     thread: AgentThread,
     records: list[ToolCallRecord],
     *,
+    run_id: str | None,
     cancelled: bool,
     reason: str | None = None,
 ) -> None:
     """Close unresolved calls and publish the winning result for each call."""
+    interrupted = await effects.retire_open(tx, run_id) if run_id is not None else {}
     if not records:
         return
     paired = await tx.messages.tool_result_ids(thread.agent_id, thread.id)
@@ -34,19 +53,11 @@ async def repair_calls(
     for record in sorted(records, key=lambda item: (item.turn_index, item.id)):
         if (record.agent_id, record.thread_id) != (thread.agent_id, thread.id):
             continue
+        if run_id is not None and record.run_id != run_id:
+            continue
         if record.status not in terminal:
-            unknown = await effects.interrupt(tx, record)
-            result: dict[str, object] = (
-                dict(CANCELLED_RESULT)
-                if cancelled
-                else {"error": f"run failed; tool outcome uncertain: {reason or 'unknown'}"}
-            )
-            if unknown:
-                result["metadata"] = {
-                    "effect": unknown.state.value,
-                    "operation_id": unknown.operation_id,
-                }
-                result.setdefault("error", "External effect unknown. Verify before repeating.")
+            unknown = interrupted.pop(record.id, None) or await effects.interrupt(tx, record)
+            result = _lost_result(unknown, cancelled=cancelled, reason=reason)
             await tx.tool_calls.update_status(
                 record.id,
                 ToolCallStatus.COMPLETED if cancelled else ToolCallStatus.FAILED,
@@ -56,13 +67,19 @@ async def repair_calls(
             record = await tx.tool_calls.get(record.id)
         if record.id in paired:
             continue
+        result_to_pair = record.result if record.result is not None else {"error": "No result"}
+        if record.id in interrupted:
+            # A terminal projection without a settled invocation cannot attest success.
+            result_to_pair = _lost_result(
+                interrupted[record.id], cancelled=cancelled, reason=reason
+            )
         await tx.messages.append_tool_result(
             record.agent_id,
             record.thread_id,
             record.turn_id,
             record.id,
             record.name,
-            record.result if record.result is not None else {"error": "No result"},
+            result_to_pair,
         )
 
 
@@ -133,7 +150,7 @@ async def cancel_locked(tx: LockedThread, *, expected_run_id: str | None | Ellip
                 continue
         records = list(pending.values())
 
-    await repair_calls(tx, thread, records, cancelled=True)
+    await repair_calls(tx, thread, records, run_id=observed, cancelled=True)
     if observed is not None:
         await tx.receipts.put(Receipt("closing", observed, {}))
         await resources.request_release(tx, observed)

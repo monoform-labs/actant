@@ -6,6 +6,7 @@ from pydantic import TypeAdapter
 
 from actant.runtime.tool_grants import argument_keys, fingerprint
 import actant.runtime.admission as admission
+import actant.runtime.effects as effects
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, MessageStore
 from actant.runtime.temporal.activities import tool_groups
@@ -100,6 +101,8 @@ async def _reserve(
 
 async def previous_group_settled(tx: LockedThread, run_id: str) -> bool:
     """Verify the last charged turn before starting another or accepting a normal end."""
+    if await effects.open_attempts(tx, run_id):
+        return False
     charge = await tx.receipts.get("budget", run_id)
     if charge is None:
         return True

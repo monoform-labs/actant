@@ -430,6 +430,30 @@ async def claim(
     return stop, delivery
 
 
+async def _pending_stops(
+    tx: LockedThread, run_id: str
+) -> list[tuple[Receipt, CancellationReceipt]]:
+    result = []
+    for state in (
+        CancellationState.REQUESTED,
+        CancellationState.UNRESOLVED,
+        CancellationState.ACCEPTED,
+    ):
+        for row in await tx.receipts.ordered("stop", state=state):
+            target = _decode(tx, row)
+            if target.run_id == run_id:
+                result.append((row, target))
+    return result
+
+
+async def _open_calls(
+    tx: LockedThread, run_id: str, candidates: list[tuple[Receipt, CancellationReceipt]]
+) -> tuple[str, ...]:
+    # Older runs might have recorded these obligations only in a stop.
+    reported = {call for _, stop in candidates for call in stop.unresolved_calls}
+    return await effects.unresolved(tx, run_id, reported=reported)
+
+
 async def acknowledge(
     tx: LockedThread,
     run_id: str | None,
@@ -443,21 +467,12 @@ async def acknowledge(
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
     if thread.active_run_id == run_id or not await tx.receipts.get("closing", run_id):
         return
-    candidates = []
-    for state in (
-        CancellationState.REQUESTED,
-        CancellationState.UNRESOLVED,
-        CancellationState.ACCEPTED,
-    ):
-        candidates.extend(await tx.receipts.ordered("stop", state=state))
+    candidates = await _pending_stops(tx, run_id)
     if not candidates:
         return
     head = await generations.current(tx)
-    unknown = await effects.unresolved(tx, run_id)
-    for row in candidates:
-        target = _decode(tx, row)
-        if target.run_id != run_id:
-            continue
+    unknown = await _open_calls(tx, run_id, candidates)
+    for _, target in candidates:
         outcome = await _outcome(tx, target)
         if head and head.run_id != run_id:
             # An acknowledgement may return after a successor has started.
@@ -506,30 +521,29 @@ async def acknowledge(
 
 async def refresh_verdicts(tx: LockedThread, run_id: str) -> None:
     """An old stop can settle from its own evidence after a successor has started."""
-    unknown = await effects.unresolved(tx, run_id)
-    for status in (CancellationState.ACCEPTED, CancellationState.UNRESOLVED):
-        for row in await tx.receipts.ordered("stop", state=status):
-            old = _decode(tx, row)
-            if old.run_id != run_id or not old.acknowledged or not old.unresolved_calls:
-                continue
-            current = replace(old, unresolved_calls=unknown)
-            if not (old.cleanup_complete and old.descendants_complete):
-                await tx.receipts.put(
-                    replace(row, data={**row.data, "unresolved_calls": list(unknown)})
-                )
-            elif unknown:
-                await save(tx, current, schedule=False)
-            elif (outcome := await _outcome(tx, old)) is None:
-                await save(tx, replace(current, reason="missing completion evidence"))
-            else:
-                cancelled = outcome == "cancelled"
-                await save(
-                    tx,
-                    replace(
-                        current,
-                        state=CancellationState.CONFIRMED
-                        if cancelled
-                        else CancellationState.ALREADY_FINISHED,
-                        reason=None if cancelled else outcome,
-                    ),
-                )
+    candidates = await _pending_stops(tx, run_id)
+    unknown = await _open_calls(tx, run_id, candidates)
+    for row, old in candidates:
+        if not old.acknowledged or not old.unresolved_calls:
+            continue
+        current = replace(old, unresolved_calls=unknown)
+        if not (old.cleanup_complete and old.descendants_complete):
+            await tx.receipts.put(
+                replace(row, data={**row.data, "unresolved_calls": list(unknown)})
+            )
+        elif unknown:
+            await save(tx, current, schedule=False)
+        elif (outcome := await _outcome(tx, old)) is None:
+            await save(tx, replace(current, reason="missing completion evidence"))
+        else:
+            cancelled = outcome == "cancelled"
+            await save(
+                tx,
+                replace(
+                    current,
+                    state=CancellationState.CONFIRMED
+                    if cancelled
+                    else CancellationState.ALREADY_FINISHED,
+                    reason=None if cancelled else outcome,
+                ),
+            )

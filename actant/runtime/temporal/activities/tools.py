@@ -265,9 +265,7 @@ class ToolActivities:
                 result = await self._materialise(agent, record, ctx, result, invoking)
             except Exception as exc:  # noqa: BLE001 -- the effect may already have happened
                 result = ToolResult.fail(f"Tool execution error: {exc}")
-                return await self._settle(
-                    record, invoking, result, uncertain=not invoking.retry_safe
-                )
+                return await self._settle(record, invoking, result, uncertain=True)
             return await self._settle(record, invoking, result)
 
     async def _begin(
