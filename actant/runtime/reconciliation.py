@@ -1,6 +1,7 @@
 """External verdicts for local and Temporal runs. Only the host verifies provider evidence."""
 
-from actant.runtime import effects, stops
+from actant.runtime import effects, resources, stops
+from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import RuntimeStores
 
 
@@ -37,3 +38,67 @@ async def reconcile_tool_effect(
         )
         await stops.refresh_verdicts(tx, final.run_id)
         return final
+
+
+async def reconcile_sandbox_absence(
+    stores: RuntimeStores,
+    agent_id: str,
+    thread_id: str,
+    run_id: str,
+    *,
+    lease_id: str,
+    transition: str,
+    provider_id: str,
+    evidence: str,
+) -> bool:
+    """Attest a lost allocation or close has ended with no live provider resource.
+
+    First quiesce its worker, verify provider absence and rule out any late open.
+    This never calls the provider. Persist the verdict before clearing the exact lease.
+    """
+    if (
+        transition not in ("allocating", "unknown", "closing")
+        or bool(provider_id) != (transition == "closing")
+        or not lease_id
+        or not evidence.strip()
+        or len(evidence.encode()) > 512
+    ):
+        raise ValueError("expected a held lease and a short external evidence reference")
+    record = await stores.sandboxes.get(thread_id)
+    async with stores.thread_transaction(agent_id, thread_id) as tx:
+        owner = await resources.owner_for(tx, run_id)
+        thread = await tx.threads.get(agent_id, thread_id)
+        if (
+            not owner
+            or thread.active_run_id == run_id
+            or not await tx.receipts.get("completion", run_id)
+        ):
+            raise ValueError("a managed allocation requires a closed run with recorded ownership")
+        proof = Receipt(
+            "sandbox_absent",
+            lease_id,
+            {
+                "run_id": run_id,
+                "provider_id": provider_id,
+                "transition": transition,
+                "evidence": evidence,
+            },
+            position=owner.generation,
+        )
+        previous = await tx.receipts.get(proof.kind, proof.key)
+        if previous and previous != proof:
+            raise ValueError("the recorded sandbox verdict is immutable")
+        if record is None or (
+            record.owner_id,
+            record.lease_id,
+            record.provider_id,
+            record.transition,
+        ) != (owner.id, lease_id, provider_id, transition):
+            return previous is not None and (record is None or record.lease_id != lease_id)
+        if previous is None:
+            await tx.receipts.put(proof)
+    # Separate stores can lose this acknowledgement. Repeating the same proof is safe.
+    if await stores.sandboxes.forget_if(record):
+        return True
+    current = await stores.sandboxes.get(thread_id)
+    return current is None or current.lease_id != lease_id

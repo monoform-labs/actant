@@ -11,7 +11,7 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 from actant.infra.sandbox.base import Sandbox, SandboxSpec
-from actant.infra.sandbox.registry import SandboxRegistry
+from actant.infra.sandbox.registry import AllocationClaimed, SandboxRegistry
 from actant.infra.sandbox.store import SandboxRecord, spec_to_json
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.interfaces.receipts import Due, Receipt
@@ -83,13 +83,36 @@ async def acquire(
     async def active() -> bool:
         return await owner.active(stores)
 
+    async def provision(reserved: SandboxRecord) -> Sandbox | None:
+        try:
+            ready = await registry.provision(reserved, active)
+        except AllocationClaimed:
+            return None
+        handle = await registry.use(ready)
+        if handle is None:
+            raise SandboxUnavailable("new allocation already reclaimed")
+        if await active():
+            return handle
+        await registry.retire(ready, handle=handle)
+        raise SandboxUnavailable("sandbox run is no longer active")
+
     while await active():
         if time.monotonic() >= deadline:
             raise SandboxUnavailable("allocation still awaiting reconciliation")
         previous = await stores.sandboxes.get(owner.thread_id)
         if previous is not None:
             _transferable(previous, owner, spec)
-            if previous.transition in ("opening", "allocating"):
+            if previous.transition == "opening":
+                # No provider request until provision claims this exact reservation.
+                if previous.owner_id != owner.id or spec_to_json(previous.spec) != spec_to_json(
+                    spec
+                ):
+                    await stores.sandboxes.forget_if(previous)
+                    continue
+                if (live := await provision(replace(previous, spec=spec))) is not None:
+                    return live
+                continue
+            if previous.transition == "allocating":
                 await asyncio.sleep(delay)
                 delay = min(delay * 2, 1)
                 continue
@@ -121,14 +144,8 @@ async def acquire(
             break
         if not await stores.sandboxes.exchange(previous, reserved):
             continue
-        ready = await registry.provision(reserved, active)
-        handle = await registry.use(ready)
-        if handle is None:
-            raise SandboxUnavailable("new allocation already reclaimed")
-        if await active():
-            return handle
-        await registry.retire(ready, handle=handle)
-        break
+        if (live := await provision(reserved)) is not None:
+            return live
     raise SandboxUnavailable("sandbox run is no longer active")
 
 

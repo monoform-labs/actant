@@ -282,8 +282,9 @@ class RunActivities:
         await repair_calls(
             tx, thread, await tx.tool_calls.get_by_run(run_id), cancelled=False, reason=reason
         )
-        if previous is not None and previous.status == RunStatus.ACTIVE:
-            await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)
+        if previous is None or previous.status == RunStatus.ACTIVE:
+            if previous is not None:
+                await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)
             await record_completion(tx, run_id, RunOutcome.FAILED.value, reason)
 
     @activity.defn(name=ActivityName.RUN_TURN)
@@ -1077,21 +1078,40 @@ class RunActivities:
             payload.agent_id, payload.thread_id
         ) as tx:
             thread = await tx.threads.get(payload.agent_id, payload.thread_id)
-            try:
-                run = await tx.runs.get(payload.run_id)
-            except KeyError:
-                return False  # A retry after retention has nothing to finalize.
+            run_id = payload.run_id
             if (
-                not _belongs_to(run, thread)
-                or thread.active_run_id not in (None, run.id)
-                or await generations.latest_run_id(tx, thread) != run.id
+                thread.active_run_id not in (None, run_id)
+                or await generations.latest_run_id(tx, thread) != run_id
             ):
                 return False
-            if run.status == RunStatus.CANCELLED:
+            try:
+                run = await tx.runs.get(run_id)
+            except KeyError:
+                pending = await tx.receipts.get("completion", run_id)
+                if pending is not None:
+                    return (
+                        pending.state == "pending"
+                        and self.context.run_completion_handler is not None
+                    )
+                if thread.active_run_id != run_id or not await generations.generation(tx, run_id):
+                    return False
+                # The generation and active pointer agree. Close its obligations
+                # conservatively when the mutable projection has been pruned.
+                run = None
+                if status not in (RunStatus.FAILED, RunStatus.CANCELLED):
+                    payload = replace(
+                        payload,
+                        outcome=RunOutcome.FAILED.value,
+                        stop_reason="active run projection missing",
+                    )
+                    status = RunStatus.FAILED
+            if run is not None and not _belongs_to(run, thread):
+                return False
+            if run is not None and run.status == RunStatus.CANCELLED:
                 # The public API can commit cancellation before the workflow
                 # observes it. Only the workflow schedules the notification.
                 payload = replace(payload, outcome=RunOutcome.CANCELLED.value)
-            elif run.status not in (RunStatus.ACTIVE, status):
+            elif run is not None and run.status not in (RunStatus.ACTIVE, status):
                 # A stop can interrupt a notification retry after the outcome
                 # committed. Resume only an undelivered, unclaimed obligation.
                 pending = await tx.receipts.get("completion", run.id)
@@ -1101,28 +1121,29 @@ class RunActivities:
                     and pending.state == "pending"
                     and self.context.run_completion_handler is not None
                 )
-            if run.status == RunStatus.ACTIVE:
+            if run is None or run.status == RunStatus.ACTIVE:
                 if status in (RunStatus.CANCELLED, RunStatus.FAILED):
                     await repair_calls(
                         tx,
                         thread,
-                        await tx.tool_calls.get_by_run(run.id),
+                        await tx.tool_calls.get_by_run(run_id),
                         cancelled=status == RunStatus.CANCELLED,
                         reason=payload.stop_reason,
                     )
-                await tx.runs.finish(run.id, status, stop_reason=payload.stop_reason)
+                if run is not None:
+                    await tx.runs.finish(run_id, status, stop_reason=payload.stop_reason)
             else:
                 payload = replace(payload, stop_reason=run.stop_reason)
             if payload.outcome == RunOutcome.CANCELLED.value:
-                await resources.request_release(tx, run.id)
+                await resources.request_release(tx, run_id)
             event = await record_completion(
                 tx,
-                run.id,
+                run_id,
                 payload.outcome,
                 payload.stop_reason,
                 notify=self.context.run_completion_handler is not None,
             )
-            if thread.active_run_id == run.id:
+            if thread.active_run_id == run_id:
                 thread.active_run_id = None
                 thread.status = _thread_status(payload.outcome)
                 await tx.threads.update(thread)

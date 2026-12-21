@@ -147,3 +147,50 @@ async def test_provider_open_requires_one_live_claim(stores, when):
         assert live.close.await_count == int(when != "before")
     finally:
         proceed.set()
+
+
+@pytest.mark.parametrize("loss", ["before", "after", "both", "outage", "transferred"])
+async def test_publish_reply_loss_rereads_the_exact_lease(stores, loss, monkeypatch, caplog):
+    store = stores.sandboxes
+    live = SimpleNamespace(id="provider", close=AsyncMock())
+    provider = create_autospec(SandboxProvider, instance=True)
+    provider.open.return_value = live
+    registry = SandboxRegistry({"test": provider}, store)
+    reservation = SandboxRecord("t", "", SandboxSpec(backend="test"), "one", "1", "opening")
+    assert await store.exchange(None, reservation)
+    exchange = store.exchange
+    attempts = []
+
+    async def fail(previous, candidate):
+        if candidate.transition is not None:
+            return await exchange(previous, candidate)
+        attempts.append(candidate)
+        if loss == "outage" or (loss in ("before", "both") and len(attempts) == 1):
+            raise TimeoutError("before write")
+        assert await exchange(previous, candidate)
+        if loss == "transferred":
+            assert await exchange(candidate, replace(candidate, owner_id="two", lease_id="2"))
+        if loss != "before":
+            raise TimeoutError("lost acknowledgement")
+        return True
+
+    monkeypatch.setattr(store, "exchange", fail)
+    valid = AsyncMock(return_value=True)
+    if loss == "outage":
+        with pytest.raises(TimeoutError):
+            await registry.provision(reservation, valid)
+        held = await store.get("t")
+        assert held and held.transition == "allocating"
+        assert "publication_unknown lease=1 provider_id=provider" in caplog.text
+    elif loss == "transferred":
+        with pytest.raises(RuntimeError, match="lost its lease"):
+            await registry.provision(reservation, valid)
+        held = await store.get("t")
+        assert held and held.lease_id == "2"
+    else:
+        ready = await registry.provision(reservation, valid)
+        assert ready.provider_id == live.id and ready == await store.get("t")
+        assert await registry.use(ready) is live
+    live.close.assert_not_awaited()
+    assert provider.open.await_count == 1
+    assert len(attempts) == (2 if loss in ("before", "both", "outage") else 1)

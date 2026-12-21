@@ -21,6 +21,7 @@ import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, replace
+from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
 from actant.infra.sandbox.base import Sandbox, SandboxProvider, SandboxSpec
@@ -41,6 +42,17 @@ class _Verified:
     sandbox: Sandbox
     at: float
     record: SandboxRecord
+
+
+@runtime_checkable
+class _TaggedProvider(Protocol):
+    async def open_for_lease(
+        self, spec: SandboxSpec, *, sandbox_id: str, lease_id: str
+    ) -> Sandbox: ...
+
+
+class AllocationClaimed(RuntimeError):
+    """A competing worker claimed the opening lease before we called the provider."""
 
 
 class SandboxRegistry:
@@ -172,7 +184,7 @@ class SandboxRegistry:
     ) -> SandboxRecord:
         allocating = replace(reservation, transition="allocating")
         if not await self._store.exchange(reservation, allocating):
-            raise RuntimeError("sandbox allocation already claimed")
+            raise AllocationClaimed("sandbox allocation already claimed")
         try:
             provider = self.provider(reservation.spec.backend)
             if not await valid():
@@ -181,7 +193,15 @@ class SandboxRegistry:
             await self._store.forget_if(allocating)
             raise
         try:
-            opened = await provider.open(reservation.spec, sandbox_id=reservation.sandbox_id)
+            if isinstance(provider, _TaggedProvider):
+                assert reservation.lease_id
+                opened = await provider.open_for_lease(
+                    reservation.spec,
+                    sandbox_id=reservation.sandbox_id,
+                    lease_id=reservation.lease_id,
+                )
+            else:
+                opened = await provider.open(reservation.spec, sandbox_id=reservation.sandbox_id)
             if not opened.id:
                 raise RuntimeError("provider did not return an allocation ID")
         except BaseException:
@@ -189,7 +209,7 @@ class SandboxRegistry:
             await self._store.exchange(allocating, replace(allocating, transition="unknown"))
             raise
         ready = replace(allocating, provider_id=opened.id, transition=None)
-        if not await self._store.exchange(allocating, ready):
+        if not await self._publish(allocating, ready):
             await self._discard_opened(ready, opened)
             raise RuntimeError("sandbox allocation lost its lease")
         self._keep(ready, opened)
@@ -198,6 +218,30 @@ class SandboxRegistry:
             self.discard(ready)  # cleanup may already have won before the commit reply
             raise RuntimeError("owner closed during allocation")
         return ready
+
+    async def _publish(self, expected: SandboxRecord, ready: SandboxRecord) -> bool:
+        """Re-read a lost commit reply. Retry only under a still-exclusive allocation."""
+        try:
+            for attempt in (1, 2):
+                try:
+                    return await self._store.exchange(expected, ready)
+                except Exception:
+                    held = await self._store.get(ready.sandbox_id)
+                    if held is None or not held.same_lease(expected):
+                        return held is not None and held.same_lease(ready)
+                    if attempt == 2:
+                        raise
+        except Exception:
+            # The new handle may already be in use. Keep the reservation and
+            # the exact provider identity for an explicit recovery decision.
+            logger.error(
+                "actant.sandbox.publication_unknown lease=%s provider_id=%s",
+                ready.lease_id,
+                ready.provider_id,
+                exc_info=True,
+            )
+            raise
+        return False
 
     async def _shared(
         self, sandbox_id: str, wanted: str | None, spec: SandboxSpec | None
@@ -259,8 +303,8 @@ class SandboxRegistry:
             candidate = SandboxRecord(sandbox_id, opened.id, use, lease_id=uuid4().hex)
             try:
                 published = await self._store.exchange(record, candidate)
-            except asyncio.CancelledError:
-                # A cancelled commit can have succeeded. Never close the winner.
+            except BaseException:
+                # A cancelled or timed-out commit may have succeeded. Never close the winner.
                 await asyncio.shield(self._discard_opened(candidate, opened))
                 raise
             if not published:

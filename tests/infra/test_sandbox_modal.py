@@ -727,3 +727,27 @@ async def test_not_found_means_the_recorded_sandbox_can_be_reopened(
     _use(monkeypatch, fake)
     with pytest.raises(KeyError):
         await provider.attach(SandboxSpec(backend="modal"), "gone")
+
+
+async def test_managed_open_tags_the_lease_without_changing_storage(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: ModalSandboxProvider,
+) -> None:
+    from actant.infra.sandbox.registry import SandboxRegistry
+    from actant.infra.sandbox.store import InMemorySandboxStore, SandboxRecord
+
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    store = InMemorySandboxStore()
+    registry = SandboxRegistry({"modal": provider}, store)
+    record = SandboxRecord("t1", "", SandboxSpec(backend="modal"), "run", "abc123", "opening")
+    assert await store.exchange(None, record)
+
+    async def valid() -> bool:
+        return True
+
+    ready = await registry.provision(record, valid)
+    assert ready.lease_id == "abc123" and ready.provider_id
+    _, kwargs = fake.created
+    assert kwargs["tags"] == {"actant_thread": "t1", "actant_allocation": "abc123"}
+    assert kwargs["volumes"][MOUNT_PATH][2]["key_prefix"] == "sandboxes/t1/"

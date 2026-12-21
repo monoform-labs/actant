@@ -125,7 +125,10 @@ async def record_cancelled(
             try:
                 terminal = await tx.runs.get(run_id)
             except KeyError:
-                pass
+                if await current(tx) is not None:
+                    await record_completion(
+                        tx, run_id, "cancelled", "active run projection missing"
+                    )
             else:
                 if terminal.status == RunStatus.CANCELLED:
                     await record_completion(tx, run_id, "cancelled", terminal.stop_reason)

@@ -20,7 +20,11 @@ from actant.runtime.admission import MessageConflict, MessageReceipt, Submission
 from actant.runtime.dispatch import DeliveryPending
 from actant.runtime.stops import CancellationReceipt, CancellationState
 from actant.runtime.effects import EffectState, ToolEffect
-from actant.runtime.reconciliation import reconcile_tool_effect, tool_effect
+from actant.runtime.reconciliation import (
+    reconcile_sandbox_absence,
+    reconcile_tool_effect,
+    tool_effect,
+)
 
 __all__ = [
     "LocalRun",
@@ -31,6 +35,7 @@ __all__ = [
     "EffectState",
     "ToolEffect",
     "reconcile_tool_effect",
+    "reconcile_sandbox_absence",
     "tool_effect",
     "DeliveryPending",
     "MessageConflict",

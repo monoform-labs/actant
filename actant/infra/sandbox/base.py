@@ -280,7 +280,11 @@ class SandboxSpec:
 
 
 class SandboxProvider(Protocol):
-    """Opens sandboxes for a backend and reattaches to ones that already exist."""
+    """Opens sandboxes for a backend and reattaches to ones that already exist.
+
+    Providers may implement ``open_for_lease(spec, *, sandbox_id, lease_id)`` to tag a
+    managed allocation for recovery. The tag describes the initial allocation only.
+    """
 
     async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
         """A new sandbox for ``sandbox_id`` (see :mod:`actant.infra.sandbox.registry`): its files

@@ -90,6 +90,7 @@ from actant.infra.sandbox.protocol import (
 MOUNT_PATH = "/mnt/sandbox"
 DISK_PATH = "/root/sandbox"
 THREAD_TAG = "actant_thread"
+ALLOCATION_TAG = "actant_allocation"
 _log = logging.getLogger(__name__)
 #: A pull's s5cmd flags. A failed request (one part of an object: a ranged read) is
 #: retried on its own, keeping the parts already fetched; 16 MiB parts bound what a
@@ -152,7 +153,16 @@ class ModalSandboxProvider:
         async with heartbeating():
             return await self._open(spec, sandbox_id)
 
-    async def _open(self, spec: SandboxSpec, sandbox_id: str) -> Sandbox:
+    async def open_for_lease(
+        self, spec: SandboxSpec, *, sandbox_id: str, lease_id: str
+    ) -> Sandbox:
+        """Tag the provider request so an operator can find a lost allocation reply."""
+        async with heartbeating():
+            return await self._open(spec, sandbox_id, lease_id=lease_id)
+
+    async def _open(
+        self, spec: SandboxSpec, sandbox_id: str, *, lease_id: str | None = None
+    ) -> Sandbox:
         # Before any Modal call: a missing public endpoint fails here, not in a container.
         config = self.entry_config(spec, sandbox_id)
         modal = importlib.import_module("modal")
@@ -214,7 +224,7 @@ class ModalSandboxProvider:
             secrets=secrets,
             env=dict(spec.env) or None,
             # ``attach`` gets no sandbox id; the tag carries it for ``sync``.
-            tags={THREAD_TAG: sandbox_id},
+            tags={THREAD_TAG: sandbox_id, **({ALLOCATION_TAG: lease_id} if lease_id else {})},
             volumes=volumes,
             workdir=root,
             readiness_probe=probe,
