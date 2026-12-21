@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import EllipsisType
 
 from actant.runtime.interfaces.stores import RuntimeStores, ThreadProjections
+from actant.runtime.notifications import record_completion
 from actant.runtime.temporal.generations import latest_run_id
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -103,6 +104,14 @@ async def record_cancelled(
             records = list(pending.values())
 
         await repair_calls(tx, thread, records, cancelled=True)
+        if run_id is not None:
+            try:
+                terminal = await tx.runs.get(run_id)
+            except KeyError:
+                pass
+            else:
+                if terminal.status == RunStatus.CANCELLED:
+                    await record_completion(tx, run_id, "cancelled", terminal.stop_reason)
         if thread.active_run_id is not None or thread.status != ThreadStatus.CANCELLED:
             thread.active_run_id = None
             thread.status = ThreadStatus.CANCELLED

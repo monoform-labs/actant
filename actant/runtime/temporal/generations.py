@@ -20,6 +20,8 @@ class Generation:
     workflow_id: str | None
     execution_id: str | None
     started: StartedRun
+    scope: str = ""
+    notify: bool = False
 
 
 _GENERATION = TypeAdapter(Generation)
@@ -46,7 +48,9 @@ async def latest_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
     return thread.active_run_id
 
 
-async def acquire(tx: LockedThread, run_id: str, started: StartedRun) -> Generation:
+async def acquire(
+    tx: LockedThread, run_id: str, started: StartedRun, *, scope: str, notify: bool
+) -> Generation:
     previous = await current(tx)
     number = previous.number + 1 if previous is not None else 1
     if previous is None and await tx.receipts.get("legacy", "cancelled"):
@@ -58,6 +62,8 @@ async def acquire(tx: LockedThread, run_id: str, started: StartedRun) -> Generat
         info.workflow_id if info else None,
         info.workflow_run_id if info else None,
         started,
+        scope,
+        notify,
     )
     data = _GENERATION.dump_python(owner, mode="json")
     await tx.receipts.put(Receipt("generation", run_id, data, position=number))

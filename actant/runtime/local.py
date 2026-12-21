@@ -75,6 +75,10 @@ class LocalThreadRuntime:
         self._summarizing: dict[tuple[str, str], asyncio.Task[ContextSummary | None]] = {}
         self._running: dict[tuple[str, str], str] = {}
 
+    async def retry_completion(self, agent_id: str, thread_id: str, run_id: str) -> bool:
+        """Redeliver an unacknowledged local callback after its run has closed."""
+        return await self._runs.deliver_completion(agent_id, thread_id, run_id, scope="")
+
     async def run(
         self,
         payload: ThreadInput,

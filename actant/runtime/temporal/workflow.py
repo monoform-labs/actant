@@ -296,11 +296,18 @@ class AgentThreadWorkflow:
             RunActivities.finalize_run, finalized, start_to_close_timeout=_PROJECTION_TIMEOUT
         )
         if notify:
-            await workflow.execute_activity_method(
-                RunActivities.notify_run_completed,
-                finalized,
-                start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
-            )
+            recoverable = workflow.patched("actant-completion-receipt-v2")
+            try:
+                await workflow.execute_activity_method(
+                    RunActivities.notify_run_completed,
+                    finalized,
+                    start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
+                    retry_policy=RetryPolicy(maximum_attempts=3) if recoverable else None,
+                )
+            except ActivityError as error:
+                if not recoverable or is_cancelled_exception(error):
+                    raise
+                workflow.logger.warning("actant.completion.pending run=%s", run_id)
 
     async def _run_agent(
         self,

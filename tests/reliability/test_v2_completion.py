@@ -9,9 +9,10 @@ from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.types import CompactionConfig, RunTurnInput, TurnResult
 from actant.runtime.temporal.workflow import WORKFLOWS
-from worker_fixtures import context, wait
+from worker_fixtures import context, wait, worker
 from temporalio import activity
 from temporalio.client import WorkflowFailureError
+from temporalio.exceptions import ApplicationError, CancelledError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -93,3 +94,29 @@ async def test_aborted_background_summary_is_not_a_thread_cancel(stores):
     ]
     assert result == "stopped" and state == "idle"
     assert "two" in inputs and callbacks == ["completed", "completed"]
+
+
+async def test_cancel_during_notification_retry(stores):
+    waiting = asyncio.Event()
+    delivered = []
+    attempts = []
+
+    async def notify(c):
+        attempts.append(c.outcome)
+        if len(attempts) == 1:
+            waiting.set()
+            raise ApplicationError("delivery needs a retry")
+        delivered.append(c.outcome)
+
+    ctx = context(stores, run_completion_handler=notify)
+    async with worker(ctx) as (runtime, send):
+        handle = await send("answer this")
+        await wait(waiting)
+        await runtime.cancel_thread("a", "t")
+        try:
+            await asyncio.wait_for(handle.result(), 12)
+        except WorkflowFailureError as failure:
+            assert isinstance(failure.cause, CancelledError)
+    [run] = await stores.runs.list_for_thread("a", "t")
+    assert run.status.value == "idle"
+    assert delivered == ["completed"]

@@ -35,6 +35,13 @@ from actant.runtime.compaction import (
 )
 from actant.runtime.events.runtime import RuntimeEvents
 from actant.runtime.completion import RunCompletion
+from actant.runtime.notifications import (
+    claim_delivery,
+    delivery_scope,
+    read_completion,
+    record_completion,
+    settle_delivery,
+)
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
@@ -67,7 +74,6 @@ from actant.runtime.temporal.types import (
 )
 from actant.runtime.types.context import TurnContext
 from actant.runtime.types.threads import AgentRun, AgentThread, RunStatus, ThreadStatus
-from actant.tools.base import MetadataKey
 from actant.tools.calls import ToolCallRecord
 
 FINISH_REMINDER = (
@@ -231,10 +237,17 @@ class RunActivities:
             thread.sandbox_access = payload.sandbox_access
         await tx.threads.update(thread)
         started = StartedRun(thread.turn_count, run.max_turns, error)
-        await generations.acquire(tx, payload.run_id, started)
+        info = activity.info() if activity.in_activity() else None
+        await generations.acquire(
+            tx,
+            payload.run_id,
+            started,
+            scope=delivery_scope(info.namespace, info.task_queue) if info else "",
+            notify=self.context.run_completion_handler is not None,
+        )
         return started
 
-    async def _retire_owner(self, tx: ThreadProjections, thread: AgentThread, run_id: str) -> None:
+    async def _retire_owner(self, tx: LockedThread, thread: AgentThread, run_id: str) -> None:
         """Repair a closed execution before appending the replacement's input."""
         try:
             previous = await tx.runs.get(run_id)
@@ -248,6 +261,7 @@ class RunActivities:
         )
         if previous is not None and previous.status == RunStatus.ACTIVE:
             await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)
+            await record_completion(tx, run_id, RunOutcome.FAILED.value, reason)
 
     @activity.defn(name=ActivityName.RUN_TURN)
     async def run_turn(self, payload: RunTurnInput) -> TurnResult:
@@ -1055,7 +1069,15 @@ class RunActivities:
                 # observes it. Only the workflow schedules the notification.
                 payload = replace(payload, outcome=RunOutcome.CANCELLED.value)
             elif run.status not in (RunStatus.ACTIVE, status):
-                return False  # An earlier terminal outcome won.
+                # A stop can interrupt a notification retry after the outcome
+                # committed. Resume only an undelivered, unclaimed obligation.
+                pending = await tx.receipts.get("completion", run.id)
+                return (
+                    status == RunStatus.CANCELLED
+                    and pending is not None
+                    and pending.state == "pending"
+                    and self.context.run_completion_handler is not None
+                )
             if run.status == RunStatus.ACTIVE:
                 if status in (RunStatus.CANCELLED, RunStatus.FAILED):
                     await repair_calls(
@@ -1068,13 +1090,20 @@ class RunActivities:
                 await tx.runs.finish(run.id, status, stop_reason=payload.stop_reason)
             else:
                 payload = replace(payload, stop_reason=run.stop_reason)
+            event = await record_completion(
+                tx,
+                run.id,
+                payload.outcome,
+                payload.stop_reason,
+                notify=self.context.run_completion_handler is not None,
+            )
             if thread.active_run_id == run.id:
                 thread.active_run_id = None
                 thread.status = _thread_status(payload.outcome)
                 await tx.threads.update(thread)
 
         if self.context.run_completion_handler is not None:
-            return True
+            return event.state == "pending"
         await self._on_complete(thread, payload)
         return False
 
@@ -1086,46 +1115,64 @@ class RunActivities:
         message landing in the workflow task that stops the thread fails that task, which
         would run a local activity, and so the handler, again.
         """
-        # A retried finalization can carry an obsolete explanation. Publish
-        # the first committed reason for this run.
-        try:
-            run = await self.context.stores.runs.get(payload.run_id)
-        except KeyError:
-            return
-        if (run.agent_id, run.thread_id) != (payload.agent_id, payload.thread_id):
-            return
-        if run.status == RunStatus.CANCELLED:
-            payload = replace(payload, outcome=RunOutcome.CANCELLED.value)
-        elif run.status != _run_status(payload.outcome):
-            return
-        payload = replace(payload, stop_reason=run.stop_reason)
-        # Deliverables are read back from the run's tool calls, so a retried
-        # notification reports the same list.
-        artifacts: list[dict[str, object]] = []
-        for record in await self.context.stores.tool_calls.get_by_run(payload.run_id):
-            raw = record.result if isinstance(record.result, dict) else {}
-            metadata = raw.get("metadata")
-            refs = metadata.get(MetadataKey.ARTIFACTS) if isinstance(metadata, dict) else None
-            if isinstance(refs, list):
-                artifacts.extend(ref for ref in refs if isinstance(ref, dict))
-
-        if self.context.run_completion_handler is not None:
-            await self.context.run_completion_handler(
-                RunCompletion(
-                    agent_id=payload.agent_id,
-                    thread_id=payload.thread_id,
-                    run_id=payload.run_id,
-                    outcome=payload.outcome,
-                    stop_reason=payload.stop_reason,
-                    artifacts=tuple(artifacts),
-                )
-            )
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
+        await self.deliver_completion(
+            payload.agent_id, payload.thread_id, payload.run_id, legacy=payload
         )
-        await self._on_complete(thread, payload)
 
-    async def _on_complete(self, thread: AgentThread, payload: FinalizeRunInput) -> None:
+    async def deliver_completion(
+        self,
+        agent_id: str,
+        thread_id: str,
+        run_id: str,
+        *,
+        legacy: FinalizeRunInput | None = None,
+        due_by: float | None = None,
+        scope: str | None = None,
+    ) -> bool:
+        """Claim a pending notification and acknowledge only the claiming attempt."""
+        handler = self.context.run_completion_handler
+        if handler is None:
+            return False
+        stores = self.context.stores
+        info = activity.info() if activity.in_activity() else None
+        timeout = info.start_to_close_timeout if info else None
+        lease = timeout.total_seconds() + 5 if timeout else 605.0
+        async with stores.thread_transaction(agent_id, thread_id) as tx:
+            event = await tx.receipts.get("completion", run_id)
+            if event is None and legacy is not None:
+                # A notification scheduled by a worker before receipt storage.
+                try:
+                    run = await tx.runs.get(run_id)
+                except KeyError:
+                    return False
+                if (run.agent_id, run.thread_id) != (agent_id, thread_id):
+                    return False
+                outcome = legacy.outcome
+                if run.status == RunStatus.CANCELLED:
+                    outcome = RunOutcome.CANCELLED.value
+                elif run.status != _run_status(outcome):
+                    return False
+                event = await record_completion(tx, run_id, outcome, run.stop_reason, notify=True)
+            if event is None or (scope is not None and event.scope != scope):
+                return False
+            claim = await claim_delivery(tx, event, lease_seconds=lease, due_by=due_by)
+            if claim is None:
+                return False
+            thread = await tx.threads.get(agent_id, thread_id)
+        payload = read_completion(claim)
+        try:
+            await handler(payload)
+        except Exception:
+            await settle_delivery(stores, claim, delivered=False)
+            raise
+        if not await settle_delivery(stores, claim, delivered=True):
+            return False
+        await self._on_complete(thread, payload)
+        return True
+
+    async def _on_complete(
+        self, thread: AgentThread, payload: FinalizeRunInput | RunCompletion
+    ) -> None:
         await self.context.events(thread, run_id=payload.run_id).on_complete(
             success=payload.outcome == RunOutcome.COMPLETED.value,
             reason=payload.stop_reason if payload.stop_reason is not None else payload.outcome,

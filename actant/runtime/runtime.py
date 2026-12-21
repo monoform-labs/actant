@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
+import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import timedelta
@@ -25,7 +28,8 @@ from actant.runtime.exceptions import (
     ToolCallNotWaitingError,
 )
 from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime.temporal.activities import TemporalRuntimeActivities
+from actant.runtime.notifications import delivery_scope
+from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import (
     ActivityContext,
     AgentResolver,
@@ -48,6 +52,8 @@ from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
 from actant.infra.assets import AssetResolver, AssetStore
 from actant.infra.temporal import WORKFLOW_RUNNER
+
+logger = logging.getLogger(__name__)
 
 
 class AgentRuntime:
@@ -118,10 +124,54 @@ class AgentRuntime:
                     seconds=self.config.graceful_shutdown_timeout_seconds
                 ),
             )
-            await self._worker.run()
+            recovery = asyncio.create_task(self._recover_pending())
+            try:
+                await self._worker.run()
+            finally:
+                recovery.cancel()
+                await asyncio.gather(recovery, return_exceptions=True)
         finally:
             self._worker = None
             self._running = False
+
+    @property
+    def _scope(self) -> str:
+        namespace = self.client.namespace
+        return delivery_scope(
+            namespace if isinstance(namespace, str) else self.config.namespace,
+            self.config.task_queue,
+        )
+
+    async def _recover_pending(self) -> None:
+        while True:
+            try:
+                await self.reconcile_pending()
+            except Exception:
+                logger.exception("actant.recovery.scan_failed")
+            await asyncio.sleep(10)
+
+    async def reconcile_pending(self, *, limit: int = 32) -> int:
+        """Retry due deliveries for this worker's namespace and queue, returning successes."""
+        if self._context.run_completion_handler is None:
+            return 0
+        before = time.time()
+        due = await self.stores.due_receipts("completion", self._scope, before=before, limit=limit)
+        runs = RunActivities(self._context)
+        count = 0
+        for target in due:
+            try:
+                async with asyncio.timeout(self.config.activity_timeouts.tool_s):
+                    delivered = await runs.deliver_completion(
+                        target.agent_id,
+                        target.thread_id,
+                        target.key,
+                        scope=self._scope,
+                        due_by=before,
+                    )
+                count += int(delivered)
+            except Exception:
+                logger.exception("actant.recovery.completion_failed run=%s", target.key)
+        return count
 
     async def shutdown(self) -> None:
         """Stop polling and await activity shutdown; does not drain whole workflows.
