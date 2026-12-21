@@ -5,10 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from collections.abc import Awaitable, Callable
 
-from actant.runtime import admission, lineage, stops
+import actant.runtime.admission as admission
+import actant.runtime.lineage as lineage
+import actant.runtime.stops as stops
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread, ThreadStatus
 
