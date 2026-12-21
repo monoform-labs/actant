@@ -16,7 +16,14 @@ if TYPE_CHECKING:
     from actant.runtime.thread import ThreadHandle
     from actant.runtime.local import LocalRun, LocalThreadRuntime
 from actant.runtime.runtime import AgentRuntime
-from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState
+from actant.runtime.checkpoints import current_run_id, read_checkpoint, write_checkpoint
+from actant.runtime.admission import (
+    accepted_message,
+    MessageAlreadyAccepted,
+    MessageConflict,
+    MessageReceipt,
+    SubmissionState,
+)
 from actant.runtime.dispatch import DeliveryPending
 from actant.runtime.stops import CancellationReceipt, CancellationState
 from actant.runtime.effects import EffectState, ToolEffect
@@ -30,6 +37,9 @@ __all__ = [
     "LocalRun",
     "LocalThreadRuntime",
     "AgentRuntime",
+    "current_run_id",
+    "read_checkpoint",
+    "write_checkpoint",
     "CancellationReceipt",
     "CancellationState",
     "EffectState",
@@ -38,6 +48,8 @@ __all__ = [
     "reconcile_sandbox_absence",
     "tool_effect",
     "DeliveryPending",
+    "accepted_message",
+    "MessageAlreadyAccepted",
     "MessageConflict",
     "MessageReceipt",
     "SubmissionState",

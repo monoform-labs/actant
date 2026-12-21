@@ -5,7 +5,13 @@ from dataclasses import replace
 
 import pytest
 from actant.llm.providers.fake import FakeLLM, FakeResponse
-from actant.runtime import AgentRuntime, MessageConflict, SubmissionState
+from actant.runtime import (
+    AgentRuntime,
+    MessageAlreadyAccepted,
+    MessageConflict,
+    SubmissionState,
+    accepted_message,
+)
 from worker_fixtures import context, worker
 
 
@@ -26,6 +32,15 @@ async def test_receipt_retries_after_close_preserve_identical_distinct_inputs(st
         assert retry == await runtime.message_receipt("a", "t", request_id=retry.request_id)
         with pytest.raises(MessageConflict):
             await runtime.send_message("a", "t", "other", key="1")
+        with pytest.raises(MessageAlreadyAccepted) as duplicate:
+            await runtime.send_message("a", "t", "same", key="1", require_new=True)
+        assert duplicate.value.receipt == retry
+        with pytest.raises(MessageConflict):
+            await runtime.send_message("a", "t", "changed", key="1", require_new=True)
+        async with stores.thread_transaction("a", "t") as tx:
+            saved = await accepted_message(tx, "1")
+            assert saved and saved[0] == retry and saved[1].content == "same"
+            assert await accepted_message(tx, "2") is None
         second = await runtime.submit_message("a", "t", "same", key="2")
         assert second.position == request.position + 1
         assert second.execution_id != request.execution_id

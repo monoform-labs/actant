@@ -49,3 +49,25 @@ async def test_racing_writers_share_one_sequence(stores: RuntimeStores):
             return row.position + 1
 
     assert sorted(await asyncio.gather(*(increment() for _ in range(8)))) == list(range(1, 9))
+
+
+async def test_application_checkpoint_shares_rollback_and_cannot_replace_owner(stores):
+    from actant.runtime import current_run_id, read_checkpoint, write_checkpoint
+    from actant.runtime.temporal.types import StartRunInput, FinalizeRunInput
+    from actant.runtime.temporal.activities.runs import RunActivities
+    from worker_fixtures import context
+
+    activities = RunActivities(context(stores))
+    await activities.start_run(StartRunInput("a", "t", "first", 5))
+    async with stores.thread_transaction("a", "t") as tx:
+        assert await read_checkpoint(tx, "current") is None
+        await write_checkpoint(tx, "current", "begun")
+        assert await current_run_id(tx) == "first"
+    with pytest.raises(asyncio.CancelledError):
+        async with stores.thread_transaction("a", "t") as tx:
+            await write_checkpoint(tx, "current", "changed")
+            raise asyncio.CancelledError
+    await activities.finalize_run(FinalizeRunInput("a", "t", "first", "completed", 0))
+    async with stores.thread_transaction("a", "t") as tx:
+        assert await current_run_id(tx) == "first"
+        assert await read_checkpoint(tx, "current") == "begun"

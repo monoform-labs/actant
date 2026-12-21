@@ -47,6 +47,14 @@ class MessageReceipt:
         return self.state not in (SubmissionState.ACCEPTED, SubmissionState.CLAIMED)
 
 
+class MessageAlreadyAccepted(ValueError):
+    """A caller requiring first acceptance lost the race for this operation."""
+
+    def __init__(self, receipt: MessageReceipt) -> None:
+        self.receipt = receipt
+        super().__init__(f"operation {receipt.request_id} was already accepted")
+
+
 class MessageConflict(ValueError):
     """The supplied key already describes a different request."""
 
@@ -91,6 +99,17 @@ def encode(item: Envelope, *, scope: str, ready_at: float | None = None) -> Rece
 async def lookup(tx: LockedThread, request_id: str) -> MessageReceipt | None:
     row = await tx.receipts.get("inbox", request_id)
     return decode(row).receipt if row else None
+
+
+async def accepted_message(
+    tx: LockedThread, key: str
+) -> tuple[MessageReceipt, InboundMessage] | None:
+    """Read the actual accepted input and its disposition under the application writer's lock."""
+    row = await tx.receipts.get("inbox", operation_id(tx.agent_id, tx.thread_id, key))
+    if row is None:
+        return None
+    saved = decode(row)
+    return saved.receipt, saved.message
 
 
 async def accept(

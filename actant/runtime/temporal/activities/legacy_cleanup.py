@@ -9,7 +9,7 @@ from temporalio import activity
 
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import ActivityName, ApplyThreadCancellationInput
 from actant.runtime.types.threads import RunStatus, ThreadStatus
 

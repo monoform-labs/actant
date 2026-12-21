@@ -15,7 +15,7 @@ import temporalio.service
 from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
-from actant.runtime import stops
+import actant.runtime.stops as stops
 from actant.runtime.stops import CancellationReceipt
 from actant.runtime.temporal.stop_delivery import deliver
 from actant.runtime.completion import RunCompletionHandler
@@ -26,7 +26,10 @@ from actant.runtime.exceptions import (
     ToolCallNotFoundError,
     ToolCallNotWaitingError,
 )
-from actant.runtime import admission, descendants, lineage, resources
+import actant.runtime.admission as admission
+import actant.runtime.descendants as descendants
+import actant.runtime.lineage as lineage
+import actant.runtime.resources as resources
 from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import wake
 from actant.runtime.interfaces.receipts import Due, Receipt
@@ -275,6 +278,7 @@ class AgentRuntime:
         parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
+        require_new: bool = False,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> str:
@@ -282,7 +286,8 @@ class AgentRuntime:
 
         A key names one operation for this thread even across execution close.
         Use ``submit_message`` to get an individual receipt. An unacknowledged
-        wake raises ``DeliveryPending`` with the committed receipt.
+        wake raises ``DeliveryPending`` with the committed receipt. Use ``require_new``
+        to signal an identical retry with ``MessageAlreadyAccepted`` before dispatch.
         """
         result = await self.submit_message(
             agent_id,
@@ -295,6 +300,7 @@ class AgentRuntime:
             parent_tool_call_id=parent_tool_call_id,
             tag=tag,
             key=key,
+            require_new=require_new,
             sandbox_id=sandbox_id,
             sandbox_access=sandbox_access,
         )
@@ -313,6 +319,7 @@ class AgentRuntime:
         parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
+        require_new: bool = False,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> MessageReceipt:
@@ -334,6 +341,7 @@ class AgentRuntime:
                 parent_thread_id=parent_thread_id,
                 tag=tag,
                 key=key,
+                require_new=require_new,
                 sandbox_id=sandbox_id,
                 sandbox_access=sandbox_access,
             )
@@ -351,6 +359,7 @@ class AgentRuntime:
         parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
+        require_new: bool = False,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> MessageReceipt:
@@ -375,6 +384,8 @@ class AgentRuntime:
             turn_id=parent_turn_id,
             tool_call_id=parent_tool_call_id,
         )
+        if require_new and not created:
+            raise admission.MessageAlreadyAccepted(receipt)
         return receipt
 
     async def dispatch_message(self, receipt: MessageReceipt) -> MessageReceipt:
