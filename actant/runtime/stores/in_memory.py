@@ -562,16 +562,23 @@ class InMemoryRuntimeStores:
     )
 
     async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
+        return await self.due_outside(kind, scope, before=before, limit=limit, excluded=())
+
+    async def due_outside(
+        self, kind: str, scope: str, *, before: float, limit: int, excluded: Sequence[Identity]
+    ) -> list[Due]:
+        omit = set(excluded)
         rows = sorted(
             (r.ready_at, a, t, r.key)
             for (a, t), values in self._receipts.items()
+            if (a, t) not in omit
             for r in values.values()
             if r.kind == kind
             and r.scope == scope
             and r.ready_at is not None
             and r.ready_at <= before
         )
-        return [Due(a, t, k) for _, a, t, k in rows[: max(0, limit)]]
+        return [Due(a, t, k, due) for due, a, t, k in rows[: max(0, limit)]]
 
     def __post_init__(self) -> None:
         for writer in (self.threads, self.runs, self.messages, self.tool_calls):

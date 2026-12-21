@@ -1,7 +1,7 @@
 """Thread-bound operations. A due scan is advisory. Re-read under the thread lock."""
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol, runtime_checkable
 
 
@@ -23,6 +23,7 @@ class Due:
     agent_id: str
     thread_id: str
     key: str
+    ready_at: float | None = field(default=None, compare=False, repr=False)
 
 
 class ReceiptStore(Protocol):

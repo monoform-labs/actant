@@ -811,15 +811,22 @@ class SQLAlchemyRuntimeStores:
         self.tool_calls = SQLAlchemyToolCallStore(session_factory, order=self._order)
 
     async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
+        return await self.due_outside(kind, scope, before=before, limit=limit, excluded=())
+
+    async def due_outside(
+        self, kind: str, scope: str, *, before: float, limit: int, excluded: Sequence[Identity]
+    ) -> list[Due]:
         m = ActantReceiptModel
+        statement = select(m.agent_id, m.thread_id, m.key, m.ready_at).where(
+            m.kind == kind, m.scope == scope, m.ready_at <= before
+        )
+        if excluded:
+            statement = statement.where(tuple_(m.agent_id, m.thread_id).not_in(excluded))
         async with store_session(self.threads.session_factory) as session:
             rows = await session.execute(
-                select(m.agent_id, m.thread_id, m.key)
-                .where(m.kind == kind, m.scope == scope, m.ready_at <= before)
-                .order_by(m.ready_at, m.agent_id, m.thread_id, m.key)
-                .limit(max(limit, 0))
+                statement.order_by(m.ready_at, m.agent_id, m.thread_id, m.key).limit(max(limit, 0))
             )
-            return [Due(a, t, key) for a, t, key in rows]
+            return [Due(a, t, key, due) for a, t, key, due in rows]
 
     @asynccontextmanager
     async def thread_transaction(

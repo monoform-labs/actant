@@ -26,3 +26,11 @@ PostgreSQL compares waiting `(key, position)` pairs with the canonical parent re
 Use `thread_views(list(locked.values()))` within a single `thread_transactions` block for a read-only projection of a group. Results are keyed by agent and thread. Run order follows the store. Use `current_run_id` to identify the recorded owner and `snapshot.busy` to include unclaimed work and uncertain owners. Re-read after any write. A displayed result cannot authorize a later change.
 
 The SQL reader checks exact locked identities, then fetches each recorded owner's generation and completion. Historical receipts and confirmed cancellations use the same validation as a single read. Adapters without grouped reads use their ordinary methods.
+
+## Recovery fairness
+
+Each channel still starts with the oldest due rows in its namespace and queue. If a full page has fewer than four distinct threads and repeats an owner, the built-in stores make one additional indexed query excluding those threads. Both reads share a cutoff. The delivery limit covers both pages together.
+
+A sweep rotates one item per thread at a time, with at most two deliveries in flight per channel. Ordering within each thread is unchanged. After a callback error, that thread's remaining work waits for a fresh sweep. Leases and invocation evidence are rechecked by the existing delivery paths. Multiple workers may overlap, so recipients still need the durable operation ID.
+
+The debug event `actant.recovery.scan` reports attempted and completed counts and age since the oldest due time. A retry can move that time forward. Zero attempts identify an empty poll. No work keys, user content or route identifiers are included.
