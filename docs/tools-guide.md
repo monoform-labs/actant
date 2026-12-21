@@ -337,6 +337,14 @@ that allocation. A false result means inspect the current lease before doing
 more work. Never switch a failed conditional close to a name-only close.
 The older `close(key)` requests cleanup by name and logs an unconfirmed result.
 
+For a local worker dedicated to this allocation, construct its `ActivityContext`
+with `sandboxes=registry, application_workspace=binding` and give its thread
+the corresponding `sandbox_id`. The first tool and its retries must resume the
+same allocation. A missing or replaced allocation stops the tool. This setting
+applies to every sandbox borrower on that context. Use a separate context for
+other workspaces. The application still owns release and must wait for its
+borrowers to finish.
+
 The store reserves a key before calling the provider. A crash or missing
 reply can leave an unresolved reservation. Stop the owners and borrowers,
 inspect `observed = await stores.sandboxes.get(key)` and retain that exact

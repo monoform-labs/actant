@@ -58,6 +58,7 @@ class ActivityContext:
         run_completion_handler: RunCompletionHandler | None = None,
         turn_gate: TurnGate | None = None,
         sandboxes: SandboxRegistry | None = None,
+        application_workspace: SandboxBinding | None = None,
         artifact_sink: ArtifactSink | None = None,
         compaction_instructions: str = "",
         summarizers: Mapping[str, LLMClient] | None = None,
@@ -76,6 +77,14 @@ class ActivityContext:
         self.message_preprocessor = message_preprocessor
         self.run_completion_handler = run_completion_handler
         self.turn_gate = turn_gate
+        if application_workspace is not None and (
+            sandboxes is None
+            or not isinstance(application_workspace, SandboxBinding)
+            or not application_workspace.key
+            or not application_workspace.sandbox_id
+        ):
+            raise ValueError("an application workspace requires its registry and binding")
+        self._application_workspace = application_workspace
         self.sandboxes = sandboxes
         self.artifact_sink = artifact_sink
         # Appended to the built-in prompt of context compaction's summary call.
@@ -120,6 +129,16 @@ class ActivityContext:
         expected = run_id or thread.active_run_id
         if not expected or expected != thread.active_run_id or agent.id != thread.agent_id:
             raise resources.SandboxUnavailable("sandbox request belongs to another run")
+        host = self._application_workspace
+        if host is not None:
+            if thread.sandbox_id != host.sandbox_id or (
+                workspace is not None and workspace != host.key
+            ):
+                raise resources.SandboxUnavailable(
+                    "sandbox differs from the application workspace"
+                )
+            # The first call is just as constrained as an admitted retry.
+            workspace = host.key
         if workspace is not None or thread.sandbox_id is not None:
             sandbox_id, access = thread.sandbox_id, thread.sandbox_access
 
@@ -132,6 +151,8 @@ class ActivityContext:
             if workspace is not None:
                 key = sandbox_id if sandbox_id is not None else thread.id
                 live = await self.sandboxes.resume_bound(key, workspace)
+                if host is not None and live.binding != host:
+                    raise resources.SandboxUnavailable("application workspace changed")
             else:
                 assert sandbox_id is not None
                 live = await self.sandboxes.attach_bound(sandbox_id)
