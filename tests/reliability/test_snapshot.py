@@ -76,3 +76,29 @@ async def test_replicas_agree_on_revisions_across_close_and_a_withdrawn_successo
     final = await b.observe_thread("a", "t")
     assert final[0] > staged[0] and final[1].cancellation == stop
     assert await a.observe_thread("a", "t") == final
+
+
+async def test_projection_position_commits_in_the_same_transaction_as_admission(stores):
+    from unittest.mock import Mock
+    import pytest
+    from actant.runtime import AgentRuntime
+
+    runtime = AgentRuntime(client=Mock(), stores=stores)
+    async with stores.thread_transaction("a", "t") as tx:
+        before = await runtime.observe_locked(tx)
+    assert not before[1].busy
+    with pytest.raises(RuntimeError, match="refused"):
+        async with stores.thread_transaction("a", "t") as tx:
+            await runtime.admit_message(tx, "one", key="op")
+            revision, current = await runtime.observe_locked(tx)
+            assert revision == before[0] + 1 and current.queued
+            raise RuntimeError("refused")
+    assert await runtime.observe_thread("a", "t") == before
+    assert await runtime.message_receipt("a", "t", key="op") is None
+    async with stores.thread_transaction("a", "t") as tx:
+        await runtime.admit_message(tx, "one", key="op")
+        admitted = await runtime.observe_locked(tx)
+        assert admitted[0] == before[0] + 1 and admitted[1].queued
+    assert await runtime.observe_thread("a", "t") == admitted
+    with pytest.raises(RuntimeError):
+        await runtime.observe_locked(tx)

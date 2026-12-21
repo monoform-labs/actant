@@ -520,7 +520,16 @@ class AgentRuntime:
         except KeyError:
             return None
         async with self.stores.thread_transaction(agent_id, thread_id) as tx:
-            return await admission.lookup(tx, request_id)
+            row = await tx.receipts.get("inbox", request_id)
+            if row is None:
+                return None
+            receipt = admission.subject(tx, row)
+            if (row.scope, receipt.workflow_id) != (
+                self._scope,
+                self._workflow_id(agent_id, thread_id),
+            ):
+                raise ValueError("message belongs to another runtime")
+            return receipt
 
     async def spawn(
         self,
@@ -641,7 +650,11 @@ class AgentRuntime:
         except KeyError:
             raise ThreadNotFoundError(thread_id) from None
         async with self.stores.thread_transaction(agent_id, thread_id) as tx:
-            return await observe(tx)
+            return await self.observe_locked(tx)
+
+    async def observe_locked(self, tx: LockedThread) -> tuple[int, ThreadSnapshot]:
+        """Stage a projection revision alongside admission in the same transaction."""
+        return await observe(tx)
 
     async def cancellation_receipt(
         self, agent_id: str, thread_id: str, operation_id: str

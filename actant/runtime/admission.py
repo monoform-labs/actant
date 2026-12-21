@@ -101,12 +101,15 @@ def subject(tx: LockedThread, row: Receipt) -> MessageReceipt:
 
 def _subject(tx: LockedThread, row: Receipt, item: Envelope) -> MessageReceipt:
     receipt = item.receipt
+    key = item.message.key
     if (
         (receipt.agent_id, receipt.thread_id) != (tx.agent_id, tx.thread_id)
         or (item.settings.agent_id, item.settings.thread_id) != (tx.agent_id, tx.thread_id)
         or (receipt.request_id, receipt.position, receipt.state)
         != (row.key, row.position, row.state)
         or (item.message.request_id, item.message.position) != (row.key, row.position)
+        or (key is None and row.key.startswith("op_"))
+        or (key is not None and row.key != operation_id(tx.agent_id, tx.thread_id, key))
     ):
         raise ValueError("inconsistent inbox receipt")
     return receipt
@@ -127,7 +130,7 @@ def encode(item: Envelope, *, scope: str, ready_at: float | None = None) -> Rece
 
 async def lookup(tx: LockedThread, request_id: str) -> MessageReceipt | None:
     row = await tx.receipts.get("inbox", request_id)
-    return decode(row).receipt if row else None
+    return subject(tx, row) if row else None
 
 
 async def pending_spawn(tx: LockedThread) -> MessageReceipt | None:
@@ -151,7 +154,7 @@ async def accepted_message(
     if row is None:
         return None
     saved = decode(row)
-    return saved.receipt, saved.message
+    return _subject(tx, row, saved), saved.message
 
 
 @dataclass(frozen=True)
@@ -250,6 +253,7 @@ async def prepare(
     previous = await tx.receipts.get("inbox", request_id)
     if previous is not None:
         saved = decode(previous)
+        _subject(tx, previous, saved)
         original = saved.settings
         if (
             replace(saved.message, request_id=None, position=None) != message
