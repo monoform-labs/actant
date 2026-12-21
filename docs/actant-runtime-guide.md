@@ -308,6 +308,20 @@ A stop, changed grant or displaced invocation invalidates the check. Reserve the
 application operation in the same transaction. After a slow external call, check again
 before admitting children. This check confers no authority across transactions.
 
+### Stopping a delegated child
+
+A parent tool can ask `await runtime.stop_delegation(ctx, child_agent_id, child_thread_id)`
+to stop one of its children. Authorize the child in the application first. The runtime
+checks the live tool and the saved parent links while holding both thread locks. It
+selects the current run and all waiting instructions together. A retry of that tool
+can only redeliver the same selection. One invocation cannot both send and stop.
+
+Only `CancellationState.CONFIRMED` proves cleanup of the selected work.
+`ALREADY_FINISHED` reports an idle child. Delivery may still be pending or
+unresolved. A missing link or newer admission can invalidate the proof and raise.
+Keep those outcomes visible to the caller. An independent future instruction can
+start another run. A permanent shutdown requires an application fence.
+
 ### Stopping a group of application-owned threads
 
 An application that closes a room or batch can fence its own writers, then select

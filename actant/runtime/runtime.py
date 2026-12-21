@@ -439,6 +439,40 @@ class AgentRuntime:
             logger.warning("actant.delegation.recovered error=%s", type(exc).__name__)
             return saved
 
+    async def stop_delegation(
+        self, ctx: CallContext, agent_id: str, thread_id: str
+    ) -> stops.CancellationState:
+        """Stop the child's current work on behalf of a live supervising tool.
+
+        A retry can only redeliver its original selection. Confirmation also
+        requires quiescence at that selection, including resource cleanup.
+        """
+        source = ctx.agent_id, ctx.thread_id
+        target = agent_id, thread_id
+        async with self.stores.thread_transactions([source, target]) as group:
+            key = await delegation.stage_stop(
+                self,
+                group[source],
+                group[target],
+                ctx,
+                scope=self._scope,
+                workflows=(self._workflow_id(*source), self._legacy_workflow_id(*source)),
+            )
+        targets = await self.dispatch_thread_stop(*target, operation_id=key)
+        async with self.stores.thread_transaction(*target) as tx:
+            if await drains.thread_drained(tx, operation_id=key):
+                return (
+                    stops.CancellationState.CONFIRMED
+                    if any(
+                        item.state != stops.CancellationState.ALREADY_FINISHED for item in targets
+                    )
+                    else stops.CancellationState.ALREADY_FINISHED
+                )
+        for receipt in targets:
+            if not receipt.terminal:
+                return receipt.state
+        return stops.CancellationState.UNRESOLVED
+
     async def admit_message(
         self,
         tx: LockedThread,

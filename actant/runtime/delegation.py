@@ -10,6 +10,8 @@ import actant.runtime.effects as effects
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.lineage import LineageConflict, read
+from actant.runtime.stops import CancellationReceipt
+import actant.runtime.drains as drains
 from actant.runtime.temporal.generations import current, generation
 from actant.runtime.tool_grants import offered
 from actant.tools.base import CallContext
@@ -32,6 +34,12 @@ class Admission(Protocol):
         parent_turn_id: str | None,
         parent_tool_call_id: str | None,
     ) -> admission.MessageReceipt: ...
+
+
+class Stopper(Protocol):
+    async def stage_thread_stop(
+        self, tx: LockedThread, *, operation_id: str
+    ) -> tuple[CancellationReceipt, ...]: ...
 
 
 async def require_invocation(tx: LockedThread, ctx: CallContext) -> ToolCallRecord:
@@ -66,8 +74,8 @@ async def require_invocation(tx: LockedThread, ctx: CallContext) -> ToolCallReco
     return record
 
 
-async def _new_binding(parent: LockedThread, child: LockedThread, ctx: CallContext) -> bool:
-    """An explicit follow-up may reopen a verified idle child under a new call."""
+async def _verify_child(parent: LockedThread, child: LockedThread, ctx: CallContext) -> bool:
+    """Prove the child's ownership. Only an idle child can be bound to a new call."""
     thread = await child.threads.get(child.agent_id, child.thread_id)
     if thread.parent_thread_id != ctx.thread_id:
         raise LineageConflict("a follow-up requires a child of the caller")
@@ -75,24 +83,37 @@ async def _new_binding(parent: LockedThread, child: LockedThread, ctx: CallConte
     pending = await child.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
     if owner is not None and owner != await generation(child, owner.run_id):
         raise LineageConflict("inconsistent child generation")
-    if thread.active_run_id is not None or not pending:
+
+    # A stop can select several queued messages. Each must prove the parent,
+    # even when there is also an active generation.
+    async def verify(kind: str, key: str, position: int) -> str:
+        link = await read(child, kind, key, position=position)
+        if (
+            link is None
+            or not link.matches(thread)
+            or (link.agent_id, link.thread_id) != (ctx.agent_id, ctx.thread_id)
+            or not link.run_id
+            or link.generation is None
+        ):
+            raise LineageConflict("unverified parent of the previous delegation")
+        original = await generation(parent, link.run_id)
+        if original is None or (original.run_id, original.number) != (
+            link.run_id,
+            link.generation,
+        ):
+            raise LineageConflict("unverified delegation generation")
+        return link.run_id
+
+    idle = thread.active_run_id is None and not pending
+    rebind = False
+    if thread.active_run_id is not None or idle:
         if owner is None or thread.active_run_id not in (None, owner.run_id):
             raise LineageConflict("missing child generation")
-        link = await read(child, "lineage", owner.run_id, position=owner.number)
-    else:
-        link = await read(child, "parent", pending[0].key, position=pending[0].position)
-    if (
-        link is None
-        or not link.matches(thread)
-        or (link.agent_id, link.thread_id) != (ctx.agent_id, ctx.thread_id)
-        or not link.run_id
-        or link.generation is None
-    ):
-        raise LineageConflict("unverified parent of the previous delegation")
-    original = await generation(parent, link.run_id)
-    if original is None or (original.run_id, original.number) != (link.run_id, link.generation):
-        raise LineageConflict("unverified delegation generation")
-    return thread.active_run_id is None and not pending and link.run_id != ctx.run_id
+        prior = await verify("lineage", owner.run_id, owner.number)
+        rebind = idle and prior != ctx.run_id
+    for row in pending:
+        await verify("parent", row.key, row.position)
+    return rebind
 
 
 async def admit(
@@ -155,7 +176,7 @@ async def admit(
                 ):
                     raise LineageConflict("a new delegation requires an unused child")
             else:
-                bind_call = await _new_binding(parent, child, ctx)
+                bind_call = await _verify_child(parent, child, ctx)
             await parent.receipts.put(Receipt("delegation", ctx.operation_id, identity))
 
         return await runtime.admit_message(
@@ -168,3 +189,51 @@ async def admit(
             parent_turn_id=ctx.turn_id if bind_call else None,
             parent_tool_call_id=ctx.tool_call_id if bind_call else None,
         )
+
+
+async def stage_stop(
+    runtime: Stopper,
+    parent: LockedThread,
+    child: LockedThread,
+    ctx: CallContext,
+    *,
+    scope: str,
+    workflows: tuple[str, str],
+) -> str:
+    """Bind one parent invocation to one durable selection before dispatch."""
+    if (
+        not ctx.operation_id
+        or parent.group is not child.group
+        or (parent.agent_id, parent.thread_id) != (ctx.agent_id, ctx.thread_id)
+        or (child.agent_id, child.thread_id) == (ctx.agent_id, ctx.thread_id)
+    ):
+        raise LineageConflict("child stop requires a different, jointly locked child")
+    key = f"child-stop/{ctx.operation_id}"
+    identity: dict[str, object] = {
+        "action": "stop",
+        "agent": child.agent_id,
+        "thread": child.thread_id,
+        "run": ctx.run_id,
+        "turn": ctx.turn_id,
+        "call": ctx.tool_call_id,
+    }
+    previous = await parent.receipts.get("delegation", ctx.operation_id)
+    batch = await drains.read(child, key)
+    if previous:
+        if previous.data != identity or previous.scope != scope or batch is None:
+            raise LineageConflict("unverified prior child stop")
+    else:
+        if batch is not None:
+            raise LineageConflict("child stop is missing its parent")
+        await require_invocation(parent, ctx)
+        owner = await current(parent)
+        if (
+            owner is None
+            or (owner.scope and owner.scope != scope)
+            or (owner.workflow_id and owner.workflow_id not in workflows)
+        ):
+            raise LineageConflict("the calling parent belongs to a different runtime")
+        await _verify_child(parent, child, ctx)
+        await parent.receipts.put(Receipt("delegation", ctx.operation_id, identity, scope=scope))
+    await runtime.stage_thread_stop(child, operation_id=key)
+    return key
