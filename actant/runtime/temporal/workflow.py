@@ -289,7 +289,7 @@ class AgentThreadWorkflow:
                 sandbox_access=payload.sandbox_access,
                 summarizer=(payload.context_compaction or CompactionConfig()).summarizer,
                 opening=self._inbox[:opening]
-                if any(msg.request_id for msg in self._inbox[:opening])
+                if any(not msg.legacy for msg in self._inbox[:opening])
                 else None,
             ),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
@@ -754,7 +754,7 @@ class AgentThreadWorkflow:
                 index = carried[message.key]
                 previous = self._inbox[index]
                 if (
-                    previous.request_id is None
+                    previous.legacy
                     and message.request_id is not None
                     and previous == replace(message, request_id=None, position=None)
                 ):
@@ -792,7 +792,7 @@ class AgentThreadWorkflow:
     async def _drain_inbox(self, run_id: str) -> list[InboundMessage]:
         msgs = list(self._inbox)
         batch = msgs
-        if any(m.request_id is not None for m in msgs):
+        if any(not m.legacy for m in msgs):
             batch = await workflow.execute_local_activity_method(
                 ThreadActivities.claim_inbox,
                 ClaimInboxInput(

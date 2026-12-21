@@ -271,6 +271,11 @@ class InboundMessage:
     request_id: str | None = None
     position: int | None = None
 
+    @property
+    def legacy(self) -> bool:
+        """Only signals with neither field predate durable admission."""
+        return self.request_id is None and self.position is None
+
 
 @dataclass(frozen=True)
 class ThreadInput:

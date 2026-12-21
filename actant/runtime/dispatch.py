@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from uuid import uuid4
 
 from temporalio.client import Client, WorkflowExecutionStatus
@@ -80,16 +80,20 @@ async def _spawn(client: Client, item: Envelope, queue: str) -> str | None:
     return execution
 
 
-async def wake(
+@dataclass(frozen=True)
+class _Lease:
+    item: Envelope
+    token: str
+    spawn: bool
+
+
+async def _claim(
     stores: RuntimeStores,
-    client: Client,
     target: Due,
-    *,
     scope: str,
-    queue: str,
-    due_by: float | None = None,
-) -> MessageReceipt:
-    """A lost reply can be retried with the same ID, even on a new execution."""
+    due_by: float | None,
+) -> MessageReceipt | _Lease:
+    """A scan does not establish ownership. Only the locked recheck can grant a send."""
     async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
         row = await tx.receipts.get("inbox", target.key)
         if row is None or row.scope != scope:
@@ -105,20 +109,52 @@ async def wake(
                 return receipt
         elif row.ready_at is None or row.ready_at > due_by:
             return receipt
-        token = uuid4().hex
         first = await pending_spawn(tx)
         if first and first.request_id != receipt.request_id:
-            # The first request may still be rejected by the server. A signal
-            # with start here could win the race and defeat duplicate rejection.
+            # A signal with start could defeat a pending duplicate rejection.
             raise DeliveryPending(receipt)
-        spawn = first is not None
+        token = uuid4().hex
         await tx.receipts.put(
             replace(row, data={**row.data, "sending": token}, ready_at=time.time() + RETRY_AFTER)
         )
+        return _Lease(item, token, first is not None)
 
+
+async def wake(
+    stores: RuntimeStores,
+    client: Client,
+    target: Due,
+    *,
+    scope: str,
+    queue: str,
+    due_by: float | None = None,
+) -> MessageReceipt:
+    """A lost reply can be retried with the same ID, even on a new execution."""
+    lease = await _claim(stores, target, scope, due_by)
+    if isinstance(lease, MessageReceipt):
+        return lease
+    return await _send(stores, client, target, queue, lease)
+
+
+async def recover_wake(
+    stores: RuntimeStores, client: Client, target: Due, *, scope: str, queue: str, due_by: float
+) -> bool:
+    """Only count a check or delivery made under this scanner's lease."""
+    lease = await _claim(stores, target, scope, due_by)
+    if isinstance(lease, MessageReceipt):
+        return False
+    await _send(stores, client, target, queue, lease)
+    return True
+
+
+async def _send(
+    stores: RuntimeStores, client: Client, target: Due, queue: str, lease: _Lease
+) -> MessageReceipt:
+    item, token = lease.item, lease.token
+    receipt = item.receipt
     execution = receipt.execution_id
     try:
-        if spawn and not execution:
+        if lease.spawn and not execution:
             execution = await _spawn(client, item, queue)
             if execution is None:
                 return await _settle(stores, target, token, None, duplicate=True)
@@ -137,7 +173,9 @@ async def wake(
     except Exception as error:
         # A worker may already have taken it. Never overwrite that evidence.
         current = await _settle(stores, target, token, None, failed=True)
-        if current.state != SubmissionState.ACCEPTED:
+        if current.state != SubmissionState.ACCEPTED or (
+            current.execution_id and current.execution_id != receipt.execution_id
+        ):
             return current
         raise DeliveryPending(current) from error
     return await _settle(stores, target, token, execution)

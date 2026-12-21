@@ -46,7 +46,7 @@ class ThreadActivities:
                 keys = saved.data["requests"]
                 if not isinstance(keys, list) or saved.data["run_id"] != owner.run_id:
                     raise ValueError("inbox batch changed ownership")
-                batch = [m for m in payload.messages if m.request_id is None]
+                batch = [m for m in payload.messages if m.legacy]
                 for key in keys:
                     row = await tx.receipts.get("inbox", key)
                     if row is None:

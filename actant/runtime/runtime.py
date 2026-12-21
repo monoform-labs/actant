@@ -37,7 +37,9 @@ from actant.tools.base import CallContext
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 from actant.runtime.admission import MessageReceipt
-from actant.runtime.dispatch import wake
+from actant.runtime.dispatch import recover_wake, wake
+from actant.runtime.dispatch import RETRY_AFTER as WAKE_RETRY
+from actant.runtime.recovery import defer_failure
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
@@ -246,7 +248,7 @@ class AgentRuntime:
         for target in due:
             try:
                 async with asyncio.timeout(20):
-                    await wake(
+                    handled = await recover_wake(
                         self.stores,
                         self.client,
                         target,
@@ -254,9 +256,17 @@ class AgentRuntime:
                         queue=self.config.task_queue,
                         due_by=before,
                     )
-                count += 1
-            except Exception:
-                logger.exception("actant.recovery.wake_failed request=%s", target.key)
+                count += int(handled)
+            except Exception as error:
+                await defer_failure(
+                    self.stores,
+                    "inbox",
+                    target,
+                    error,
+                    scope=self._scope,
+                    due_by=before,
+                    delay=WAKE_RETRY,
+                )
         return count
 
     async def _notify_pending(self, limit: int) -> int:

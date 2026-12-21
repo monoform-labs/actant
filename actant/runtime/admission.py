@@ -264,14 +264,16 @@ async def prepare(
 
 async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[InboundMessage]:
     """Recover the accepted prefix and refuse grants incompatible with a committed owner."""
-    legacy = [m for m in offered if m.request_id is None]
+    legacy = [m for m in offered if m.legacy]
     bound = 0
     for msg in offered:
-        if msg.request_id is None:
+        if not msg.request_id or msg.position is None:
             continue
         item = await tx.receipts.get("inbox", msg.request_id)
         if item is None or item.position != msg.position:
-            raise ValueError("wake does not identify a request for this thread")
+            # A stale hint conveys no authority. Retrying the whole local
+            # activity would block independent, valid requests behind it.
+            continue
         if item.state == SubmissionState.ACCEPTED:
             bound = max(bound, item.position)
     if not bound:
