@@ -10,6 +10,7 @@ from datetime import UTC, datetime
 from typing import cast
 
 from sqlalchemy import Text, ColumnElement, and_, case, func, literal, or_, select, tuple_, update
+from sqlalchemy import Select, bindparam
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -678,6 +679,38 @@ class SQLAlchemyToolCallStore(ProjectionStore):
             return [tool_call_from_row(row) for row in rows]
 
 
+def _parent_conflict() -> Select[tuple[bool]]:
+    """Build the statement once. Every execution supplies its own scope and evidence."""
+    inbox = ActantReceiptModel
+    owner = (inbox.agent_id == bindparam("agent"), inbox.thread_id == bindparam("thread"))
+    waiting = (
+        select(inbox.key, inbox.position)
+        .where(
+            *owner,
+            inbox.kind == "inbox",
+            inbox.state == bindparam("pending_state"),
+            inbox.key != bindparam("current_key"),
+        )
+        .cte("waiting")
+    )
+    # JSONB equality considers 1 and 1.0 equal. The strict generation decoder
+    # distinguishes them, so compare the canonical PostgreSQL output bytewise.
+    expected = bindparam("canonical", type_=JSONB).cast(Text).collate("C")
+    # Compare sets instead of joining two ranges. A cold planner can
+    # otherwise choose a nested scan of every parent for each input.
+    keys = select(func.array_agg(waiting.c.key)).scalar_subquery().cast(ARRAY(Text))
+    matches = select(inbox.key, inbox.position).where(
+        *owner,
+        inbox.kind == bindparam("parent_kind"),
+        inbox.key == keys.any_(),
+        inbox.data.cast(Text) == expected,
+    )
+    return select(select(waiting).except_(matches).exists())
+
+
+_PARENT_CONFLICT = _parent_conflict()
+
+
 class _Receipts:
     def __init__(self, view: BoundView) -> None:
         self._view = view
@@ -697,33 +730,15 @@ class _Receipts:
         async with self._view.use() as session:
             if session.get_bind().dialect.name != "postgresql":
                 return False
-            inbox = ActantReceiptModel
-            waiting = (
-                select(inbox.key, inbox.position)
-                .where(
-                    inbox.agent_id == self.agent_id,
-                    inbox.thread_id == self.thread_id,
-                    inbox.kind == "inbox",
-                    inbox.state == state,
-                    inbox.key != link.key,
-                )
-                .cte("waiting")
-            )
-            # JSONB equality considers 1 and 1.0 equal. The strict generation decoder
-            # distinguishes them, so compare the canonical PostgreSQL output bytewise.
-            expected = literal(link.data, type_=JSONB).cast(Text).collate("C")
-            # Compare sets instead of joining two ranges. A cold planner can
-            # otherwise choose a nested scan of every parent for each input.
-            keys = select(func.array_agg(waiting.c.key)).scalar_subquery().cast(ARRAY(Text))
-            matches = select(inbox.key, inbox.position).where(
-                inbox.agent_id == self.agent_id,
-                inbox.thread_id == self.thread_id,
-                inbox.kind == link.kind,
-                inbox.key == keys.any_(),
-                inbox.data.cast(Text) == expected,
-            )
-            conflict = select(waiting).except_(matches).exists()
-            return await session.scalar(select(conflict)) is False
+            values = {
+                "agent": self.agent_id,
+                "thread": self.thread_id,
+                "pending_state": state,
+                "current_key": link.key,
+                "parent_kind": link.kind,
+                "canonical": link.data,
+            }
+            return await session.scalar(_PARENT_CONFLICT, values) is False
 
     async def get_many(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]:
         async with self._view.use() as session:
