@@ -132,10 +132,10 @@ async def identify(
 async def read(
     tx: LockedThread, kind: str, key: str, *, position: int | None = None
 ) -> Parent | None:
-    return _decode(await tx.receipts.get(kind, key), position=position)
+    return decode(await tx.receipts.get(kind, key), position=position)
 
 
-def _decode(row: Receipt | None, *, position: int | None) -> Parent | None:
+def decode(row: Receipt | None, *, position: int | None) -> Parent | None:
     if row is None:
         return None
     if position is not None and row.position != position:
@@ -296,7 +296,7 @@ async def _check_pending(
     # Only exact equality to a known valid encoding can prove agreement. Older encodings,
     # damaged positions and automatic continuations all go through the ordered decoder.
     if isinstance(tx.receipts, _ParentProbe):
-        if _decode(
+        if decode(
             link, position=link.position
         ) == related and await tx.receipts.queued_parents_match(
             link, state=SubmissionState.ACCEPTED
@@ -306,7 +306,7 @@ async def _check_pending(
     earlier = [row for row in pending if row.key != link.key]
     parents = await read_many(tx.receipts, "parent", [row.key for row in earlier])
     for row in earlier:
-        other = _decode(parents.get(row.key), position=row.position)
+        other = decode(parents.get(row.key), position=row.position)
         if other is not None and not await _same_delegation(parent, other, related):
             raise LineageConflict("queued work belongs to a different parent")
 
@@ -343,7 +343,7 @@ async def partition(tx: LockedThread, batch: list[InboundMessage]) -> Opening:
     for index, message in enumerate(batch):
         if message.request_id is None:
             continue
-        requested = _decode(parents.get(message.request_id), position=message.position)
+        requested = decode(parents.get(message.request_id), position=message.position)
         if not first and requested != link:
             return Opening(batch[:index], link, batch[index:])
         first, link = False, requested

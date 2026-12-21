@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from copy import deepcopy
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -22,12 +22,13 @@ from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.stores.scope import Scope, require_call_owners
+from actant.runtime.stores.scope import Identity, Scope, require_call_owners
 from actant.runtime.stores.postgres.bound import (
     BoundView,
     ProjectionOrder,
     ProjectionStore,
     lock_thread,
+    lock_path,
 )
 from actant.runtime.session import message_to_parts, tool_result_content, tool_result_payload
 from actant.runtime.stores.postgres.receipts import update_batch
@@ -828,9 +829,19 @@ class SQLAlchemyRuntimeStores:
         async with self.thread_transactions([key]) as locked:
             yield locked[key]
 
+    def thread_transactions(
+        self, identities: Sequence[Identity]
+    ) -> AbstractAsyncContextManager[dict[Identity, LockedThread]]:
+        return self._transactions(identities, path=False)
+
+    def path_transactions(
+        self, identities: Sequence[Identity]
+    ) -> AbstractAsyncContextManager[dict[Identity, LockedThread]]:
+        return self._transactions(identities, path=True)
+
     @asynccontextmanager
-    async def thread_transactions(
-        self, identities: Sequence[tuple[str, str]]
+    async def _transactions(
+        self, identities: Sequence[tuple[str, str]], *, path: bool
     ) -> AsyncIterator[dict[tuple[str, str], LockedThread]]:
         keys = sorted(set(identities))
         async with (
@@ -845,8 +856,14 @@ class SQLAlchemyRuntimeStores:
             scope = Scope(lambda: session.is_active and original.is_active)
             factory = self.threads.session_factory
             group = Group(BoundView(session, keys[0], scope, self._order), keys) if keys else None
+            batched = path and session.get_bind().dialect.name == "postgresql"
+            if batched and not await lock_path(session, keys):
+                # An earlier observation no longer identifies a complete path.
+                yield {}
+                return
             for agent_id, thread_id in keys:
-                await lock_thread(session, agent_id, thread_id)
+                if not batched:
+                    await lock_thread(session, agent_id, thread_id)
                 view = BoundView(session, (agent_id, thread_id), scope, self._order)
                 locked[view.key] = LockedThread(
                     agent_id,

@@ -17,12 +17,12 @@ from actant.runtime.temporal.types import (
 from test_descendant_proof import delegate
 
 
-@pytest.mark.parametrize("depth", [1, 3])
+@pytest.mark.parametrize(("depth", "level"), [(1, 0), (3, 0), (3, 1), (3, 2)])
 @pytest.mark.parametrize(
     "change", ["parent", "turn", "call", "lineage", "generation", "replacement", "control"]
 )
 async def test_detached_ancestor_blocks_an_unvisited_grandchild(
-    stores, monkeypatch, depth, change
+    stores, monkeypatch, depth, level: int, change
 ):
     runtime = AgentRuntime(client=Mock(), stores=stores)
     runs = RunActivities(context(stores))
@@ -47,7 +47,7 @@ async def test_detached_ancestor_blocks_an_unvisited_grandchild(
         entries = await original(at)
         if at == parent[1] and not switched:
             switched = True
-            first = chain[0]
+            first: tuple[str, str] = chain[level]
             if change == "replacement":
                 await runs.start_run(StartRunInput(*first, "replacement", 3))
             elif change in ("lineage", "generation"):

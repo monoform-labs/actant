@@ -3,18 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from collections.abc import Awaitable, Callable
+from contextlib import AbstractAsyncContextManager
+from typing import Protocol, runtime_checkable
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 
 import actant.runtime.admission as admission
 import actant.runtime.effects as effects
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
-from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.receipts import Receipt, read_many
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread, ThreadStatus
+from actant.runtime.views import GroupReader, read_heads
+from actant.runtime.stores.scope import Identity
 
 
 @dataclass(frozen=True)
@@ -42,6 +46,20 @@ class Selection:
 
 async def observe(tx: LockedThread, thread: AgentThread) -> Owner:
     run_id, head = await generations.verified_owner(tx, thread)
+    link = (
+        await lineage.read(tx, "lineage", run_id, position=head.number if head else None)
+        if run_id
+        else None
+    )
+    return _owner(thread, run_id, head, link)
+
+
+def _owner(
+    thread: AgentThread,
+    run_id: str | None,
+    head: generations.Generation | None,
+    link: lineage.Parent | None,
+) -> Owner:
     return Owner(
         thread.agent_id,
         thread.id,
@@ -49,11 +67,34 @@ async def observe(tx: LockedThread, thread: AgentThread) -> Owner:
         head.number if head else None,
         thread.status,
         (thread.parent_thread_id, thread.parent_turn_id, thread.parent_tool_call_id),
-        await lineage.read(tx, "lineage", run_id, position=head.number if head else None)
-        if run_id
-        else None,
+        link,
         (head.workflow_id, head.execution_id, head.scope) if head else None,
     )
+
+
+async def _matches_path(locked: Mapping[Identity, LockedThread], path: Sequence[Owner]) -> bool:
+    """Every edge must still be owned in this withdrawal's transaction."""
+    group = locked[path[0].key].group
+    if len(path) == 1 or not isinstance(group, GroupReader):
+        for node in path:
+            if not await matches(locked[node.key], node):
+                return False
+        return True
+    if any(tx.group is not group for tx in locked.values()):
+        return False
+    try:
+        heads = await read_heads(group, [node.key for node in path], "lineage")
+        for node in path:
+            head = heads[node.key]
+            head.verify()
+            if head.thread.active_run_id is not None:
+                return False
+            link = lineage.decode(head.detail, position=head.owner.number if head.owner else None)
+            if node != _owner(head.thread, head.current, head.owner, link):
+                return False
+    except (generations.InvalidGeneration, lineage.InvalidLink):
+        return False
+    return True
 
 
 async def matches(tx: LockedThread, owner: Owner) -> bool:
@@ -86,8 +127,9 @@ async def _withdraw(
     """Disarm only admissions delegated by this parent, including unpolled children."""
     pending = await tx.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
     complete = True
+    links = await read_many(tx.receipts, "parent", [row.key for row in pending])
     for row in pending:
-        link = await lineage.read(tx, "parent", row.key, position=row.position)
+        link = lineage.decode(links.get(row.key), position=row.position)
         if link is None:
             complete = False
             continue
@@ -112,6 +154,13 @@ async def _withdraw(
     return complete
 
 
+@runtime_checkable
+class _PathLocks(Protocol):
+    def path_transactions(
+        self, identities: Sequence[Identity]
+    ) -> AbstractAsyncContextManager[dict[Identity, LockedThread]]: ...
+
+
 async def select_child(
     stores: RuntimeStores,
     root: Owner,
@@ -127,11 +176,15 @@ async def select_child(
 ) -> Selection:
     """A naturally completed child can still own active descendants."""
     key = (selected.agent_id, selected.id)
-    path = dict.fromkeys((root, *ancestors, parent))
-    async with stores.thread_transactions([*(node.key for node in path), key]) as group:
-        for node in path:
-            if not await matches(group[node.key], node):
-                return Selection(complete=False)
+    path = list(dict.fromkeys((root, *ancestors, parent)))
+    lock = (
+        stores.path_transactions
+        if len(path) > 1 and isinstance(stores, _PathLocks)
+        else stores.thread_transactions
+    )
+    async with lock([*(node.key for node in path), key]) as group:
+        if not group or not await _matches_path(group, path):
+            return Selection(complete=False)
         tx = group[key]
         thread = await tx.threads.get(*key)
         if not _same_link(selected, thread) or thread.parent_thread_id != parent.thread_id:

@@ -7,8 +7,8 @@ from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import Executable, func, select
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import Executable, Integer, Text, column, func, literal, select
+from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -173,3 +173,29 @@ async def lock_thread(session: AsyncSession, agent_id: str, thread_id: str) -> N
         isolation = await session.scalar(lock)
     if isolation != "read committed":
         raise ValueError("Actant projection writes require PostgreSQL READ COMMITTED")
+
+
+async def lock_path(session: AsyncSession, keys: Sequence[tuple[str, str]]) -> bool:
+    """Lock a known PostgreSQL path in caller order. Never insert a missing predecessor."""
+    await (await session.connection()).run_sync(_require_transaction)
+    # Explicit ordinals preserve Python's lock order across database collations.
+    members = [{"agent": a, "thread": t, "slot": i} for i, (a, t) in enumerate(keys)]
+    requested = (
+        func.jsonb_to_recordset(literal(members, type_=JSONB))
+        .table_valued(column("agent", Text), column("thread", Text), column("slot", Integer))
+        .render_derived(name="requested", with_types=True)
+    )
+    t = ActantThreadModel
+    rows = list(
+        await session.execute(
+            select(t.agent_id, t.thread_id, func.current_setting("transaction_isolation"))
+            .join(
+                requested, (t.agent_id == requested.c.agent) & (t.thread_id == requested.c.thread)
+            )
+            .order_by(requested.c.slot)
+            .with_for_update(of=t)
+        )
+    )
+    if any(isolation != "read committed" for _, _, isolation in rows):
+        raise ValueError("Actant projection writes require PostgreSQL READ COMMITTED")
+    return [(agent, thread) for agent, thread, _ in rows] == list(keys)
