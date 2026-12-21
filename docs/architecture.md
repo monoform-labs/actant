@@ -138,7 +138,10 @@ not consume. The workflow puts them at the front of its inbox, retaining
 their tags, keys and order. A stopped run leaves them for the next run.
 For an admitted turn with compaction enabled, `run_turn` measures the request
 before storing the new messages. A request over the limit returns a `TurnResult` with
-`compaction` set, and the workflow summarizes (`compact_context`, which appends
+`compaction` set. The trigger fixes the last message the summary may replace.
+The writer checks ownership and the visible message IDs under the thread
+lock after preparing assets. Direct appends after that boundary stay visible.
+The workflow summarizes (`compact_context`, which appends
 a compaction row) and runs the same turn again, whose new messages land after
 that row. The branch is taken only on that activity result, so a history
 recorded without compaction replays unchanged.

@@ -20,10 +20,15 @@ from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext
 from actant.runtime.temporal.activities.runs import FINISH_REMINDER, RunActivities
 from actant.runtime.temporal.types import (
+    CompactContextInput,
     CompactionConfig,
+    CompactionTrigger,
+    ContextSummary,
+    FinalizeRunInput,
     InboundMessage,
     RunTurnInput,
     StartRunInput,
+    StoreSummaryInput,
     TurnResult,
 )
 
@@ -177,6 +182,45 @@ async def test_worker_returning_from_a_slow_gate_reuses_the_answer(
         late = await asyncio.wait_for(first, 5)
     assert late == winner
     assert len(model.calls) == 1
+
+
+async def test_slow_background_summary_cannot_hide_a_new_run(
+    runtime_stores: RuntimeStores,
+) -> None:
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def pause(messages: list[Message]) -> list[Message]:
+        waiting.set()
+        await release.wait()
+        return messages
+
+    agent = _agent(FakeLLM([FakeResponse(text="done")]))
+    stores = runtime_stores
+    resolve = static_agents({agent.id: agent})
+    background = RunActivities(
+        ActivityContext(stores=stores, resolve_agent=resolve, message_preprocessor=pause)
+    )
+    runs = RunActivities(ActivityContext(stores=stores, resolve_agent=resolve))
+    await runs.start_run(StartRunInput(agent.id, "t", "old", 5))
+    old = await stores.messages.append_user(agent.id, "t", "old")
+    await runs.finalize_run(FinalizeRunInput(agent.id, "t", "old", "completed", 0))
+    summary = ContextSummary("old summary", old.id, None, CompactionTrigger("tokens", 42, 0))
+    job = asyncio.create_task(
+        background.store_summary(
+            StoreSummaryInput(agent.id, "t", "old", summary, CompactionConfig())
+        )
+    )
+    try:
+        await asyncio.wait_for(waiting.wait(), 5)
+        await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+        await runs.run_turn(RunTurnInput(agent.id, "t", "r", "turn", 1, [InboundMessage("new")]))
+        await runs.finalize_run(FinalizeRunInput(agent.id, "t", "r", "completed", 1))
+    finally:
+        release.set()
+        await asyncio.wait_for(job, 5)
+
+    rows = await stores.messages.list_for_model(agent.id, "t")
+    assert [row.content for row in rows] == ["old", "new", "done"]
 
 
 async def test_retry_refusal_wins_before_a_late_answer_can_add_calls(
@@ -342,3 +386,67 @@ async def test_retry_with_no_winner_keeps_the_original_error(
     assert error.value.type == "LookupError" and error.value.non_retryable
     assert model.attempts == 1
     assert (await runtime_stores.runs.get("r")).turn_count == 0
+
+
+@pytest.mark.parametrize("when", ["before_summary", "preparing_commit"])
+async def test_direct_message_survives_foreground_compaction(
+    runtime_stores: RuntimeStores, when: str
+) -> None:
+    stores = runtime_stores
+    model = FakeLLM(
+        [FakeResponse(text="summary"), FakeResponse(text="answer")],
+        context_window_tokens=10_000,
+    )
+    agent = _agent(model)
+    sent = False
+
+    async def deliver() -> None:
+        nonlocal sent
+        async with asyncio.timeout(5):
+            await stores.messages.append_user(agent.id, "t", "child report", tag="report")
+        sent = True
+
+    async def prepare(messages: list[Message]) -> list[Message]:
+        if not sent and str(messages[0].content).startswith("<context_summary>"):
+            await deliver()
+        return messages
+
+    runs = RunActivities(
+        ActivityContext(
+            stores=stores,
+            resolve_agent=static_agents({agent.id: agent}),
+            message_preprocessor=prepare,
+        )
+    )
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 3))
+    await stores.messages.append_user(agent.id, "t", "before")
+    answer = await stores.messages.append_assistant(
+        agent.id,
+        "t",
+        "old",
+        Message(role="assistant", content="old", input_tokens=9500, output_tokens=20),
+    )
+    payload = RunTurnInput(
+        agent.id,
+        "t",
+        "r",
+        "new",
+        1,
+        [InboundMessage("go")],
+        context_compaction=CompactionConfig(),
+    )
+    trigger = (await runs.run_turn(payload)).compaction
+    assert trigger is not None and trigger.through == answer.id
+    if when == "before_summary":
+        await deliver()
+    outcome = await runs.compact_context(
+        CompactContextInput(agent.id, "t", "r", "new", 1, trigger)
+    )
+    assert outcome is not None and sent
+    await runs.run_turn(replace(payload, compacted=True))
+    summary, reply = model.calls
+    assert not any(message.tag == "report" for message in summary[1])
+    assert [message.content for message in reply[1][-2:]] == ["child report", "go"]
+    stored = await stores.messages.list_for_thread(agent.id, "t")
+    visible = await stores.messages.list_for_model(agent.id, "t")
+    assert sum(m.tag == "report" for m in stored) == sum(m.tag == "report" for m in visible) == 1

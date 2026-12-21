@@ -38,6 +38,7 @@ from actant.runtime.completion import RunCompletion
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
+from actant.runtime.temporal.activities import summary_jobs
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import (
     decide,
@@ -545,28 +546,66 @@ class RunActivities:
         )
 
     @activity.defn(name=ActivityName.COMPACT_CONTEXT)
-    async def compact_context(self, payload: CompactContextInput) -> CompactionOutcome:
+    async def compact_context(self, payload: CompactContextInput) -> CompactionOutcome | None:
         """Summarize the model's view before the carried turn, on the agent's own model
         with no tools, and append the compaction row. No stored message changes.
 
         The summary call carries at most what the last request carried, so it is
         under the image limit, and its output is capped to the window's margin. If
         the call fails the activity fails, retryable, and the thread keeps its full
-        context.
+        context. If another attempt already decided the turn, return without
+        writing a summary. The following run_turn recovers that decision.
         """
-        summary = await self._summarize(payload)
-        outcome = await self._store_summary(
-            payload.agent_id,
-            payload.thread_id,
-            payload.run_id,
-            summary,
-            payload.config.keep,
-            turn_id=payload.turn_id,
-            turn_index=payload.turn_index,
-        )
-        if outcome is None:
-            raise ApplicationError("the context was compacted meanwhile", non_retryable=True)
-        return outcome
+        key = summary_jobs.job_id(payload)
+        if (saved := await self._summary_result(payload, key)) is not None:
+            return saved
+        if not await self._needs_summary(payload):
+            return None
+        try:
+            summary = await self._summarize(payload)
+            # A direct writer can change the kept suffix during preparation.
+            # Rebuild it once on the new view without a second model request.
+            for _ in range(2):
+                outcome = await self._store_summary(
+                    payload.agent_id,
+                    payload.thread_id,
+                    payload.run_id,
+                    summary,
+                    payload.config.keep,
+                    turn_id=payload.turn_id,
+                    turn_index=payload.turn_index,
+                    job=key,
+                )
+                if outcome is not None:
+                    return outcome
+                if (saved := await self._summary_result(payload, key)) is not None:
+                    return saved
+                if not await self._needs_summary(payload):
+                    return None
+        except Exception as error:
+            if is_cancelled_exception(error):
+                raise
+            if (saved := await self._summary_result(payload, key)) is not None:
+                return saved
+            if isinstance(error, ApplicationError) and error.type == "StaleCompaction":
+                return None
+            if await self._needs_summary(payload):
+                raise
+            return None
+        return None
+
+    async def _summary_result(
+        self, payload: CompactContextInput, key: str
+    ) -> CompactionOutcome | None:
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            return await summary_jobs.outcome(tx, key)
+
+    async def _needs_summary(self, payload: CompactContextInput) -> bool:
+        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
+        run = await self.context.stores.runs.get(payload.run_id)
+        return _can_start(payload, thread, run)
 
     @activity.defn(name=ActivityName.SUMMARIZE_CONTEXT)
     async def summarize_context(self, payload: CompactContextInput) -> ContextSummary:
@@ -597,11 +636,19 @@ class RunActivities:
         if trigger.through is not None:
             if trigger.through not in view.ids:
                 raise ApplicationError(
-                    "the summary's boundary left the context", non_retryable=True
+                    "the summary's boundary left the context",
+                    type="StaleCompaction",
+                    non_retryable=True,
                 )
             cut = view.ids.index(trigger.through) + 1
         else:
             cut = view.ids.index(trigger.carried[0]) if trigger.carried else len(view.messages)
+        if trigger.source_revision and (
+            summary_jobs.source_revision(view, cut) != trigger.source_revision
+        ):
+            raise ApplicationError(
+                "the request was already compacted", type="StaleCompaction", non_retryable=True
+            )
         through = view.ids[cut - 1]
         if through is None:
             raise ApplicationError("nothing to summarize", non_retryable=True)
@@ -751,6 +798,7 @@ class RunActivities:
         *,
         turn_id: str | None = None,
         turn_index: int | None = None,
+        job: str | None = None,
     ) -> CompactionOutcome | None:
         """Append the compaction row for ``summary``. It replaces the messages through
         its boundary; every message the model sees after the boundary is kept, with
@@ -793,11 +841,30 @@ class RunActivities:
         block = block.model_copy(
             update={"tokens_after": after.tokens, "images_after": count_images(prepared)}
         )
-        record = await self.context.stores.messages.append_compaction(agent_id, thread_id, block)
-        thread = await self.context.stores.threads.get_or_create(agent_id, thread_id)
+        async with self.context.stores.thread_transaction(agent_id, thread_id) as tx:
+            if job is not None and (saved := await summary_jobs.outcome(tx, job)) is not None:
+                return saved
+            thread = await tx.threads.get(agent_id, thread_id)
+            if turn_id is not None:
+                if thread.active_run_id != run_id or thread.turn_count + 1 != turn_index:
+                    return None
+                run = await tx.runs.get(run_id)
+                if not _owns_run(thread, run) or run.stop_reason is not None:
+                    return None
+            elif thread.active_run_id is not None or thread.status == ThreadStatus.CANCELLED:
+                return None  # The background writer lost the idle boundary.
+            # Asset preparation runs outside the lock. Never publish a kept
+            # list that would hide newer messages or overwrite another summary.
+            current = await tx.messages.list_for_model(agent_id, thread_id)
+            if [m.id for m in current] != [m.id for m in rows]:
+                return None
+            record = await tx.messages.append_compaction(agent_id, thread_id, block)
+            result = CompactionOutcome(record.id, block.tokens_after, block.images_after)
+            if job is not None:
+                await summary_jobs.commit(tx, job, result)
         events = self.context.events(thread, run_id=run_id, turn_id=turn_id, turn_index=turn_index)
         await events.on_context_compacted(record.id, block)
-        return CompactionOutcome(record.id, block.tokens_after, block.images_after)
+        return result
 
     async def _append_inbound(
         self,
@@ -986,10 +1053,7 @@ def _compaction_trigger(
     ahead: bool = False,
     dropping: bool = False,
 ) -> CompactionTrigger | None:
-    """Whether the request about to be sent crosses a limit, and what to carry if so.
-
-    ``ahead`` measures against ``fraction`` of the image limit too, for a background
-    summary, and names its boundary (``through``)."""
+    """Measure the request and fix the summary boundary before another writer can append."""
     window, max_images = _limits(agent)
     if dropping:
         max_images = None  # held under by dropping the oldest, never summarized for
@@ -1013,7 +1077,11 @@ def _compaction_trigger(
         if through is None:
             return None
         return CompactionTrigger(
-            reason=reason, tokens=measure.tokens, images=measure.images, through=through
+            reason=reason,
+            tokens=measure.tokens,
+            images=measure.images,
+            through=through,
+            source_revision=summary_jobs.source_revision(model_view, start),
         )
     if start <= floor:
         # Nothing stored before the pending messages but the last summary: a new
@@ -1028,7 +1096,12 @@ def _compaction_trigger(
         return None
     carried = [i for i in model_view.ids[start:] if i is not None]
     return CompactionTrigger(
-        reason=reason, tokens=measure.tokens, images=measure.images, carried=carried
+        reason=reason,
+        tokens=measure.tokens,
+        images=measure.images,
+        carried=carried,
+        through=model_view.ids[start - 1],
+        source_revision=summary_jobs.source_revision(model_view, start),
     )
 
 
@@ -1126,7 +1199,9 @@ async def _record_counts(
     )
 
 
-def _can_start(payload: RunTurnInput, thread: AgentThread, run: AgentRun) -> bool:
+def _can_start(
+    payload: RunTurnInput | CompactContextInput, thread: AgentThread, run: AgentRun
+) -> bool:
     return (
         _owns_run(thread, run)
         and run.stop_reason is None

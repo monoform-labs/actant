@@ -347,12 +347,14 @@ class AgentThreadWorkflow:
                             ),
                             retry_policy=_LOST_TURN_RETRY,
                         )
-                if turn.compaction is not None:
+                for _ in range(3):
+                    if turn.compaction is None:
+                        break
                     # The request would have crossed a context limit and
                     # nothing was sent. Decided by the activity alone: every
                     # history recorded without compaction has no such result
                     # and never reaches this branch.
-                    await workflow.execute_activity_method(
+                    stored = await workflow.execute_activity_method(
                         RunActivities.compact_context,
                         CompactContextInput(
                             agent_id=payload.agent_id,
@@ -368,15 +370,18 @@ class AgentThreadWorkflow:
                         ),
                         retry_policy=_COMPACT_RETRY,
                     )
-                    # The same turn, from the fresh context; it may not compact
-                    # again. Its new messages were not stored, so they land after
-                    # the compaction row, with anything that arrived meanwhile.
+                    # A competing summary invalidates the old measurement.
+                    # Recheck the enlarged request without running the gate again.
                     if payload.interleave_inbox and self._inbox:
                         new_messages = [*new_messages, *self._drain_inbox()]
                     turn = await workflow.execute_activity_method(
                         RunActivities.run_turn,
                         replace(
-                            turn_input, new_messages=new_messages, compacted=True, summary=None
+                            turn_input,
+                            new_messages=new_messages,
+                            compacted=stored is not None,
+                            admitted=True,
+                            summary=None,
                         ),
                         start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.turn_s),
                         heartbeat_timeout=timedelta(
@@ -384,6 +389,8 @@ class AgentThreadWorkflow:
                         ),
                         retry_policy=_LOST_TURN_RETRY,
                     )
+                if turn.compaction is not None:
+                    raise RuntimeError("context kept changing during compaction")
             except Exception as error:
                 self._stop_reason = str(error.__cause__ or error)
                 # RUN_TURN failed (LLM error, cancellation, etc.).

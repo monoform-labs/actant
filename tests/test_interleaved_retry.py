@@ -28,7 +28,7 @@ from actant.runtime.temporal.types import (
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 
 
-@pytest.mark.parametrize("timing", ["prepare", "summary"])
+@pytest.mark.parametrize("timing", ["prepare", "summary", "summary_error"])
 async def test_refusal_during_compaction_preserves_interleaved_signals(
     runtime_stores: RuntimeStores, timing: str
 ) -> None:
@@ -58,6 +58,8 @@ async def test_refusal_during_compaction_preserves_interleaved_signals(
         async def complete(self, *args, **kwargs):
             assert activity.info().activity_type == "compact_context"
             await hold_retry()
+            if timing == "summary_error":
+                raise RuntimeError("the gate refused while the summary failed")
             return await super().complete(*args, **kwargs)
 
     model = Summarizer([FakeResponse(text="summary")], context_window_tokens=10_000)
@@ -113,7 +115,8 @@ async def test_refusal_during_compaction_preserves_interleaved_signals(
         ("next", "third"),
     ]
     assert [(c.outcome, c.stop_reason) for c in completions] == [("exhausted", "no credit")] * 2
-    assert sum(t.unconsumed for t in outcomes) == (2 if timing == "summary" else 0)
+    assert sum(t.unconsumed for t in outcomes) == (0 if timing == "prepare" else 2)
+    assert all(m.kind != "compaction" for m in rows)
     assert len(model.calls) == (1 if timing == "summary" else 0)
     await Replayer(workflows=[AgentThreadWorkflow]).replay_workflow(history)
 

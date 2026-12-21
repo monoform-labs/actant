@@ -386,9 +386,11 @@ class CompactionTrigger:
     tokens: int
     images: int
     carried: list[str] = field(default_factory=list)
-    # A background trigger's boundary: the last stored message the summary
-    # replaces. Later messages are all kept when it is stored.
+    # The last stored message the summary replaces. Older foreground
+    # triggers use the carried messages to infer this boundary.
     through: str | None = None
+    # Includes the last summary and the exact ordered prefix being replaced.
+    source_revision: str | None = None
 
 
 @dataclass(frozen=True)

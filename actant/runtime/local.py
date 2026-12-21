@@ -142,8 +142,10 @@ class LocalThreadRuntime:
                     if summary is not None:
                         turn_input = replace(turn_input, summary=summary, admitted=True)
                         turn = await self._runs.run_turn(turn_input)
-                if turn.compaction is not None:  # compact, then the same turn again
-                    await self._runs.compact_context(
+                for _ in range(3):
+                    if turn.compaction is None:
+                        break
+                    stored = await self._runs.compact_context(
                         CompactContextInput(
                             agent_id=payload.agent_id,
                             thread_id=payload.thread_id,
@@ -155,8 +157,12 @@ class LocalThreadRuntime:
                         )
                     )
                     turn = await self._runs.run_turn(
-                        replace(turn_input, compacted=True, summary=None)
+                        replace(
+                            turn_input, compacted=stored is not None, admitted=True, summary=None
+                        )
                     )
+                if turn.compaction is not None:
+                    raise RuntimeError("context kept changing during compaction")
             except Exception as error:  # the workflow fails the run here too
                 stop_reason = str(error.__cause__ or error)
                 outcome = RunOutcome.FAILED
