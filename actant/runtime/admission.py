@@ -90,6 +90,21 @@ def decode(row: Receipt) -> Envelope:
     return _ENVELOPE.validate_python(row.data)
 
 
+def subject(tx: LockedThread, row: Receipt) -> MessageReceipt:
+    """A secondary key is authoritative only inside its original thread and position."""
+    item = decode(row)
+    receipt = item.receipt
+    if (
+        (receipt.agent_id, receipt.thread_id) != (tx.agent_id, tx.thread_id)
+        or (item.settings.agent_id, item.settings.thread_id) != (tx.agent_id, tx.thread_id)
+        or (receipt.request_id, receipt.position, receipt.state)
+        != (row.key, row.position, row.state)
+        or (item.message.request_id, item.message.position) != (row.key, row.position)
+    ):
+        raise ValueError("inconsistent inbox receipt")
+    return receipt
+
+
 def encode(item: Envelope, *, scope: str, ready_at: float | None = None) -> Receipt:
     receipt = item.receipt
     return Receipt(
@@ -382,12 +397,24 @@ async def cover(
 
 async def release(tx: LockedThread, run_id: str, messages: list[InboundMessage]) -> None:
     """Return the unseen suffix of a retried turn to the next eligible run."""
+    if not messages:
+        return
+    closing = await tx.receipts.get("closing", run_id)
     for message in messages:
         if message.request_id is None:
             continue
         row, item = await _owned(tx, message)
         r = item.receipt
         if r.state == SubmissionState.CLAIMED and r.run_id == run_id and r.turn_id is None:
+            if closing is not None:
+                # Selection included this claim. Even if the covered prefix
+                # finishes naturally, this input must never start a successor.
+                await notes.withdrawn(tx, item.message)
+                withdrawn = replace(
+                    r, state=SubmissionState.CANCELLED, reason="cancelled before turn"
+                )
+                await tx.receipts.put(encode(replace(item, receipt=withdrawn), scope=row.scope))
+                continue
             receipt = replace(
                 r, state=SubmissionState.ACCEPTED, run_id=None, generation=None, execution_id=None
             )

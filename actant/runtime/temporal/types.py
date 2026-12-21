@@ -360,6 +360,8 @@ class StartedRun:
     opening: list[InboundMessage] | None = None
     skipped: bool = False
     cancelled: bool = False
+    # Earlier histories drained legacy signals without scheduling a claim.
+    claim_interleaved: bool = False
 
 
 @dataclass(frozen=True)

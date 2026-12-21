@@ -4,12 +4,15 @@ import os
 from collections.abc import AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from typing import Any
+from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
 import pytest
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from temporalio.client import WorkflowExecutionStatus
+from temporalio.service import RPCError, RPCStatusCode
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -19,6 +22,40 @@ from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import AgentResolver
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
+from actant.runtime.temporal.types import ThreadStateView
+from actant.runtime.addresses import legacy
+
+
+def legacy_handle(
+    agent: str, thread: str, run: str, execution: str, *, closes: bool = False
+) -> Mock:
+    """Supply the full identity and the transition from running to closed on a lost cancel."""
+    config = TemporalRuntimeConfig()
+
+    def description(closed=False):
+        return Mock(
+            id=legacy(config.workflow_id_prefix, agent, thread),
+            run_id=execution,
+            namespace=config.namespace,
+            task_queue=config.task_queue,
+            workflow_type=AgentThreadWorkflow.__name__,
+            status=WorkflowExecutionStatus.COMPLETED
+            if closed
+            else WorkflowExecutionStatus.RUNNING,
+            close_time=1 if closed else None,
+        )
+
+    handle = Mock(
+        run_id=execution,
+        describe=AsyncMock(return_value=description()),
+        query=AsyncMock(return_value=ThreadStateView(agent, thread, 0, 0, run, False)),
+        execute_update=AsyncMock(return_value=True),
+        cancel=AsyncMock(),
+    )
+    if closes:
+        handle.describe.side_effect = [description(), description(True)]
+        handle.cancel.side_effect = RPCError("closed", RPCStatusCode.NOT_FOUND, b"")
+    return handle
 
 
 def static_agents(agents: Mapping[str, AgentDefinition]) -> AgentResolver:

@@ -128,6 +128,7 @@ class AgentThreadWorkflow:
         self._turn_count_total = 0
         self._run_number = 0
         self._cancel_reserved = False
+        self._claim_interleaved = False
         self._closing = False
         self._driver: asyncio.Task | None = None
         self._current_run_id: str | None = None
@@ -307,6 +308,7 @@ class AgentThreadWorkflow:
             self._current_run_id = None
             return ThreadOutcome.CANCELLED if started.cancelled else ThreadOutcome.STOPPED
         self._turn_count_total = started.turn_count
+        self._claim_interleaved = started.claim_interleaved
         payload = replace(payload, max_turns_per_run=started.max_turns)
         self._stop_reason = started.error
         outcome = (
@@ -798,7 +800,7 @@ class AgentThreadWorkflow:
     async def _drain_inbox(self, run_id: str) -> list[InboundMessage]:
         msgs = list(self._inbox)
         batch = msgs
-        if any(not m.legacy for m in msgs):
+        if self._claim_interleaved or any(not m.legacy for m in msgs):
             batch = await workflow.execute_local_activity_method(
                 ThreadActivities.claim_inbox,
                 ClaimInboxInput(
@@ -806,6 +808,11 @@ class AgentThreadWorkflow:
                 ),
                 start_to_close_timeout=_PROJECTION_TIMEOUT,
             )
+            if batch is None:
+                # Selection won the admission lock before its RPC reached us.
+                # Keep even legacy signals in the workflow for the handoff.
+                self._cancel_reserved = True
+                return []
         del self._inbox[: len(msgs)]
         return batch
 

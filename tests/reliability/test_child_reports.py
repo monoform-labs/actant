@@ -168,7 +168,17 @@ async def test_late_sibling_may_follow_only_an_automatic_continuation(stores, fa
     )
     if not mix_user:
         async with stores.thread_transaction("a", "parent") as tx:
-            await stops.select(tx, operation_id="now", request_id=None, workflow_id="w", scope="q")
+            with pytest.raises(ValueError, match="claim"):
+                await stops.select(
+                    tx, operation_id="now", request_id=None, workflow_id="w", scope="q"
+                )
+            await stops.select(
+                tx,
+                operation_id="now",
+                request_id=None,
+                workflow_id=runtime._workflow_id("a", "parent"),
+                scope=runtime._scope,
+            )
         assert (await runtime.child_report("a", "parent", other)).state == ReportState.CLOSED
 
 

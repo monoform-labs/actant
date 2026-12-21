@@ -25,14 +25,37 @@ def _same_scope(description: WorkflowExecutionDescription, scope: str) -> bool:
     return not scope or delivery_scope(description.namespace, description.task_queue) == scope
 
 
+def verified_status(
+    description: WorkflowExecutionDescription,
+    *,
+    workflow_id: str | None,
+    execution_id: str | None,
+    scope: str,
+) -> WorkflowExecutionStatus | None:
+    """Unknown status and contradictory timestamps prove neither liveness nor closure."""
+    if (
+        not workflow_id
+        or not execution_id
+        or (description.id, description.run_id) != (workflow_id, execution_id)
+        or not _same_scope(description, scope)
+    ):
+        return None
+    if description.status == WorkflowExecutionStatus.RUNNING and description.close_time is None:
+        return description.status
+    if description.status in _CLOSED and description.close_time is not None:
+        return description.status
+    return None
+
+
 def closed_execution(description: WorkflowExecutionDescription, owner: Generation) -> bool:
     return (
-        bool(owner.workflow_id and owner.execution_id)
-        and description.id == owner.workflow_id
-        and description.run_id == owner.execution_id
-        and description.status in _CLOSED
-        and description.close_time is not None
-        and _same_scope(description, owner.scope)
+        verified_status(
+            description,
+            workflow_id=owner.workflow_id,
+            execution_id=owner.execution_id,
+            scope=owner.scope,
+        )
+        in _CLOSED
     )
 
 
@@ -94,9 +117,8 @@ async def can_replace(owner: Generation) -> bool:
             return False  # An unavailable history is not proof of a matching owner.
         raise
     return (
-        latest.id == info.workflow_id
-        and latest.run_id == current
-        and latest.status == WorkflowExecutionStatus.RUNNING
-        and latest.close_time is None
-        and _same_scope(latest, owner.scope)
+        verified_status(
+            latest, workflow_id=info.workflow_id, execution_id=current, scope=owner.scope
+        )
+        == WorkflowExecutionStatus.RUNNING
     )

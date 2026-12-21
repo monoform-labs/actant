@@ -60,13 +60,20 @@ CancellationHandler = Callable[[CancellationReceipt], Awaitable[None]]
 RETRY_AFTER = 30.0
 
 
-def decode(row: Receipt) -> CancellationReceipt:
-    return _STOP.validate_python(row.data)
+def _decode(tx: LockedThread, row: Receipt) -> CancellationReceipt:
+    stop = _STOP.validate_python(row.data)
+    if (
+        (stop.agent_id, stop.thread_id) != (tx.agent_id, tx.thread_id)
+        or (stop.operation_id, stop.scope) != (row.key, row.scope)
+        or (stop.generation or 0, stop.state) != (row.position, row.state)
+    ):
+        raise ValueError("inconsistent cancellation receipt")
+    return stop
 
 
 async def lookup(tx: LockedThread, operation_id: str) -> CancellationReceipt | None:
     row = await tx.receipts.get("stop", operation_id)
-    return decode(row) if row else None
+    return _decode(tx, row) if row else None
 
 
 async def save(
@@ -141,7 +148,12 @@ async def select(
     legacy_id: str | None = None,
 ) -> CancellationReceipt:
     """Prefer the active run, then the oldest pending input, then the closed owner."""
-    if not operation_id or len(operation_id.encode()) > 256:
+    if (
+        not isinstance(operation_id, str)
+        or not operation_id
+        or "\0" in operation_id
+        or len(operation_id.encode()) > 256
+    ):
         raise ValueError("a cancellation operation ID must be 1–256 bytes")
     stop = CancellationReceipt(
         tx.agent_id, tx.thread_id, operation_id, workflow_id, request_id, scope
@@ -167,7 +179,7 @@ async def select(
         pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
         row = pending[0] if pending else None
     if row is not None:
-        message = admission.decode(row).receipt
+        message = admission.subject(tx, row)
         if row.scope != scope or message.workflow_id != workflow_id:
             raise ValueError("request belongs to another runtime")
         if message.state != SubmissionState.CLAIMED:
@@ -214,11 +226,24 @@ async def select(
         raise ValueError("owner belongs to another runtime")
     if active and run_id != thread.active_run_id:
         raise ValueError("active owner is inconsistent")
+    if owner and owner != await generations.generation(tx, owner.run_id):
+        raise ValueError("inconsistent cancellation generation")
+    targets = []
+    if active:
+        for claim in await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED):
+            member = admission.subject(tx, claim)
+            if (
+                member.run_id != run_id
+                or (claim.scope, member.workflow_id) != (scope, stop.workflow_id)
+                or owner is not None
+                and (member.generation, member.execution_id) != (owner.number, owner.execution_id)
+            ):
+                raise ValueError("inconsistent cancellation claim")
+            targets.append(claim.key)
     # A slow stop RPC must not allow a late delegation or a child report
     # to start fresh work for this owner. Independent user input stays eligible.
     if run_id:
         await tx.receipts.put(Receipt("closing", run_id, {}))
-    claimed = await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED)
     return await save(
         tx,
         replace(
@@ -226,9 +251,7 @@ async def select(
             run_id=run_id,
             generation=owner.number if owner else None,
             execution_id=owner.execution_id if owner else None,
-            targeted_requests=tuple(
-                r.key for r in claimed if active and admission.decode(r).receipt.run_id == run_id
-            ),
+            targeted_requests=tuple(targets),
             active=active,
         ),
     )
@@ -238,6 +261,15 @@ async def owns(tx: LockedThread, stop: CancellationReceipt) -> bool:
     """Compare the persisted owner even after ordinary close or projection retention."""
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
     owner = await generations.current(tx)
+    if owner and (
+        owner != await generations.generation(tx, owner.run_id)
+        or owner.execution_id != stop.execution_id
+        or owner.scope
+        and owner.scope != stop.scope
+        or owner.workflow_id
+        and owner.workflow_id != stop.workflow_id
+    ):
+        return False
     return (
         (owner.number if owner else None) == stop.generation
         and await generations.latest_run_id(tx, thread) == stop.run_id
@@ -273,7 +305,7 @@ async def claim(
     row = await tx.receipts.get("stop", operation_id)
     if row is None or row.scope != scope:
         raise KeyError(operation_id)
-    stop = decode(row)
+    stop = _decode(tx, row)
     if stop.terminal or (due_by is not None and (row.ready_at is None or row.ready_at > due_by)):
         return stop, False
     if stop.unresolved_calls and stop.cleanup_complete and stop.descendants_complete:
@@ -323,7 +355,7 @@ async def acknowledge(
     outcome = read_completion(event).outcome if event else None
     unknown = await effects.unresolved(tx, run_id)
     for row in candidates:
-        target = decode(row)
+        target = _decode(tx, row)
         if target.run_id != run_id or not await owns(tx, target):
             continue
         resolved = replace(
@@ -370,7 +402,7 @@ async def refresh_verdicts(tx: LockedThread, run_id: str) -> None:
     event = await tx.receipts.get("completion", run_id)
     for status in (CancellationState.ACCEPTED, CancellationState.UNRESOLVED):
         for row in await tx.receipts.ordered("stop", state=status):
-            old = decode(row)
+            old = _decode(tx, row)
             if old.run_id != run_id or not old.acknowledged or not old.unresolved_calls:
                 continue
             current = replace(old, unresolved_calls=unknown)

@@ -121,8 +121,21 @@ async def test_late_cleanup_leaves_successor_and_its_calls_alone(
         stores=stores, resolve_agent=static_agents({agent.id: agent}), cancel_children=children
     )
     activities = RunActivities(context)
+    from dataclasses import replace
+    from temporalio.testing import ActivityEnvironment
+
     start = StartRunInput(agent.id, "thread", "old", 5)
-    await activities.start_run(start)
+    client = Mock()
+    runtime = AgentRuntime(client=client, stores=stores)
+    env = ActivityEnvironment()
+    env.info = replace(
+        env.info,
+        workflow_id=runtime._workflow_id(agent.id, "thread"),
+        workflow_run_id="execution",
+        namespace=runtime.config.namespace,
+        task_queue=runtime.config.task_queue,
+    )
+    await env.run(activities.start_run, start)
 
     async def replace_run() -> None:
         await activities.finalize_run(FinalizeRunInput(agent.id, "thread", "old", "cancelled", 0))
@@ -130,13 +143,9 @@ async def test_late_cleanup_leaves_successor_and_its_calls_alone(
         await activities.run_turn(RunTurnInput(agent.id, "thread", "new", "next", 1))
         await stores.tool_calls.update_status(call.id, ToolCallStatus.WAITING)
 
-    client = Mock()
-    client.get_workflow_handle.return_value.describe = AsyncMock(
-        return_value=Mock(run_id="execution")
-    )
     client.get_workflow_handle.return_value.execute_update = AsyncMock(return_value=True)
     client.get_workflow_handle.return_value.cancel = replace_run
-    await AgentRuntime(client=client, stores=stores).cancel_thread(agent.id, "thread")
+    await runtime.cancel_thread(agent.id, "thread")
     # Old workflow cleanup, finalization and start may all be redelivered.
     await ThreadActivities(context).apply_thread_cancellation(
         ApplyThreadCancellationInput(agent.id, "thread", "old")

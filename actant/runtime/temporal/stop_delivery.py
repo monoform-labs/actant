@@ -8,6 +8,7 @@ from datetime import timedelta
 
 from temporalio.client import (
     Client,
+    WorkflowExecutionDescription,
     WorkflowExecutionStatus,
     WorkflowHandle,
     WorkflowUpdateFailedError,
@@ -16,14 +17,27 @@ from temporalio.client import (
 from temporalio.service import RPCError, RPCStatusCode
 
 import actant.runtime.stops as stops
-from actant.runtime.cancellation import record_cancelled
+from actant.runtime.cancellation import cancel_locked
 from actant.runtime.interfaces.stores import RuntimeStores
 from actant.runtime.stops import CancellationReceipt, CancellationState
+from actant.runtime.temporal.ownership import verified_status
+from actant.runtime.temporal.legacy_controls import legacy_candidate
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 
 
 class _Unverified(Exception):
     pass
+
+
+def _status(
+    description: WorkflowExecutionDescription, stop: CancellationReceipt
+) -> WorkflowExecutionStatus:
+    status = verified_status(
+        description, workflow_id=stop.workflow_id, execution_id=stop.execution_id, scope=stop.scope
+    )
+    if status is None or description.workflow_type != AgentThreadWorkflow.__name__:
+        raise _Unverified("cannot verify the target execution")
+    return status
 
 
 async def _pin(
@@ -36,25 +50,26 @@ async def _pin(
         return stop
     if not stop.active:
         raise _Unverified("no recorded execution for a closed run")
-    description = await client.get_workflow_handle(stop.workflow_id).describe()
+    if stop.generation is not None:
+        raise _Unverified("no Temporal execution for this generation")
+    candidate = await legacy_candidate(
+        client, stop.workflow_id, stop.scope, stop.agent_id, stop.thread_id, stop.run_id
+    )
+    if candidate is None or not candidate.run_id:
+        raise _Unverified("cannot verify the legacy owner")
     async with stores.thread_transaction(stop.agent_id, stop.thread_id) as tx:
         current = await stops.lookup(tx, stop.operation_id)
         if current is None:
             raise KeyError(stop.operation_id)
         if current.execution_id or current.terminal:
             return current
-        if not await stops.owns(tx, current) or not description.run_id:
+        if not await stops.owns(tx, current):
             raise _Unverified("owner changed before execution lookup completed")
-        return await stops.save(tx, replace(current, execution_id=description.run_id))
+        return await stops.save(tx, replace(current, execution_id=candidate.run_id))
 
 
-async def _closed(handle: WorkflowHandle) -> bool:
-    description = await handle.describe()
-    return (
-        description.run_id == handle.run_id
-        and description.status != WorkflowExecutionStatus.RUNNING
-        and description.close_time is not None
-    )
+async def _closed(handle: WorkflowHandle, target: CancellationReceipt) -> bool:
+    return _status(await handle.describe(), target) != WorkflowExecutionStatus.RUNNING
 
 
 async def _send(handle: WorkflowHandle, target: CancellationReceipt) -> bool:
@@ -62,7 +77,7 @@ async def _send(handle: WorkflowHandle, target: CancellationReceipt) -> bool:
     assert target.run_id is not None
     reserved = False
     try:
-        closed = not target.active and await _closed(handle)
+        closed = not target.active and await _closed(handle, target)
         if not closed:
             accepted = await handle.execute_update(
                 AgentThreadWorkflow.prepare_cancellation,
@@ -85,13 +100,13 @@ async def _send(handle: WorkflowHandle, target: CancellationReceipt) -> bool:
         await handle.signal(AgentThreadWorkflow.cancel_run, target.run_id)
         return False
     except WorkflowUpdateFailedError:
-        if target.generation is None or not await _closed(handle):
+        if target.generation is None or not await _closed(handle, target):
             raise _Unverified("the worker could not reserve the target") from None
     except RPCError as error:
         if (
             error.status != RPCStatusCode.NOT_FOUND
             or (not reserved and target.generation is None)
-            or not await _closed(handle)
+            or not await _closed(handle, target)
         ):
             raise
     return True
@@ -109,7 +124,7 @@ async def deliver(
             return stop, False
         handle = client.get_workflow_handle(stop.workflow_id, run_id=stop.execution_id)
         if stop.acknowledged:
-            return stop, await _closed(handle)
+            return stop, await _closed(handle, stop)
         closed = await _send(handle, stop)
     except (_Unverified, RPCError, TimeoutError) as error:
         async with stores.thread_transaction(stop.agent_id, stop.thread_id) as tx:
@@ -126,11 +141,10 @@ async def deliver(
             raise
         return result, False
 
-    matched = await record_cancelled(
-        stores, stop.agent_id, stop.thread_id, expected_run_id=stop.run_id
-    )
     async with stores.thread_transaction(stop.agent_id, stop.thread_id) as tx:
-        if not matched:
+        if not await stops.owns(tx, stop) or not await cancel_locked(
+            tx, expected_run_id=stop.run_id
+        ):
             return await stops.advance(
                 tx, stop, CancellationState.UNRESOLVED, reason="owner changed during delivery"
             ), False

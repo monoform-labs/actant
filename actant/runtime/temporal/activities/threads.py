@@ -30,21 +30,20 @@ class ThreadActivities:
         self.context = context
 
     @activity.defn(name=ActivityName.CLAIM_INBOX)
-    async def claim_inbox(self, payload: ClaimInboxInput) -> list[InboundMessage]:
-        """Consume a wake during an active run. Recover the exact same batch on retry."""
+    async def claim_inbox(self, payload: ClaimInboxInput) -> list[InboundMessage] | None:
+        """A list consumes the hints. None reserves the entire batch for a successor."""
         async with self.context.stores.thread_transaction(
             payload.agent_id, payload.thread_id
         ) as tx:
             thread = await tx.threads.get(payload.agent_id, payload.thread_id)
             owner = await current(tx)
-            if (
-                owner is None
-                or owner.run_id != payload.run_id
-                or not owns_execution(owner)
-                or thread.active_run_id != owner.run_id
-            ):
+            if owner is None or owner.run_id != payload.run_id or not owns_execution(owner):
                 return []
             saved = await tx.receipts.get("batch", payload.batch_id)
+            if saved is None and await tx.receipts.get("closing", owner.run_id):
+                return None
+            if thread.active_run_id != owner.run_id:
+                return []
             if saved is not None:
                 return await batches.restore(tx, saved, owner.run_id, payload.messages)
             batch = await admission.available(tx, payload.messages)

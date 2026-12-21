@@ -1,13 +1,11 @@
 """A human answer belongs to one waiting tool and its workflow execution."""
 
-from datetime import timedelta
-
-from temporalio.client import Client, WorkflowHandle, WorkflowExecutionStatus
+from temporalio.client import Client, WorkflowHandle
 
 from actant.runtime.exceptions import ToolCallNotFoundError, ToolCallNotWaitingError
 from actant.runtime.interfaces.stores import RuntimeStores
 from actant.runtime.temporal.generations import current
-from actant.runtime.temporal.workflow import AgentThreadWorkflow
+from actant.runtime.temporal.legacy_controls import legacy_candidate
 from actant.tools.calls import ToolCallStatus
 
 
@@ -21,7 +19,6 @@ async def waiting_workflow(
     workflow_id: str,
     legacy_id: str,
     scope: str,
-    queue: str,
 ) -> WorkflowHandle | None:
     async with stores.thread_transaction(agent, thread) as tx:
         try:
@@ -55,22 +52,7 @@ async def waiting_workflow(
                 raise ToolCallNotFoundError(call_id)
             return client.get_workflow_handle(owner.workflow_id, run_id=owner.execution_id)
 
-    # A pre-upgrade projection lacks an execution ID. Check a pinned candidate,
-    # outside the lock, before sending anything to a potentially ambiguous ID.
-    deadline = timedelta(seconds=5)
-    candidate = await client.get_workflow_handle(legacy_id).describe(rpc_timeout=deadline)
-    if (
-        not candidate.run_id
-        or candidate.task_queue != queue
-        or candidate.status != WorkflowExecutionStatus.RUNNING
-    ):
-        raise ToolCallNotFoundError(call_id)
-    handle = client.get_workflow_handle(legacy_id, run_id=candidate.run_id)
-    state = await handle.query(AgentThreadWorkflow.get_state, rpc_timeout=deadline)
-    if state.cancelled or (state.agent_id, state.thread_id, state.current_run_id) != (
-        agent,
-        thread,
-        record.run_id,
-    ):
+    handle = await legacy_candidate(client, legacy_id, scope, agent, thread, record.run_id)
+    if handle is None:
         raise ToolCallNotFoundError(call_id)
     return handle

@@ -4,7 +4,7 @@ import asyncio
 from unittest.mock import AsyncMock, Mock
 
 import pytest
-from runtime_fixtures import running_runtime, static_agents
+from runtime_fixtures import legacy_handle, running_runtime, static_agents
 from temporalio.client import WorkflowFailureError, WorkflowHandle
 from temporalio.exceptions import CancelledError
 from temporalio.service import RPCError, RPCStatusCode
@@ -118,15 +118,14 @@ async def test_unknown_thread_is_not_created_by_cancel(runtime_stores: RuntimeSt
 
 async def test_failed_cancel_rpc_keeps_the_live_owner(runtime_stores: RuntimeStores) -> None:
     client = Mock()
-    handle = client.get_workflow_handle.return_value
-    handle.describe = AsyncMock(return_value=Mock(run_id="execution"))
-    handle.execute_update = AsyncMock(return_value=True)
+    handle = legacy_handle("a", "t", "legacy", "execution")
+    client.get_workflow_handle.return_value = handle
+    runtime = AgentRuntime(client=client, stores=runtime_stores)
     handle.cancel = AsyncMock(side_effect=RPCError("denied", RPCStatusCode.PERMISSION_DENIED, b""))
     thread = await runtime_stores.threads.get_or_create("a", "t")
     thread.status = ThreadStatus.ACTIVE
     thread.active_run_id = "legacy"
     await runtime_stores.threads.update(thread)
-    runtime = AgentRuntime(client=client, stores=runtime_stores)
     with pytest.raises(RPCError) as failure:
         await runtime.cancel_thread("a", "t")
     assert failure.value.status == RPCStatusCode.PERMISSION_DENIED
@@ -143,14 +142,17 @@ async def test_replacement_while_resolving_legacy_execution_aborts_cancel(
     thread.active_run_id = "legacy"
     await runtime_stores.threads.update(thread)
 
-    async def replace():
+    async def replace(**kwargs):
         thread.active_run_id = "new"
         await runtime_stores.threads.update(thread)
-        return Mock(run_id="new-execution")
+        return await legacy_handle("a", "t", "new", "new-execution").describe()
 
+    handle.run_id = "new-execution"
+    handle.query = legacy_handle("a", "t", "legacy", "new-execution").query
     handle.describe = replace
     handle.cancel = AsyncMock()
-    await AgentRuntime(client=client, stores=runtime_stores).cancel_thread("a", "t")
+    runtime = AgentRuntime(client=client, stores=runtime_stores)
+    await runtime.cancel_thread("a", "t")
     handle.cancel.assert_not_awaited()
     assert await runtime_stores.threads.get("a", "t") == thread
 

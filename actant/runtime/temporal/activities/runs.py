@@ -274,6 +274,7 @@ class RunActivities:
             run.max_turns,
             error,
             opening=batch if payload.opening is not None and batch != payload.opening else None,
+            claim_interleaved=True,
         )
         info = activity.info() if activity.in_activity() else None
         owner = await generations.acquire(

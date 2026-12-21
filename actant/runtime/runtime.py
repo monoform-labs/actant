@@ -655,7 +655,6 @@ class AgentRuntime:
             workflow_id=self._workflow_id(agent_id, thread_id),
             legacy_id=self._legacy_workflow_id(agent_id, thread_id),
             scope=self._scope,
-            queue=self.config.task_queue,
         )
         if handle is None:
             return

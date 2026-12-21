@@ -1,11 +1,11 @@
 """Cancellation follows stored lineage, not the worker that spawned a child."""
 
 from typing import cast
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import Mock
 
 import pytest
+from runtime_fixtures import legacy_handle
 from temporalio.client import Client
-from temporalio.service import RPCError, RPCStatusCode
 
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime import AgentRuntime
@@ -33,16 +33,10 @@ async def test_cancellation_reaches_descendants_on_a_fresh_runtime(cleanup: bool
         thread.status = status
         await stores.threads.update(thread)
     handles = {
-        name: Mock(
-            run_id=name,
-            cancel=AsyncMock(),
-            execute_update=AsyncMock(return_value=True),
-            describe=AsyncMock(return_value=Mock(run_id=name)),
-        )
+        name: legacy_handle(name, name, name, name, closes=name == "root")
         for name in ["root", "child", "grandchild"]
     }
     # A closed parent must not hide its still-running children.
-    handles["root"].cancel.side_effect = RPCError("closed", RPCStatusCode.NOT_FOUND, b"")
     client = Mock()
     runtime = AgentRuntime(client=cast(Client, client), stores=stores)
     client.get_workflow_handle.side_effect = lambda wid, **kwargs: handles[wid.rsplit("-", 1)[-1]]
@@ -86,12 +80,7 @@ async def test_cancelling_a_closed_thread_records_it_cancelled_with_its_calls_cl
     )
     await stores.messages.append_assistant_with_tool_calls("a", "t", "turn", assistant, [call])
     client = Mock()
-    client.get_workflow_handle.return_value = Mock(
-        run_id="closed",
-        execute_update=AsyncMock(return_value=True),
-        describe=AsyncMock(return_value=Mock(run_id="closed")),
-        cancel=AsyncMock(side_effect=RPCError("closed", RPCStatusCode.NOT_FOUND, b"")),
-    )
+    client.get_workflow_handle.return_value = legacy_handle("a", "t", "r", "closed", closes=True)
     runtime = AgentRuntime(client=cast(Client, client), stores=stores)
 
     await runtime.cancel_thread("a", "t")
@@ -145,10 +134,8 @@ async def test_generation_or_lineage_change_after_child_selection_skips_the_rpc(
 
     monkeypatch.setattr(stores.threads, "list_children", selected)
     client = Mock()
-    handle = client.get_workflow_handle.return_value
-    handle.describe = AsyncMock(return_value=Mock(run_id="old"))
-    handle.execute_update = AsyncMock(return_value=True)
-    handle.cancel = AsyncMock()
+    handle = legacy_handle("a", "parent", "parent", "old")
+    client.get_workflow_handle.return_value = handle
     runtime = AgentRuntime(client=client, stores=stores)
     if worker:
         await ThreadActivities(runtime._context).apply_thread_cancellation(
@@ -171,9 +158,11 @@ async def test_cycle_in_persisted_lineage_does_not_cancel_the_root_twice():
         thread.parent_thread_id = parent
         await stores.threads.update(thread)
     client = Mock()
-    handle = client.get_workflow_handle.return_value
-    handle.describe = AsyncMock(return_value=Mock(run_id="execution"))
-    handle.execute_update = AsyncMock(return_value=True)
-    handle.cancel = AsyncMock()
+    handles = {
+        name: legacy_handle("agent", name, name, "execution-" + name)
+        for name in ("first", "second")
+    }
+    client.get_workflow_handle.side_effect = lambda wid, **kwargs: handles[wid.rsplit("-", 1)[-1]]
     await AgentRuntime(client=client, stores=stores).cancel_thread("agent", "first")
-    assert handle.cancel.await_count == 2
+    for handle in handles.values():
+        handle.cancel.assert_awaited_once()
