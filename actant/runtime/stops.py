@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from enum import StrEnum
 
@@ -11,9 +12,9 @@ from pydantic import TypeAdapter
 import actant.runtime.admission as admission
 import actant.runtime.effects as effects
 from actant.runtime.admission import SubmissionState
-from actant.runtime.interfaces.receipts import Receipt
-from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.notifications import read_completion
+from actant.runtime.interfaces.receipts import Due, Receipt
+from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
+from actant.runtime.notifications import claim_delivery, publish_claim, read_completion
 import actant.runtime.temporal.generations as generations
 from actant.runtime.types.threads import ThreadStatus
 
@@ -54,6 +55,8 @@ class CancellationReceipt:
 
 
 _STOP = TypeAdapter(CancellationReceipt)
+CANCELLATION_NOTICE = "stop_notice"
+CancellationHandler = Callable[[CancellationReceipt], Awaitable[None]]
 RETRY_AFTER = 30.0
 
 
@@ -82,9 +85,44 @@ async def save(
             ready_at=time.time() + RETRY_AFTER if schedule and not stop.terminal else None,
         )
     )
-    if stop.state == CancellationState.CONFIRMED and stop.run_id and await owns(tx, stop):
-        await _verdict(tx, stop.operation_id, stop.run_id)
+    if stop.state == CancellationState.CONFIRMED:
+        if stop.run_id and await owns(tx, stop):
+            await _verdict(tx, stop.operation_id, stop.run_id)
+        if await tx.receipts.get(CANCELLATION_NOTICE, stop.operation_id) is None:
+            await tx.receipts.put(
+                Receipt(
+                    CANCELLATION_NOTICE,
+                    stop.operation_id,
+                    {},
+                    state="pending",
+                    scope=stop.scope,
+                    ready_at=time.time(),
+                )
+            )
     return stop
+
+
+async def notify(
+    stores: RuntimeStores,
+    target: Due,
+    handler: CancellationHandler,
+    *,
+    scope: str,
+    due_by: float,
+    lease: float,
+) -> bool:
+    """An earlier run notification can precede cleanup. Deliver its proof independently."""
+    async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
+        notice = await tx.receipts.get(CANCELLATION_NOTICE, target.key)
+        if notice is None or notice.scope != scope:
+            return False
+        stop = await lookup(tx, target.key)
+        if stop is None or stop.state != CancellationState.CONFIRMED or stop.scope != scope:
+            raise ValueError("missing confirmation for a cancellation notice")
+        claim = await claim_delivery(tx, notice, lease_seconds=lease, due_by=due_by)
+        if claim is None:
+            return False
+    return await publish_claim(stores, target.agent_id, target.thread_id, claim, handler(stop))
 
 
 async def _verdict(tx: LockedThread, operation: str, owner: str | None) -> None:

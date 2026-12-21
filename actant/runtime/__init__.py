@@ -33,7 +33,7 @@ from actant.runtime.admission import (
     SubmissionState,
 )
 from actant.runtime.dispatch import DeliveryPending
-from actant.runtime.stops import CancellationReceipt, CancellationState
+from actant.runtime.stops import CancellationHandler, CancellationReceipt, CancellationState
 from actant.runtime.snapshot import ThreadSnapshot, thread_snapshot
 from actant.runtime.effects import EffectState, ToolEffect
 from actant.runtime.reconciliation import (
@@ -56,6 +56,7 @@ __all__ = [
     "read_note",
     "record_notes",
     "CancellationReceipt",
+    "CancellationHandler",
     "CancellationState",
     "ThreadSnapshot",
     "thread_snapshot",

@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 from actant.runtime.admission import SubmissionState
 from actant.runtime.completion import RunCompletion
+from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.notifications import read_completion
 from actant.runtime.stops import CancellationReceipt, lookup
@@ -48,3 +49,28 @@ async def thread_snapshot(tx: LockedThread) -> ThreadSnapshot:
         read_completion(completion) if completion else None,
         stop,
     )
+
+
+async def observe(tx: LockedThread) -> tuple[int, ThreadSnapshot]:
+    """Order distinct observations for asynchronous status mirrors.
+
+    This is a delivery cursor. A consumer may miss intermediate states.
+    Use the owning transaction for admission decisions.
+    """
+    snapshot = await thread_snapshot(tx)
+    inbox = await tx.receipts.get("sequence", "inbox")
+    identity: dict[str, object] = {
+        "status": snapshot.status.value,
+        "run": snapshot.run_id,
+        "active": snapshot.active,
+        "queued": snapshot.queued,
+        "position": inbox.position if inbox else 0,
+        "terminal": snapshot.completion is not None,
+        "confirmation": snapshot.cancellation.operation_id if snapshot.cancellation else None,
+    }
+    current = await tx.receipts.get("sequence", "observation")
+    if current is not None and current.data == identity:
+        return current.position, snapshot
+    revision = current.position + 1 if current else 1
+    await tx.receipts.put(Receipt("sequence", "observation", identity, position=revision))
+    return revision, snapshot

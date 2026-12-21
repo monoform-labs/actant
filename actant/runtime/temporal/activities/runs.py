@@ -42,7 +42,7 @@ from actant.runtime.notifications import (
     delivery_scope,
     read_completion,
     record_completion,
-    settle_delivery,
+    publish_claim,
 )
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
@@ -1246,12 +1246,7 @@ class RunActivities:
                 return False
             thread = await tx.threads.get(agent_id, thread_id)
         payload = read_completion(claim)
-        try:
-            await handler(payload)
-        except Exception:
-            await settle_delivery(stores, claim, delivered=False)
-            raise
-        if not await settle_delivery(stores, claim, delivered=True):
+        if not await publish_claim(stores, agent_id, thread_id, claim, handler(payload)):
             return False
         await self._on_complete(thread, payload)
         return True

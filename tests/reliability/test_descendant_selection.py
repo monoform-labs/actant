@@ -5,7 +5,7 @@ from unittest.mock import Mock
 import pytest
 from worker_fixtures import context
 
-from actant.runtime import AgentRuntime, SubmissionState, descendants
+from actant.runtime import AgentRuntime, SubmissionState, descendants, thread_snapshot
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.types import StartRunInput
@@ -24,6 +24,20 @@ async def test_unclaimed_child_can_only_be_withdrawn_by_its_recorded_parent(stor
     async with stores.thread_transaction("a", "root") as tx:
         root = await descendants.observe(tx, await tx.threads.get("a", "root"))
     [candidate] = await stores.threads.list_children("root")
+    if match:
+        rejected = await descendants.select_child(
+            stores,
+            root,
+            root,
+            candidate,
+            scope="different queue",
+            workflow_id=request.workflow_id,
+            unique_parent=True,
+        )
+        assert not rejected.complete
+        assert (
+            await runtime.message_receipt("a", "child", request_id=request.request_id) == request
+        )
     await descendants.select_child(
         stores,
         root,
@@ -37,6 +51,13 @@ async def test_unclaimed_child_can_only_be_withdrawn_by_its_recorded_parent(stor
     assert result and result.state == (
         SubmissionState.CANCELLED if match else SubmissionState.ACCEPTED
     )
+    async with stores.thread_transaction("a", "child") as tx:
+        snapshot = await thread_snapshot(tx)
+        if match:
+            assert snapshot.cancellation and not snapshot.busy
+            assert snapshot.cancellation.targeted_requests == (request.request_id,)
+        else:
+            assert snapshot.cancellation is None and snapshot.queued
 
 
 async def test_legacy_name_without_unique_parent_is_unresolved(stores):

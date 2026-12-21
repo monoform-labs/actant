@@ -70,24 +70,31 @@ def _same_link(before: AgentThread, after: AgentThread) -> bool:
     )
 
 
-async def _withdraw(tx: LockedThread, thread: AgentThread, parent: Owner) -> bool:
+async def _withdraw(
+    tx: LockedThread, thread: AgentThread, parent: Owner, *, scope: str, workflow_id: str
+) -> bool:
     """Disarm only admissions delegated by this parent, including unpolled children."""
     pending = await tx.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
-    withdrawn = 0
     complete = True
     for row in pending:
         link = await lineage.read(tx, "parent", row.key)
         if link is None or (link.thread_id is not None and not link.agent_id):
             complete = False
         elif _belongs(link, parent):
-            if not link.matches(thread):
+            if (
+                not link.matches(thread)
+                or row.scope != scope
+                or admission.decode(row).receipt.workflow_id != workflow_id
+            ):
                 complete = False
                 continue
-            await admission.cancel_pending(tx, row.key)
-            withdrawn += 1
-    if withdrawn and withdrawn == len(pending) and thread.active_run_id is None:
-        thread.status = ThreadStatus.CANCELLED
-        await tx.threads.update(thread)
+            await stops.select(
+                tx,
+                operation_id="withdraw-" + row.key,
+                request_id=row.key,
+                scope=scope,
+                workflow_id=workflow_id,
+            )
     return complete
 
 
@@ -112,7 +119,8 @@ async def select_child(
         thread = await tx.threads.get(*key)
         if not _same_link(selected, thread) or thread.parent_thread_id != parent.thread_id:
             return Selection(complete=False)
-        complete = await _withdraw(tx, thread, parent)
+        complete = await _withdraw(tx, thread, parent, scope=scope, workflow_id=workflow_id)
+        thread = await tx.threads.get(*key)
         child = await observe(tx, thread)
         if child.run_id is None and await tx.receipts.get("sequence", "inbox"):
             return Selection(complete=complete)

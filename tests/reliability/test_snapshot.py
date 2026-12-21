@@ -52,3 +52,27 @@ async def test_cancelled_run_has_no_proof_until_the_cleanup_acknowledgements(sto
         observed = await thread_snapshot(tx)
         assert observed.cancellation and observed.cancellation.operation_id == target.operation_id
         assert observed.cancellation.state == stops.CancellationState.CONFIRMED
+
+
+async def test_replicas_agree_on_revisions_across_close_and_a_withdrawn_successor(stores):
+    import asyncio
+    from unittest.mock import Mock
+    from actant.runtime import AgentRuntime
+
+    a = AgentRuntime(client=Mock(), stores=stores)
+    b = AgentRuntime(client=Mock(), stores=stores)
+    runs = RunActivities(context(stores))
+    await runs.start_run(StartRunInput("a", "t", "run", 2))
+    first, duplicate = await asyncio.gather(a.observe_thread("a", "t"), b.observe_thread("a", "t"))
+    assert first == duplicate and first[0] > 0
+    await runs.finalize_run(FinalizeRunInput("a", "t", "run", "completed", 1))
+    closed = await b.observe_thread("a", "t")
+    assert closed[0] > first[0] and not closed[1].busy
+    async with stores.thread_transaction("a", "t") as tx:
+        await a.admit_message(tx, "next")
+    staged = await a.observe_thread("a", "t")
+    assert staged[0] > closed[0] and staged[1].queued
+    stop = await b.cancel_thread("a", "t")
+    final = await b.observe_thread("a", "t")
+    assert final[0] > staged[0] and final[1].cancellation == stop
+    assert await a.observe_thread("a", "t") == final

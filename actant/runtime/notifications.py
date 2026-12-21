@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import time
+from collections.abc import Awaitable
 from dataclasses import replace
 from uuid import uuid4
 
@@ -72,6 +73,8 @@ async def claim_delivery(
     """Claim just this attempt. A crashed worker's lease expires without an acknowledgement."""
     if row.state not in ("pending", "sending"):
         return None
+    if await tx.receipts.get(row.kind, row.key) != row:
+        return None
     now = time.time()
     if due_by is not None and (row.ready_at is None or row.ready_at > due_by):
         return None
@@ -83,10 +86,23 @@ async def claim_delivery(
     return claim
 
 
-async def settle_delivery(stores: RuntimeStores, claim: Receipt, *, delivered: bool) -> bool:
-    event = read_completion(claim)
-    async with stores.thread_transaction(event.agent_id, event.thread_id) as tx:
-        current = await tx.receipts.get("completion", claim.key)
+async def publish_claim(
+    stores: RuntimeStores, agent_id: str, thread_id: str, claim: Receipt, delivery: Awaitable[None]
+) -> bool:
+    """Publish outside storage locks. A lost or late reply cannot settle another attempt."""
+    try:
+        await delivery
+    except Exception:
+        await _settle(stores, agent_id, thread_id, claim, delivered=False)
+        raise
+    return await _settle(stores, agent_id, thread_id, claim, delivered=True)
+
+
+async def _settle(
+    stores: RuntimeStores, agent_id: str, thread_id: str, claim: Receipt, *, delivered: bool
+) -> bool:
+    async with stores.thread_transaction(agent_id, thread_id) as tx:
+        current = await tx.receipts.get(claim.kind, claim.key)
         if current is None or current != claim:
             return False
         await tx.receipts.put(

@@ -18,6 +18,7 @@ from actant.core import JSONObject
 from actant.llm.base import LLMClient
 import actant.runtime.stops as stops
 from actant.runtime.stops import CancellationReceipt
+from actant.runtime.snapshot import ThreadSnapshot, observe
 from actant.runtime.temporal.stop_delivery import deliver
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.events.publisher import EventSink, EventSource
@@ -87,6 +88,7 @@ class AgentRuntime:
         event_sink: EventSink | None = None,
         turn_gate: TurnGate | None = None,
         run_completion_handler: RunCompletionHandler | None = None,
+        cancellation_handler: stops.CancellationHandler | None = None,
         message_preprocessor: MessagePreprocessor | None = None,
         compaction_instructions: str = "",
         summarizers: Mapping[str, LLMClient] | None = None,
@@ -95,6 +97,7 @@ class AgentRuntime:
         self.stores = stores
         self.config = config or TemporalRuntimeConfig()
         self.event_source = event_source
+        self.cancellation_handler = cancellation_handler
         self._context = ActivityContext(
             stores=stores,
             resolve_agent=resolve_agent,
@@ -165,10 +168,37 @@ class AgentRuntime:
             await asyncio.gather(
                 self._wake_pending(limit),
                 self._notify_pending(limit),
+                self._notify_confirmations(limit),
                 self._stop_pending(limit),
                 self._retire_pending(limit),
             )
         )
+
+    async def _notify_confirmations(self, limit: int) -> int:
+        handler = self.cancellation_handler
+        if handler is None:
+            return 0
+        before = time.time()
+        due = await self.stores.due_receipts(
+            stops.CANCELLATION_NOTICE, self._scope, before=before, limit=limit
+        )
+        count = 0
+        timeout = self.config.activity_timeouts.tool_s
+        for item in due:
+            try:
+                async with asyncio.timeout(timeout):
+                    delivered = await stops.notify(
+                        self.stores,
+                        item,
+                        handler,
+                        scope=self._scope,
+                        due_by=before,
+                        lease=timeout + 5,
+                    )
+                count += int(delivered)
+            except Exception:
+                logger.exception("actant.recovery.confirmation_failed thread=%s", item.thread_id)
+        return count
 
     async def _retire_pending(self, limit: int) -> int:
         before = time.time()
@@ -539,6 +569,15 @@ class AgentRuntime:
                 payload=payload or {},
             ),
         )
+
+    async def observe_thread(self, agent_id: str, thread_id: str) -> tuple[int, ThreadSnapshot]:
+        """Return a versioned snapshot for projecting status to another store."""
+        try:
+            await self.stores.threads.get(agent_id, thread_id)
+        except KeyError:
+            raise ThreadNotFoundError(thread_id) from None
+        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+            return await observe(tx)
 
     async def cancellation_receipt(
         self, agent_id: str, thread_id: str, operation_id: str
