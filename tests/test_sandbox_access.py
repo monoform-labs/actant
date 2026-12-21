@@ -327,12 +327,14 @@ async def _context_access(
     owner = (await stores.threads.get("author", thread_id)).active_run_id
     assert owner is not None
 
-    async def sandbox_for(*_: object, run_id: str, workspace: str | None = None) -> LocalSandbox:
+    async def sandbox_for(
+        *_: object, run_id: str, workspace: str | None = None
+    ) -> tuple[LocalSandbox, None]:
         assert workspace is None
         assert run_id == owner
-        return LocalSandbox(Path("/tmp"))
+        return LocalSandbox(Path("/tmp")), None
 
-    monkeypatch.setattr(context, "sandbox_for", sandbox_for)
+    monkeypatch.setattr(context, "borrow_sandbox", sandbox_for)
     record = ToolCallRecord(f"tc-{owner}", "g", owner, "author", thread_id, "t", 1, "tool", {})
     await stores.tool_calls.save(record)
     tool = SimpleNamespace(needs_sandbox=True)

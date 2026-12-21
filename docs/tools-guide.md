@@ -318,6 +318,31 @@ confirm the old allocation has closed, then open with the new spec. Follow
 the same procedure for an image or provider configuration change. Only the
 serializable settings can be compared across workers.
 
+### Shared workspace recovery
+
+Keep the allocation until every borrower has finished. An owner that might be
+delayed can capture `handle, binding = await registry.open_bound(key, spec)`.
+Use
+`await registry.close_checked(key, binding=binding)` to confirm release of
+that allocation. A false result means inspect the current lease before doing
+more work. Never switch a failed conditional close to a name-only close.
+The older `close(key)` requests cleanup by name and logs an unconfirmed result.
+
+The store reserves a key before calling the provider. A crash or missing
+reply can leave an unresolved reservation. Stop the owners and borrowers,
+inspect `observed = await stores.sandboxes.get(key)` and retain that exact
+record securely. A failed close marked `release` can be retried with the
+original binding. If an allocation or close remains uncertain, verify the
+provider has no resource left and cannot still honor an old request. Check
+the allocation tag where supported and retain the provider audit externally.
+
+Only after that verification, call
+`await reconcile_application_sandbox_absence(stores, observed, evidence=reference)`
+from `actant.runtime`. The reference should identify the audit without
+including secrets. Use the same record and reference after a lost reply.
+The verdict uses the runtime receipt store and clears only the matching
+reservation. A ready sandbox or a managed run has a separate lifecycle.
+
 `scrub_env` names variables (service keys from `secrets`) that `exec` removes
 from the agent's own commands. It is best effort, not a security boundary.
 

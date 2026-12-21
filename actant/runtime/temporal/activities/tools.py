@@ -487,10 +487,9 @@ class ToolActivities:
         workspace = None
         if getattr(tool, "needs_sandbox", False):
             expected = grant.workspace if grant else None
-            sandbox = await self.context.sandbox_for(
+            sandbox, workspace = await self.context.borrow_sandbox(
                 agent, thread, run_id=record.run_id, workspace=expected
             )
-            workspace = self.context.binding(thread, sandbox)
             if expected is not None and (not workspace or workspace.key != expected):
                 raise RuntimeError("admitted workspace changed")
             thread = await self._preparing(record, invocation_token)

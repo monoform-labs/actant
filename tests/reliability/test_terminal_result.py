@@ -41,7 +41,7 @@ async def test_only_success_can_end_the_group_and_report_stored_deliverables(
     ctx.artifact_sink = sink
     sandbox = AsyncMock()
     sandbox.read.return_value = b"text"
-    monkeypatch.setattr(ctx, "sandbox_for", AsyncMock(return_value=sandbox))
+    monkeypatch.setattr(ctx, "borrow_sandbox", AsyncMock(return_value=(sandbox, None)))
     payload = ExecuteInput("a", "t", "run", record.id)
     fresh = await tools.execute_tool(payload)
     assert fresh == await tools.execute_tool(payload)

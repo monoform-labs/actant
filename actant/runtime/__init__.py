@@ -39,6 +39,7 @@ from actant.runtime.effects import EffectState, ToolEffect
 from actant.runtime.name_cleanup import NameCleanup, pending_name_cleanups
 from actant.runtime.reconciliation import (
     reconcile_name_cleanup,
+    reconcile_application_sandbox_absence,
     reconcile_sandbox_absence,
     reconcile_tool_effect,
     tool_effect,
@@ -65,6 +66,7 @@ __all__ = [
     "EffectState",
     "ToolEffect",
     "reconcile_tool_effect",
+    "reconcile_application_sandbox_absence",
     "reconcile_sandbox_absence",
     "NameCleanup",
     "pending_name_cleanups",

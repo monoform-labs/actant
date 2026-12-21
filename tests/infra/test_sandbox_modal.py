@@ -792,3 +792,52 @@ async def test_tagged_open_preserves_product_setup_and_isolates_parallel_calls(
     )
     assert sorted(staged) == [str(i) for i in range(10)]
     assert sorted(allocated) == [(str(i), f"L{i}" if i % 2 == 0 else None) for i in range(10)]
+
+
+@pytest.mark.parametrize("action", ["borrow", "close"])
+@pytest.mark.parametrize("cold", [True, False])
+async def test_a_record_cannot_use_a_provider_id_for_another_workspace(
+    provider: ModalSandboxProvider,
+    monkeypatch: pytest.MonkeyPatch,
+    cold: bool,
+    action: str,
+) -> None:
+    from actant.infra.sandbox.registry import SandboxRegistry
+    from actant.infra.sandbox.store import InMemorySandboxStore
+
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    spec = SandboxSpec(backend="modal")
+    live = await provider.open(spec, sandbox_id="original")
+    if cold:
+        provider._live.clear()
+    store = InMemorySandboxStore()
+    registry = SandboxRegistry({"modal": provider}, store)
+    await store.claim("other", expected=None, provider_id=live.id, spec=spec)
+    if action == "borrow":
+        with pytest.raises(RuntimeError, match="another workspace"):
+            await registry.attach("other")
+    else:
+        assert not await registry.close_checked("other")
+    current = await store.get("other")
+    assert current and current.provider_id == live.id
+    assert not fake.terminated
+    assert "other" not in registry._live
+
+
+@pytest.mark.parametrize("where", ["tags", "poll"])
+async def test_missing_provider_metadata_is_not_a_reclaim_signal(
+    provider: ModalSandboxProvider, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+
+    async def missing():
+        raise KeyError("missing configuration")
+
+    if where == "tags":
+        fake.sandbox.get_tags = _Aio(missing)
+    else:
+        fake.sandbox.poll = _Aio(missing)
+    with pytest.raises(RuntimeError):
+        await provider.attach(SandboxSpec(backend="modal"), "sb-1")

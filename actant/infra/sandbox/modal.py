@@ -278,7 +278,24 @@ class ModalSandboxProvider:
                 raise
         return self._handle(sandbox, spec, sandbox_id)
 
+    async def attach_for_sandbox(
+        self, spec: SandboxSpec, provider_id: str, *, sandbox_id: str
+    ) -> Sandbox:
+        handle = await self.attach(spec, provider_id)
+        if not isinstance(handle, ModalSandbox) or handle.sandbox_id != sandbox_id:
+            raise RuntimeError("provider ID belongs to another workspace")
+        return handle
+
     async def attach(self, spec: SandboxSpec, provider_id: str) -> Sandbox:
+        try:
+            handle = await self._lookup(spec, provider_id)
+        except KeyError:
+            raise RuntimeError("sandbox lookup could not be confirmed") from None
+        if handle is None:
+            raise KeyError(provider_id)
+        return handle
+
+    async def _lookup(self, spec: SandboxSpec, provider_id: str) -> Sandbox | None:
         live = self._live.get(provider_id)
         if live is None:
             modal = importlib.import_module("modal")
@@ -287,10 +304,10 @@ class ModalSandboxProvider:
             except Exception as exc:
                 missing = getattr(getattr(modal, "exception", None), "NotFoundError", ())
                 if isinstance(exc, missing):
-                    raise KeyError(provider_id) from exc
+                    return None
                 raise RuntimeError("sandbox lookup could not be confirmed") from exc
             if await sandbox.poll.aio() is not None:
-                raise KeyError(provider_id)
+                return None
             # A live sandbox still has its disk: nothing to restore.
             sandbox_id = (await sandbox.get_tags.aio()).get(THREAD_TAG)
             if not sandbox_id:
@@ -298,8 +315,9 @@ class ModalSandboxProvider:
             return self._handle(sandbox, spec, sandbox_id)
         sandbox, handle = live
         if await sandbox.poll.aio() is not None:
-            del self._live[provider_id]
-            raise KeyError(provider_id)
+            if self._live.get(provider_id) is live:
+                del self._live[provider_id]
+            return None
         return handle
 
     def _handle(self, sandbox: Any, spec: SandboxSpec, sandbox_id: str) -> ModalSandbox:
@@ -307,6 +325,7 @@ class ModalSandboxProvider:
         handle = ModalSandbox(
             sandbox,
             spec.env,
+            sandbox_id=sandbox_id,
             root=DISK_PATH if disk_sync else MOUNT_PATH,
             sync_argv=self.sync_argv(spec, sandbox_id) if disk_sync else None,
             push_argv=partial(self.push_argv, spec, sandbox_id) if disk_sync else None,
@@ -562,6 +581,7 @@ class ModalSandbox:
         env: Mapping[str, str],
         *,
         root: str = MOUNT_PATH,
+        sandbox_id: str | None = None,
         sync_argv: Sequence[str] | None = None,
         push_argv: Callable[[Sequence[str]], list[str]] | None = None,
         scrub_env: Sequence[str] = (),
@@ -569,6 +589,7 @@ class ModalSandbox:
         sync_timeout_s: float = 300.0,
     ) -> None:
         self._sandbox = sandbox
+        self.sandbox_id = sandbox_id
         self._sync_timeout = sync_timeout_s
         self._env = dict(env)
         self._scrub = tuple(scrub_env)

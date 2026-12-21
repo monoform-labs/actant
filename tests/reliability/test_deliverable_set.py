@@ -45,8 +45,8 @@ async def test_validate_all_names_before_opening_or_saving(stores, monkeypatch, 
     sink.save.side_effect = lambda thread, name, data, mime: ArtifactRef(
         name, "mem://" + name, mime, len(data)
     )
-    opening = AsyncMock(return_value=sandbox)
-    monkeypatch.setattr(ctx, "sandbox_for", opening)
+    opening = AsyncMock(return_value=(sandbox, None))
+    monkeypatch.setattr(ctx, "borrow_sandbox", opening)
     ctx.artifact_sink = sink
     result = await tools.execute_tool(ExecuteInput("a", "t", "run", record.id))
     count = 2 if paths == ["a/result.txt", "b/other.txt"] else 0

@@ -63,7 +63,7 @@ async def test_setup_may_not_cross_a_loss_of_authority(stores, monkeypatch, stag
 
     async def sandbox(*args, **kwargs):
         await cross("sandbox")
-        return object()
+        return object(), None
 
     original = place.build
 
@@ -78,7 +78,7 @@ async def test_setup_may_not_cross_a_loss_of_authority(stores, monkeypatch, stag
         return await check(*args)
 
     monkeypatch.setattr(ctx, "resolve_agent", resolve)
-    monkeypatch.setattr(ctx, "sandbox_for", sandbox)
+    monkeypatch.setattr(ctx, "borrow_sandbox", sandbox)
     monkeypatch.setattr(place, "build", build)
     monkeypatch.setattr(place, "can_execute", policy)
     await cross("before")

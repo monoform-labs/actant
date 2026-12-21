@@ -12,7 +12,12 @@ from pydantic import StrictInt, TypeAdapter
 
 from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import Sandbox, SandboxSpec
-from actant.infra.sandbox.registry import AllocationClaimed, SandboxRegistry
+from actant.infra.sandbox.registry import (
+    AllocationClaimed,
+    SandboxRegistry,
+    SandboxBinding,
+    BoundSandbox,
+)
 from actant.infra.sandbox.store import SandboxRecord, snapshot, spec_key
 import actant.runtime.effects as effects
 import actant.runtime.name_cleanup as name_cleanup
@@ -135,6 +140,17 @@ async def acquire(
     *,
     access: SandboxAccess | None = None,
 ) -> Sandbox:
+    return (await acquire_bound(stores, registry, owner, spec, access=access)).handle
+
+
+async def acquire_bound(
+    stores: RuntimeStores,
+    registry: SandboxRegistry,
+    owner: Owner,
+    spec: SandboxSpec,
+    *,
+    access: SandboxAccess | None = None,
+) -> BoundSandbox:
     """A second worker may attach after publication. No provider work holds a store lock."""
     spec = snapshot(spec)
     registry.provider(spec.backend)
@@ -150,7 +166,7 @@ async def acquire(
             # Retrying this exact comparison can spin until the restore deadline.
             raise SandboxUnavailable("store rejected an unchanged sandbox lease")
 
-    async def provision(reserved: SandboxRecord) -> Sandbox | None:
+    async def provision(reserved: SandboxRecord) -> BoundSandbox | None:
         try:
             ready = await registry.provision(reserved, active)
         except AllocationClaimed:
@@ -160,7 +176,7 @@ async def acquire(
         if handle is None:
             raise SandboxUnavailable("new allocation already reclaimed")
         if await active():
-            return handle
+            return BoundSandbox(handle, SandboxBinding.of(ready))
         await registry.retire(ready, handle=handle)
         raise SandboxUnavailable("sandbox run is no longer active")
 
@@ -176,8 +192,8 @@ async def acquire(
                     if not await stores.sandboxes.forget_if(previous):
                         await require_change(previous)
                     continue
-                if (live := await provision(replace(previous, spec=spec))) is not None:
-                    return live
+                if (fresh := await provision(replace(previous, spec=spec))) is not None:
+                    return fresh
                 continue
             if previous.transition == "allocating":
                 await asyncio.sleep(delay)
@@ -201,7 +217,7 @@ async def acquire(
             live = await registry.use(previous)
             if live is not None:
                 if await active():
-                    return live
+                    return BoundSandbox(live, SandboxBinding.of(previous))
                 await registry.retire(previous, handle=live)
                 break
 
@@ -213,8 +229,8 @@ async def acquire(
         if not await stores.sandboxes.exchange(previous, reserved):
             await require_change(previous)
             continue
-        if (live := await provision(reserved)) is not None:
-            return live
+        if (fresh := await provision(reserved)) is not None:
+            return fresh
     raise SandboxUnavailable("sandbox run is no longer active")
 
 

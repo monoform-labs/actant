@@ -59,3 +59,61 @@ async def ready(store: SandboxStore, claim: SandboxRecord) -> SandboxRecord:
                 return current
             break
     raise RuntimeError("sandbox allocation changed while waiting")
+
+
+def abandoned(claim: SandboxRecord) -> SandboxRecord:
+    return replace(claim, transition="abandon")
+
+
+async def check_dispatch(store: SandboxStore, claim: SandboxRecord) -> None:
+    """A close may have won before the reservation's commit reply."""
+    current = await store.get(claim.sandbox_id)
+    if current and current.same_lease(claim):
+        return
+    if current and current.same_lease(abandoned(claim)):
+        await store.forget_if(current)  # no request reached the provider
+    raise RuntimeError("sandbox closed before allocation")
+
+
+async def request_close(store: SandboxStore, claim: SandboxRecord) -> SandboxRecord | None:
+    """Persist a close intent, or hand the exact winning publication to retirement."""
+    if await store.exchange(claim, abandoned(claim)):
+        return None
+    current = await store.get(claim.sandbox_id)
+    if current is None:
+        return None
+    if current.same_lease(claim):
+        raise RuntimeError("store rejected the sandbox close request")
+    if current.provider_id and current.same_lease(
+        replace(claim, provider_id=current.provider_id, transition=None)
+    ):
+        return current
+    return None
+
+
+async def upgrade(store: SandboxStore, legacy: SandboxRecord) -> SandboxRecord:
+    """Assign a pre-lease application row a durable identity before any provider call."""
+    if legacy.owner_id is not None or legacy.transition is not None or not legacy.provider_id:
+        raise RuntimeError("expected an open application workspace")
+    if legacy.lease_id is not None:
+        if not legacy.lease_id.strip():
+            raise RuntimeError("invalid application lease")
+        return legacy
+    stamped = replace(legacy, lease_id="legacy-" + uuid4().hex)
+    try:
+        if await store.exchange(legacy, stamped):
+            return stamped
+    except Exception:
+        # A committed upgrade can be recognized without another provider operation.
+        if (found := await store.get(legacy.sandbox_id)) and found.same_lease(stamped):
+            return stamped
+        raise
+    current = await store.get(legacy.sandbox_id)
+    if (
+        current
+        and current.lease_id
+        and current.lease_id.startswith("legacy-")
+        and replace(current, lease_id=None).same_lease(legacy)
+    ):
+        return current
+    raise RuntimeError("cannot verify the upgraded application workspace")

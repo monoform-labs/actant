@@ -31,8 +31,8 @@ async def publishing(stores, monkeypatch):
     sandbox, sink = AsyncMock(), AsyncMock()
     sandbox.read.return_value = b"bytes"
     sink.save.side_effect = saved
-    opening = AsyncMock(return_value=sandbox)
-    monkeypatch.setattr(ctx, "sandbox_for", opening)
+    opening = AsyncMock(return_value=(sandbox, None))
+    monkeypatch.setattr(ctx, "borrow_sandbox", opening)
     ctx.artifact_sink = sink
     return tools, record, opening, sandbox, sink, called
 
@@ -85,7 +85,7 @@ async def test_stop_blocks_the_remainder_of_publication(stores, monkeypatch, pau
     async def open_sandbox(*args, **kwargs):
         if pause == "open":
             await start_stop(stores)
-        return sandbox
+        return sandbox, None
 
     async def read(path):
         if (pause, path) in [("first_read", "one.txt"), ("second_read", "two.txt")]:

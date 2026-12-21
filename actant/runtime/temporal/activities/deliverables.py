@@ -73,8 +73,8 @@ async def publish(
             return _failure(result, "Workspace settings changed before publication")
         if agent.sandbox is not None:
             agent = replace(agent, sandbox=snapshot_spec(agent.sandbox))
-        sandbox = await context.sandbox_for(agent, thread, run_id=record.run_id)
-        ctx = replace(ctx, sandbox=sandbox, workspace=context.binding(thread, sandbox))
+        sandbox, workspace = await context.borrow_sandbox(agent, thread, run_id=record.run_id)
+        ctx = replace(ctx, sandbox=sandbox, workspace=workspace)
 
     refs: list[dict[str, object]] = []
     seen: set[str] = set()

@@ -21,7 +21,7 @@ import actant.runtime.resources as resources
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread
 from actant.infra.sandbox.base import ArtifactSink, Sandbox
-from actant.infra.sandbox.registry import SandboxBinding, SandboxRegistry
+from actant.infra.sandbox.registry import SandboxBinding, SandboxRegistry, BoundSandbox
 from actant.tools.base import CallContext
 
 AgentResolver = Callable[[str, str], Awaitable[AgentDefinition]]
@@ -95,20 +95,19 @@ class ActivityContext:
             raise ApplicationError("resolver returned a different agent id", non_retryable=True)
         return agent
 
-    def binding(self, thread: AgentThread, handle: Sandbox) -> SandboxBinding | None:
-        if not self.sandboxes:
-            return None
-        key = thread.sandbox_id if thread.sandbox_id is not None else thread.id
-        return self.sandboxes.binding(key, handle)
-
     async def sandbox_for(
+        self, agent: AgentDefinition, thread: AgentThread, *, run_id: str | None = None
+    ) -> Sandbox:
+        return (await self.borrow_sandbox(agent, thread, run_id=run_id)).handle
+
+    async def borrow_sandbox(
         self,
         agent: AgentDefinition,
         thread: AgentThread,
         *,
         run_id: str | None = None,
         workspace: str | None = None,
-    ) -> Sandbox:
+    ) -> BoundSandbox:
         """The sandbox the thread names (``AgentThread.sandbox_id``), attached; else its
         own, keyed by its thread id and opened on first use. Refused, not retried, when
         the worker registered no providers, or the thread names none and the agent
@@ -132,10 +131,10 @@ class ActivityContext:
             await check()
             if workspace is not None:
                 key = sandbox_id if sandbox_id is not None else thread.id
-                live = await self.sandboxes.resume(key, workspace)
+                live = await self.sandboxes.resume_bound(key, workspace)
             else:
                 assert sandbox_id is not None
-                live = await self.sandboxes.attach(sandbox_id)
+                live = await self.sandboxes.attach_bound(sandbox_id)
             await check()
             return live
         if agent.sandbox is None:
@@ -148,7 +147,7 @@ class ActivityContext:
             owner = await resources.owner_for(tx, expected)
         if owner is None:
             raise resources.SandboxUnavailable("unknown generation for sandbox request")
-        return await resources.acquire(
+        return await resources.acquire_bound(
             self.stores, self.sandboxes, owner, agent.sandbox, access=thread.sandbox_access
         )
 

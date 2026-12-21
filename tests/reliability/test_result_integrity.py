@@ -85,7 +85,7 @@ async def test_fail_before_a_bad_value_enters_history_or_reaches_the_sink(
     sandbox, sink = AsyncMock(), AsyncMock()
     sandbox.read.return_value = b"bytes"
     sink.save.side_effect = saved
-    monkeypatch.setattr(ctx, "sandbox_for", AsyncMock(return_value=sandbox))
+    monkeypatch.setattr(ctx, "borrow_sandbox", AsyncMock(return_value=(sandbox, None)))
     ctx.artifact_sink = sink
     if approval:
         decision = DeferredToolResolution(record.id, approved=True)
@@ -136,7 +136,7 @@ async def test_tool_does_not_control_effect_identity_or_later_mutations(
 
     sandbox.read.side_effect = read
     sink.save.side_effect = saved
-    monkeypatch.setattr(ctx, "sandbox_for", AsyncMock(return_value=sandbox))
+    monkeypatch.setattr(ctx, "borrow_sandbox", AsyncMock(return_value=(sandbox, None)))
     ctx.artifact_sink = sink
     outcome = await tools.execute_tool(ExecuteInput("a", "t", "run", record.id))
     assert outcome.terminal == success
