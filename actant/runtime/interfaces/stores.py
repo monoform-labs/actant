@@ -43,6 +43,10 @@ class ThreadStore(Protocol):
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]: ...
 
 
+class RunIdReserved(RuntimeError):
+    """A competing transaction may still publish this run ID or give it back."""
+
+
 class RunStore(Protocol):
     async def create(
         self,
@@ -52,7 +56,11 @@ class RunStore(Protocol):
         run_id: str,
         max_turns: int,
     ) -> AgentRun:
-        """The new run; if ``run_id`` exists already, that run, unchanged."""
+        """Return the new run or the unchanged original on replay.
+
+        A writer that cannot wait for another thread to finish reserving an
+        ID raises RunIdReserved. Never expose that thread's uncommitted run.
+        """
         ...
 
     async def get(self, run_id: str) -> AgentRun: ...
@@ -232,8 +240,11 @@ class RuntimeStores(ThreadProjections, Protocol):
     ) -> AbstractAsyncContextManager[LockedThread]:
         """Serialize this thread's writers and commit their projections together.
 
-        The thread exists when the block starts. Use only the yielded stores
-        inside it. Never hold the transaction across a model, tool or callback.
+        The thread exists when the block starts. Use the yielded stores only
+        in this task and only inside this block. Never hold the transaction
+        across a model, tool or callback. For more than one thread, use
+        ``thread_transactions``. Reacquiring a held key, locking out of
+        order and nesting SQLite writers can deadlock.
         """
         ...
 

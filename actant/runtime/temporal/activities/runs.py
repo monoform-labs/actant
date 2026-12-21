@@ -47,7 +47,7 @@ from actant.runtime.notifications import (
 )
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
-from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
+from actant.runtime.interfaces.stores import LockedThread, RunIdReserved, ThreadProjections
 import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.ownership import can_replace
@@ -230,12 +230,15 @@ class RunActivities:
         retire: str | None = None,
     ) -> StartedRun:
         batch = await admission.available(tx, payload.opening) if payload.opening else []
-        run = await tx.runs.create(
-            payload.agent_id,
-            payload.thread_id,
-            run_id=payload.run_id,
-            max_turns=max_turns,
-        )
+        try:
+            run = await tx.runs.create(
+                payload.agent_id,
+                payload.thread_id,
+                run_id=payload.run_id,
+                max_turns=max_turns,
+            )
+        except RunIdReserved:
+            return StartedRun(thread.turn_count, max_turns, "run ID is reserved", conflict=True)
         if not _belongs_to(run, thread) or run.status != RunStatus.ACTIVE:
             return StartedRun(
                 thread.turn_count, max_turns, "run is no longer active", conflict=True
