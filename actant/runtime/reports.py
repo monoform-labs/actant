@@ -100,7 +100,7 @@ async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletio
     """Preflight for an expensive harvest. Check again before issuing any wake."""
     try:
         return await _inspect(parent, child, event)
-    except InvalidGeneration:
+    except (InvalidGeneration, lineage.InvalidLink):
         return ChildReport(ReportState.UNVERIFIED)
 
 

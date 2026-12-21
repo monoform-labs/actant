@@ -377,3 +377,20 @@ async def test_damaged_delivery_never_earns_an_acknowledgement(stores, family, s
     async with stores.thread_transaction("a", "parent") as tx:
         assert not await tx.receipts.ordered("note")
     runtime.dispatch_message.assert_not_awaited()
+
+
+@pytest.mark.parametrize("kind", ["parent", "lineage"])
+@pytest.mark.parametrize("value", [True, "1", 1.0])
+async def test_an_ambiguous_link_cannot_publish_a_report(stores, family, kind, value):
+    runtime, _, event = family
+    async with stores.thread_transaction("a", "child") as tx:
+        [row] = await tx.receipts.ordered(kind)
+        await tx.receipts.put(replace(row, data={**row.data, "generation": value}))
+    assert (await runtime.child_report("a", "parent", event)).state == ReportState.UNVERIFIED
+    assert (
+        await runtime.report_child("a", "parent", event, "unexpected", tag="report")
+    ) == ReportState.UNVERIFIED
+    async with stores.thread_transaction("a", "child") as tx:
+        assert not await tx.receipts.ordered("report")
+        await tx.receipts.put(row)
+    assert (await runtime.child_report("a", "parent", event)).state == ReportState.READY

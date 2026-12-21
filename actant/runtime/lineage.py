@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum, auto
 
-from pydantic import TypeAdapter
+from pydantic import StrictInt, TypeAdapter, ValidationError
 
 from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState, prepare
 from actant.runtime.interfaces.receipts import Receipt
@@ -20,7 +20,7 @@ class Parent:
     thread_id: str | None
     agent_id: str | None = None
     run_id: str | None = None
-    generation: int | None = None
+    generation: StrictInt | None = None
     turn_id: str | None = None
     tool_call_id: str | None = None
 
@@ -37,6 +37,10 @@ _PARENT = TypeAdapter(Parent)
 
 class LineageConflict(ValueError):
     """An admission cannot prove its parent or would change an existing link."""
+
+
+class InvalidLink(LineageConflict):
+    """An existing edge cannot be treated as a missing legacy link."""
 
 
 async def first_owner(tx: LockedThread, owner: generations.Generation) -> int:
@@ -128,9 +132,17 @@ async def read(
     tx: LockedThread, kind: str, key: str, *, position: int | None = None
 ) -> Parent | None:
     row = await tx.receipts.get(kind, key)
-    if row and position is not None and row.position != position:
+    if row is None:
         return None
-    return _PARENT.validate_python(row.data) if row else None
+    if position is not None and row.position != position:
+        raise InvalidLink("parent link belongs to a different position")
+    try:
+        link = _PARENT.validate_python(row.data)
+    except ValidationError:
+        raise InvalidLink("invalid parent link data") from None
+    if link.generation is not None and (link.generation < 1 or not link.run_id):
+        raise InvalidLink("invalid parent generation")
+    return link
 
 
 async def _resolve(
@@ -257,7 +269,7 @@ async def _attach(
     pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
     for row in pending:
         if row.key != receipt.request_id:
-            other = await read(tx, "parent", row.key)
+            other = await read(tx, "parent", row.key, position=row.position)
             if other is not None and not await _same_delegation(parent, other, related):
                 raise LineageConflict("queued work belongs to a different parent")
     link = Receipt(

@@ -1,6 +1,6 @@
 """Persist the selection made by a start or interleaved inbox claim."""
 
-from pydantic import TypeAdapter
+from pydantic import StrictInt, TypeAdapter, ValidationError
 
 from actant.runtime.admission import decode
 from actant.runtime.interfaces.receipts import Receipt
@@ -8,7 +8,19 @@ from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.generations import Generation
 from actant.runtime.temporal.types import InboundMessage
 
-_LEGACY = TypeAdapter(list[tuple[int, InboundMessage]])
+_LEGACY = TypeAdapter(list[tuple[StrictInt, InboundMessage]])
+
+
+def _requests(row: Receipt, run_id: str) -> list[str] | None:
+    keys = row.data.get("requests")
+    if (
+        row.data.get("run_id") != run_id
+        or not isinstance(keys, list)
+        or not all(isinstance(key, str) and key for key in keys)
+        or len(set(keys)) != len(keys)
+    ):
+        return None
+    return keys
 
 
 async def opening_key(tx: LockedThread, owner: Generation) -> str | None:
@@ -16,12 +28,8 @@ async def opening_key(tx: LockedThread, owner: Generation) -> str | None:
     if owner.started.opening is not None:
         return next((m.request_id for m in owner.started.opening if m.request_id), None)
     row = await tx.receipts.get("opening", owner.run_id)
-    if row is None or row.data.get("run_id") != owner.run_id:
-        return None
-    keys = row.data.get("requests")
-    if not isinstance(keys, list) or not keys or not isinstance(keys[0], str):
-        return None
-    return keys[0]
+    keys = _requests(row, owner.run_id) if row else None
+    return keys[0] if keys else None
 
 
 def selection(kind: str, key: str, run_id: str, messages: list[InboundMessage]) -> Receipt:
@@ -41,8 +49,8 @@ def selection(kind: str, key: str, run_id: str, messages: list[InboundMessage]) 
 async def restore(
     tx: LockedThread, saved: Receipt, run_id: str, offered: list[InboundMessage]
 ) -> list[InboundMessage]:
-    keys = saved.data["requests"]
-    if not isinstance(keys, list) or saved.data["run_id"] != run_id:
+    keys = _requests(saved, run_id)
+    if keys is None:
         raise ValueError("inbox batch changed ownership")
     result: list[InboundMessage] = []
     if "legacy" not in saved.data:
@@ -55,7 +63,11 @@ async def restore(
         item = decode(tx, row)
         result.append(item.message)
     previous = -1
-    for index, message in _LEGACY.validate_python(saved.data.get("legacy", [])):
+    try:
+        legacy = _LEGACY.validate_python(saved.data.get("legacy", []))
+    except ValidationError:
+        raise ValueError("invalid saved legacy input") from None
+    for index, message in legacy:
         if not message.legacy or not previous < index <= len(result):
             raise ValueError("invalid legacy input position")
         result.insert(index, message)
