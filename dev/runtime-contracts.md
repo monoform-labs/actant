@@ -12,3 +12,9 @@ Treat the following as separate checks, even when the final thread status is the
 ## Reproducing regressions
 
 Run `python -m pytest tests/reliability`. Use a disposable loopback database named `actant_core_test` in `ACTANT_TEST_POSTGRES_URL` to include PostgreSQL. Each case owns an isolated schema. The local Temporal tests use scripted models. Pause at named activity or RPC boundaries, assert durable state before releasing the old worker, and retain a working sibling schedule for each regression.
+
+## Cost of admission
+
+Run `ACTANT_MEASURE_QUEUE=1 python -m pytest -q -s tests/reliability/test_admission_work.py` with the same disposable PostgreSQL server. Compare the number of SQL statements and nonnegative driver row counts for new arrivals, identical retries, conflicts and repair after rollback. Each size starts with a fresh schema and 256-character inputs. The last arrival is included in the total.
+
+Times are diagnostics. Acquisition includes pool checkout and locking. Hold time covers the body of the transaction through commit. Elapsed time includes instrumentation. The oldest input's age is measured after the retry checks. No real delivery, model or application subscriber runs in this test.
