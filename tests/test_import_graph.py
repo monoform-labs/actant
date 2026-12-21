@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 
@@ -20,6 +22,24 @@ def test_actant_module_imports_are_acyclic() -> None:
                 graph[module].add(dependency)
 
     assert _find_cycle(graph) is None
+
+
+def test_workflow_import_does_not_load_store_adapters() -> None:
+    """Temporal's default sandbox repeats these imports for every new workflow."""
+    # Other tests import the stores during collection, so use a fresh interpreter.
+    loaded = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "before = set(sys.modules)\n"
+            "from actant.runtime.temporal.workflow import AgentThreadWorkflow\n"
+            "print(*sorted(set(sys.modules) - before), sep='\\n')",
+        ],
+        cwd=Path(__file__).parents[1],
+        text=True,
+    )
+    assert not {"actant.runtime.stores", "sqlalchemy"}.intersection(loaded.splitlines())
 
 
 def test_infra_imports_nothing_from_the_agent_layer() -> None:

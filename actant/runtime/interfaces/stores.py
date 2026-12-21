@@ -230,10 +230,14 @@ class LockedThread:
     group: object = field(default_factory=object, repr=False, compare=False)
 
 
+# Workflow code uses the key without importing a concrete store.
+Identity = tuple[str, str]
+
+
 class RuntimeStores(ThreadProjections, Protocol):
     def thread_transactions(
-        self, identities: Sequence[tuple[str, str]]
-    ) -> AbstractAsyncContextManager[dict[tuple[str, str], LockedThread]]:
+        self, identities: Sequence[Identity]
+    ) -> AbstractAsyncContextManager[dict[Identity, LockedThread]]:
         """Lock related identities in a canonical order and publish their writes together."""
         ...
 

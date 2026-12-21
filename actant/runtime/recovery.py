@@ -10,8 +10,7 @@ from hashlib import sha256
 from typing import Any, Protocol, runtime_checkable
 
 from actant.runtime.interfaces.receipts import Due
-from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime.stores.scope import Identity
+from actant.runtime.interfaces.stores import Identity, RuntimeStores
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL = 10.0

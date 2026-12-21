@@ -13,12 +13,11 @@ import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
 from actant.runtime.interfaces.receipts import Receipt, read_many
-from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
+from actant.runtime.interfaces.stores import Identity, LockedThread, RuntimeStores
 import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread, ThreadStatus
 from actant.runtime.views import GroupReader, read_heads
-from actant.runtime.stores.scope import Identity
 
 
 @dataclass(frozen=True)
