@@ -39,7 +39,21 @@ def _inputs(payload: RunTurnInput) -> list[str]:
     ]
 
 
+def _terms(payload: RunTurnInput) -> dict[str, int | None]:
+    ordinal = payload.run_turn_index
+    if (
+        type(payload.text_only_turns) is not int
+        or payload.text_only_turns < 0
+        or (ordinal is not None and (type(ordinal) is not int or ordinal < 1))
+        or type(payload.turn_index) is not int
+        or payload.turn_index < 1
+    ):
+        raise ValueError("invalid turn position or reminder count")
+    return {"ordinal": ordinal, "text_only_turns": payload.text_only_turns}
+
+
 async def _current(tx: LockedThread, payload: RunTurnInput) -> tuple[Receipt | None, int]:
+    terms = _terms(payload)
     row = await tx.receipts.get("turn", payload.turn_id)
     if row is None or row.state == "preparing":
         await admission.verify_inputs(tx, payload.run_id, payload.new_messages)
@@ -48,6 +62,8 @@ async def _current(tx: LockedThread, payload: RunTurnInput) -> tuple[Receipt | N
     saved = row.data["inputs"]
     if row.data["run_id"] != payload.run_id or row.position != payload.turn_index:
         raise ValueError("a turn cannot change runs or position")
+    if "terms" in row.data and row.data["terms"] != terms:
+        raise ValueError("the turn ordinal or reminder count changed")
     if not isinstance(saved, list):
         raise ValueError("invalid saved turn inputs")
     common = min(len(saved), len(payload.new_messages))
@@ -78,7 +94,7 @@ async def _reserve(
             Receipt(
                 "turn",
                 payload.turn_id,
-                {"run_id": payload.run_id, "inputs": _inputs(payload)},
+                {"run_id": payload.run_id, "inputs": _inputs(payload), "terms": _terms(payload)},
                 state="preparing",
                 position=payload.turn_index,
             )
@@ -167,6 +183,7 @@ async def decide(
             {
                 "run_id": payload.run_id,
                 "inputs": fingerprints[:count],
+                "terms": _terms(payload),
                 "released": fingerprints[count:],
                 "requests": [item.request_id for item in payload.new_messages[:count]],
                 "revision": revision,

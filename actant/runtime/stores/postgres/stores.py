@@ -115,7 +115,9 @@ class SQLAlchemyRunStore(ProjectionStore):
     async def create(
         self, agent_id: str, thread_id: str, *, run_id: str, max_turns: int
     ) -> AgentRun:
-        run = AgentRun(id=run_id, agent_id=agent_id, thread_id=thread_id, max_turns=max_turns)
+        run = AgentRun(
+            id=run_id, agent_id=agent_id, thread_id=thread_id, max_turns=max(1, max_turns)
+        )
         async with self._session(write=True) as session:
             await self._lock_thread(session, agent_id, thread_id)
             await session.execute(

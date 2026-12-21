@@ -59,7 +59,8 @@ async def test_remeasure_before_publishing_stale_tool_or_answer(stores, compact,
     )
     result = await runs.run_turn(request)
     assert not result.tool_calls and not await stores.tool_calls.get_by_run("run")
-    assert gates == ["turn"] and (await stores.runs.get("run")).turn_count == 1
+    assert gates == ["turn"] * (2 if when == "provider" else 1)
+    assert (await stores.runs.get("run")).turn_count == 1
     messages = await stores.messages.list_for_thread("a", "t")
     assert messages[-1].content == "up to date"
     assert len(messages) == 3

@@ -226,6 +226,9 @@ class LocalThreadRuntime:
                 break
 
             new_messages = []
+            if turn.cancelled:
+                await self._cancel_run(payload, run_id)
+                return LocalRun(RunOutcome.CANCELLED, turn_count - 1, None)
             if turn.held:
                 turn_count -= 1
                 stop_reason, outcome = turn.stop_reason, RunOutcome.EXHAUSTED

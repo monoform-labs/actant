@@ -48,7 +48,7 @@ from actant.runtime.notifications import (
     publish_claim,
 )
 from actant.runtime.gate import TurnStart
-from actant.runtime.interfaces.receipts import Receipt
+import actant.runtime.temporal.activities.budgets as budgets
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved, ThreadProjections
 import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 import actant.runtime.temporal.generations as generations
@@ -101,6 +101,7 @@ class _TurnAttempt:
     """One activity delivery can rebuild several model requests."""
 
     announced: bool = False
+    checked: bool = False
     stream: RuntimeEvents | None = None
 
 
@@ -338,13 +339,14 @@ class RunActivities:
                         try:
                             return await self._run_turn(payload, stored, attempt)
                         except ContextChanged:
-                            # No assistant, tool, reminder or charge was committed. Rebuild
-                            # the request without charging the gate or storing a summary twice.
+                            # No assistant or tool was committed. The previous
+                            # provider request can still have spent real credit.
                             if (saved := await self._decision(payload)) is not None:
                                 return saved
                             if attempt.stream is not None:
                                 await attempt.stream.on_stream_reset()
                                 attempt.stream = None
+                                attempt.checked = False
                             payload = replace(
                                 payload, admitted=True, compacted=False, summary=None
                             )
@@ -386,8 +388,13 @@ class RunActivities:
                 )
             ):
                 return _stale_turn(payload)
-            starting = opening and _can_start(payload, thread, run)
+            closing = await tx.receipts.get("closing", run.id)
+            starting = not closing and opening and _can_start(payload, thread, run)
+            if starting:
+                await budgets.validate_next(tx, payload, thread, run)
             saved = await decision(tx, payload, starting=starting)
+            if closing and saved is None:
+                return _cancelled_turn(payload)
             if starting and saved is None and not payload.new_messages:
                 await notes.flush(tx)
             return saved
@@ -443,8 +450,11 @@ class RunActivities:
                 return await self._finish_turn(payload, agent, events)
             phases.end("inbound")
 
-        # A turn run again after compaction was already admitted.
-        if self.context.turn_gate is not None and not (payload.compacted or payload.admitted):
+        # Compaction flags describe preparation. Eligibility can change
+        # during the summary or after a discarded model response.
+        if self.context.turn_gate is not None and not attempt.checked:
+            if not await self._still_pending(payload):
+                return await self._finish_turn(payload, agent, events)
             reason = await self.context.turn_gate(
                 TurnStart(
                     agent_id=payload.agent_id,
@@ -467,6 +477,9 @@ class RunActivities:
                     stop_reason=reason,
                     held=True,
                 )
+            attempt.checked = True
+            if not await self._still_pending(payload):
+                return await self._finish_turn(payload, agent, events)
             phases.end("gate")
 
         model_view: ModelView | None = None
@@ -562,7 +575,7 @@ class RunActivities:
         assistant = await agent.complete(
             context.messages,
             events,
-            final_turn=_next_ordinal(payload, run) >= run.max_turns,
+            final_turn=budgets.next_ordinal(payload, run) >= run.max_turns,
         )
 
         return await self._finish_turn(payload, agent, events, assistant, ahead, revision=revision)
@@ -577,8 +590,9 @@ class RunActivities:
                 tx, payload.run_id
             ):
                 return False
-            if not await preparing(tx, payload):
+            if await tx.receipts.get("closing", run.id) or not await preparing(tx, payload):
                 return False
+            await budgets.validate_next(tx, payload, thread, run)
             if revision is not None:
                 await require_revision(tx.messages, payload, revision)
             return True
@@ -613,6 +627,8 @@ class RunActivities:
                 return _stale_turn(payload)
             if (winner := await decision(tx, payload)) is not None:
                 return winner
+            if await tx.receipts.get("closing", run.id):
+                return _cancelled_turn(payload)
             if not await reserve_inputs(tx, payload):
                 return _stale_turn(payload)
             if run.stop_reason is not None:
@@ -656,7 +672,7 @@ class RunActivities:
                 await tx.messages.append_assistant(
                     payload.agent_id, payload.thread_id, payload.turn_id, assistant
                 )
-            await _record_counts(tx, payload, thread, run)
+            await budgets.record(tx, payload, thread, run)
             result = await self._close_turn(tx, payload, agent, records, ahead, reminded=reminded)
             await decide(
                 tx,
@@ -1106,6 +1122,9 @@ class RunActivities:
                 tx, payload.run_id
             ):
                 return False
+            if await tx.receipts.get("closing", run.id):
+                return False
+            await budgets.validate_next(tx, payload, thread, run)
             stored = await tx.messages.list_for_turn(
                 payload.agent_id, payload.thread_id, payload.turn_id
             )
@@ -1434,47 +1453,6 @@ def _owns_run(thread: AgentThread, run: AgentRun) -> bool:
     )
 
 
-def _next_ordinal(payload: RunTurnInput, run: AgentRun) -> int:
-    position = payload.run_turn_index
-    if position is None:
-        return run.turn_count + 1
-    if position <= run.turn_count:
-        raise ValueError("turn ordinal would repeat or go backwards")
-    return position
-
-
-async def _record_counts(
-    tx: LockedThread, payload: RunTurnInput, thread: AgentThread, run: AgentRun
-) -> None:
-    """Repair a legacy partial write only with evidence from this run."""
-    position = payload.run_turn_index
-    if thread.turn_count < payload.turn_index:
-        position = _next_ordinal(payload, run)
-        thread.turn_count = payload.turn_index
-        await tx.threads.update(thread)
-    elif position is None:
-        last = await tx.receipts.get("budget", run.id)
-        if last and last.data["turn_id"] == payload.turn_id:
-            position = last.position
-        elif run.turn_count == 0:
-            # A saved answer and no recorded turn yet proves the first charge.
-            position = 1
-        elif run.turn_count == thread.turn_count:
-            position = run.turn_count
-        else:
-            raise ApplicationError(
-                "ambiguous legacy turn budget, supply the workflow's run_turn_index",
-                type="UnresolvedTurnBudget",
-                non_retryable=True,
-            )
-    if position > run.turn_count:
-        run.turn_count = position
-        await tx.runs.update(run)
-    await tx.receipts.put(
-        Receipt("budget", run.id, {"turn_id": payload.turn_id}, position=position)
-    )
-
-
 def _can_start(
     payload: RunTurnInput | CompactContextInput, thread: AgentThread, run: AgentRun
 ) -> bool:
@@ -1490,6 +1468,10 @@ def _unconsumed(payload: RunTurnInput, stored: list[Message]) -> int:
     if not (payload.compacted or payload.admitted):
         return 0
     return max(0, len(payload.new_messages) - sum(m.role == "user" for m in stored))
+
+
+def _cancelled_turn(payload: RunTurnInput) -> TurnResult:
+    return TurnResult(payload.turn_id, payload.turn_index, stop_reason="cancelled", cancelled=True)
 
 
 def _stale_turn(payload: RunTurnInput) -> TurnResult:

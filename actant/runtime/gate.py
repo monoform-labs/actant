@@ -27,8 +27,10 @@ class TurnGate(Protocol):
     ``on_complete`` receive it. A refused turn stores its inbound messages
     before it ends. With context compaction the gate can run before that write.
 
-    Unlike ``on_turn_start``, the gate decides. An exception fails the turn
-    and with it the run. A non-string reason is a contract error.
+    A check can repeat for the same turn after compaction, an invalidated
+    provider response or a lost worker. Implement it as an idempotent check.
+    Use actual provider usage for charges. An exception fails the turn and
+    with it the run. A non-string reason is a contract error.
     """
 
     async def __call__(self, turn: TurnStart) -> str | None: ...

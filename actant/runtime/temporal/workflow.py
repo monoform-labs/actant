@@ -106,6 +106,10 @@ _COMPACT_RETRY = RetryPolicy(
 )
 
 
+class _StopSelected(Exception):
+    """The worker observed a stop before its Temporal cancellation arrived."""
+
+
 @workflow.defn
 class AgentThreadWorkflow:
     """The thread.
@@ -245,19 +249,31 @@ class AgentThreadWorkflow:
                 # the only reason rotation survives threads that end.
                 self._rotate_history_if_needed(payload)
         except (
+            _StopSelected,
             asyncio.CancelledError,
             TemporalCancelledError,
             ActivityError,
             ChildWorkflowError,
         ) as error:
-            if not isinstance(error, asyncio.CancelledError) and not _cancelled_activity(error):
+            if isinstance(error, _StopSelected):
+                self._handoff_required = True
+            elif not isinstance(error, asyncio.CancelledError) and not _cancelled_activity(error):
                 raise
             self._closing = True
-            await self._record_cancellation(payload)
+            observed = isinstance(error, _StopSelected)
+            if observed and workflow.patched("actant-cooperative-cleanup-v1"):
+                # A late cancellation RPC may now catch this task anywhere
+                # during cleanup. Join the original work before handing off.
+                interrupted = await self._close_selected(payload)
+            else:
+                interrupted = False
+                await self._record_cancellation(payload)
             if self._handoff_required and self._inbox:
                 # Signals may arrive during finalization or the completion callback.
                 # The receiver rechecks every durable request before claiming it.
                 self._continue(payload)
+            if observed and not interrupted:
+                return ThreadOutcome.CANCELLED.value
             raise asyncio.CancelledError() from error
         return ThreadOutcome.CANCELLED.value
 
@@ -443,7 +459,7 @@ class AgentThreadWorkflow:
                         retry_policy=_COMPACT_RETRY,
                     )
                     # A competing summary invalidates the old measurement.
-                    # Recheck the enlarged request without running the gate again.
+                    # Recheck the enlarged request and current eligibility.
                     if payload.interleave_inbox and self._inbox and not self._handoff_required:
                         new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                     turn = await workflow.execute_activity_method(
@@ -475,6 +491,8 @@ class AgentThreadWorkflow:
                 # accepted by inbound(), so preserve their order and dedup keys.
                 self._inbox[:0] = new_messages[-turn.unconsumed :]
             new_messages = []
+            if turn.cancelled:
+                raise _StopSelected
             if turn.held:
                 self._stop_reason = turn.stop_reason
                 return RunOutcome.EXHAUSTED
@@ -665,22 +683,43 @@ class AgentThreadWorkflow:
         self._resolved_tool_ids.add(tool_call_id)
         return outcome
 
+    async def _close_selected(self, payload: ThreadInput) -> bool:
+        """Commit cancellation and cleanup before the final local handoff."""
+
+        async def close() -> None:
+            # This activity commits the cancellation, including notification
+            # intent. Do not make a new poller pick it up after the finalizer.
+            await self._apply_cancellation(payload)
+            if self._current_run_id is not None:
+                await self._finalize_run(payload, self._current_run_id, RunOutcome.CANCELLED, None)
+
+        task = asyncio.create_task(close())
+        interrupted = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                interrupted = True
+        task.result()
+        return interrupted
+
     async def _record_cancellation(self, payload: ThreadInput) -> None:
         """Persist cancellation without leaving an open run or tool call."""
         if self._current_run_id is not None:
             await asyncio.shield(
                 self._finalize_run(payload, self._current_run_id, RunOutcome.CANCELLED, None)
             )
-        await asyncio.shield(
-            workflow.execute_activity_method(
-                ThreadActivities.apply_thread_cancellation,
-                ApplyThreadCancellationInput(
-                    agent_id=payload.agent_id,
-                    thread_id=payload.thread_id,
-                    run_id=self._current_run_id or self._last_run_id or None,
-                ),
-                start_to_close_timeout=_PROJECTION_TIMEOUT,
-            )
+        await asyncio.shield(self._apply_cancellation(payload))
+
+    async def _apply_cancellation(self, payload: ThreadInput) -> None:
+        await workflow.execute_activity_method(
+            ThreadActivities.apply_thread_cancellation,
+            ApplyThreadCancellationInput(
+                agent_id=payload.agent_id,
+                thread_id=payload.thread_id,
+                run_id=self._current_run_id or self._last_run_id or None,
+            ),
+            start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
 
     async def _start_summary(

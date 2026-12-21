@@ -393,13 +393,13 @@ class RunTurnInput:
     # The thread's compaction limits; ``None`` never measures the request.
     context_compaction: CompactionConfig | None = None
     # Set when the workflow calls this turn again after compacting for it:
-    # the turn gate already admitted it, and it must not ask to compact twice.
+    # the turn must not ask to compact twice. Eligibility is checked again.
     compacted: bool = False
     # A background summary that is ready: stored as the compaction row before
     # anything else this turn does (``ContextSummary``).
     summary: ContextSummary | None = None
-    # The turn gate already admitted this turn (it is run again after waiting
-    # on a background summary); it is measured again.
+    # A previous attempt measured this turn. The retry can carry a larger
+    # batch after a summary. This flag confers no authority to call a model.
     admitted: bool = False
     # One-based within this run. Older scheduled activities have only the
     # thread-wide turn_index, which may include several completed runs.
@@ -514,6 +514,8 @@ class TurnResult:
     unconsumed: int = 0
     # A gate refusal consumes no model turn. Older payloads used stop_reason alone.
     held: bool = False
+    # A durable stop won before a decision. The driver must run cancellation cleanup.
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)

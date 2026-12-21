@@ -58,6 +58,8 @@ class RunStore(Protocol):
     ) -> AgentRun:
         """Return the new run or the unchanged original on replay.
 
+        The minimum initial budget is one turn. A replay keeps the original
+        budget even if the requested limit changed.
         A writer that cannot wait for another thread to finish reserving an
         ID raises RunIdReserved. Never expose that thread's uncommitted run.
         """

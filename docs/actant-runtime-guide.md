@@ -382,8 +382,11 @@ runtime = AgentRuntime(
 )
 ```
 
-The gate runs in the turn activity before every model call. With context
-compaction enabled, it can run before the new messages are stored so that
+The gate checks eligibility before each fresh turn request. It can run again
+for the same turn after compaction, a lost worker, or an invalidated provider
+response. Keep the check idempotent. Charge by actual usage. Replaying a saved
+answer or hold skips the check. With context compaction enabled, the gate can
+run before the new messages are stored so that
 they can follow a summary. A refused turn still stores those messages before
 it ends. `TurnStart` carries `agent_id`, `thread_id`,
 `run_id`, `turn_id`, and `turn_index`. Returning `None` lets the turn proceed.
