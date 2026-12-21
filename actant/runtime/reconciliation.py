@@ -1,6 +1,8 @@
 """External verdicts for local and Temporal runs. Only the host verifies provider evidence."""
 
-from actant.runtime import effects, resources, stops
+import actant.runtime.effects as effects
+import actant.runtime.resources as resources
+import actant.runtime.stops as stops
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import RuntimeStores
 

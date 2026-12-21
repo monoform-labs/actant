@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from dataclasses import replace
@@ -15,13 +14,14 @@ from actant.agents import AgentDefinition
 from actant.infra.blocks import BLOCKS, Block, CompactionBlock
 from actant.infra.assets import AssetContext
 from actant.llm.assets import prepare_messages
-from actant.core import JSONObject, new_id
 from actant.infra.temporal import heartbeating
 from actant.llm.base import LLMClient
 from actant.llm.errors import StreamCancelled
-from actant.llm.messages import Message, ToolCall as LLMToolCall
+from actant.llm.messages import Message
 from actant.runtime.cancellation import repair_calls
-from actant.runtime import admission, lineage, resources
+import actant.runtime.admission as admission
+import actant.runtime.lineage as lineage
+import actant.runtime.resources as resources
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     ModelView,
@@ -46,10 +46,11 @@ from actant.runtime.notifications import (
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
-from actant.runtime.temporal.activities import summary_jobs
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.activities.summary_jobs as summary_jobs
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.ownership import can_replace
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.temporal.activities.call_ids import allocate_calls, stored_calls
 from actant.runtime.temporal.activities.decisions import (
     ContextChanged,
     decide,
@@ -583,7 +584,7 @@ class RunActivities:
                 )
                 if answer < 0:
                     return _stale_turn(payload)
-                records = await _stored_calls(tx, payload, stored[answer])
+                records = await stored_calls(tx, payload, stored[answer])
                 unconsumed = _unconsumed(payload, stored[:answer])
                 reminded = any(
                     m.role == "user" and m.content == FINISH_REMINDER for m in stored[answer + 1 :]
@@ -594,9 +595,9 @@ class RunActivities:
                 if revision is None:
                     raise ValueError("missing model input revision")
                 await require_revision(tx.messages, payload, revision)
-                records = _new_calls(payload, assistant)
-                await tx.messages.append_assistant_with_tool_calls(
-                    payload.agent_id, payload.thread_id, payload.turn_id, assistant, records
+                assistant, records = await allocate_calls(tx, payload, assistant)
+                await tx.messages.append_assistant(
+                    payload.agent_id, payload.thread_id, payload.turn_id, assistant
                 )
             await _record_counts(tx, payload, thread, run)
             result = await self._close_turn(tx, payload, agent, records, ahead, reminded=reminded)
@@ -1335,46 +1336,6 @@ def _compaction_trigger(
         through=model_view.ids[start - 1],
         source_revision=summary_jobs.source_revision(model_view, start),
     )
-
-
-def _parse_tool_args(tool_call: LLMToolCall) -> JSONObject:
-    try:
-        parsed = json.loads(tool_call.function.arguments or "{}")
-    except json.JSONDecodeError:
-        return {}
-    return cast(JSONObject, parsed) if isinstance(parsed, dict) else {}
-
-
-def _new_calls(payload: RunTurnInput, assistant: Message) -> list[ToolCallRecord]:
-    group_id = new_id("group")
-    return [
-        ToolCallRecord(
-            id=tool_call.id,
-            group_id=group_id,
-            run_id=payload.run_id,
-            agent_id=payload.agent_id,
-            thread_id=payload.thread_id,
-            turn_id=payload.turn_id,
-            turn_index=payload.turn_index,
-            name=tool_call.function.name,
-            args=_parse_tool_args(tool_call),
-        )
-        for tool_call in (assistant.tool_calls or [])
-    ]
-
-
-async def _stored_calls(
-    tx: ThreadProjections, payload: RunTurnInput, assistant: Message
-) -> list[ToolCallRecord]:
-    if not assistant.tool_calls:
-        return []
-    by_id = {
-        r.id: r
-        for r in await tx.tool_calls.get_by_run(payload.run_id)
-        if r.turn_id == payload.turn_id
-    }
-    # Preserve the model's order, even if the store returns the records out of order.
-    return [by_id[call.id] for call in assistant.tool_calls]
 
 
 def _belongs_to(run: AgentRun, thread: AgentThread) -> bool:

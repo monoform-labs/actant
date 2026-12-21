@@ -22,7 +22,7 @@ import asyncio
 import logging
 import uuid
 from dataclasses import replace
-from actant.runtime import resources
+import actant.runtime.resources as resources
 from actant.runtime.interfaces.receipts import Due
 
 from actant.runtime.temporal.activities.runs import RunActivities

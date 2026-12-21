@@ -15,7 +15,7 @@ import temporalio.service
 from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
-from actant.runtime import stops
+import actant.runtime.stops as stops
 from actant.runtime.stops import CancellationReceipt
 from actant.runtime.temporal.stop_delivery import deliver
 from actant.runtime.completion import RunCompletionHandler
@@ -26,7 +26,10 @@ from actant.runtime.exceptions import (
     ToolCallNotFoundError,
     ToolCallNotWaitingError,
 )
-from actant.runtime import admission, descendants, lineage, resources
+import actant.runtime.admission as admission
+import actant.runtime.descendants as descendants
+import actant.runtime.lineage as lineage
+import actant.runtime.resources as resources
 from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import wake
 from actant.runtime.interfaces.receipts import Due, Receipt

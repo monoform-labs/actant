@@ -15,7 +15,7 @@ from actant.infra.sandbox.registry import AllocationClaimed, SandboxRegistry
 from actant.infra.sandbox.store import SandboxRecord, spec_to_json
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.interfaces.receipts import Due, Receipt
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.generations as generations
 from actant.runtime.types.threads import ThreadStatus
 
 

@@ -14,7 +14,7 @@ from temporalio import activity
 
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
-from actant.runtime import effects
+import actant.runtime.effects as effects
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     ActivityName,

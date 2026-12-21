@@ -153,6 +153,10 @@ class MessageStore(Protocol):
 class ToolCallStore(Protocol):
     async def save(self, tc: ToolCallRecord) -> None: ...
 
+    async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
+        """Reserve this call ID without displacing a prior call, in any thread."""
+        ...
+
     async def update_status(
         self,
         tc_id: str,

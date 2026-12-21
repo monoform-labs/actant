@@ -9,7 +9,7 @@ from pydantic import TypeAdapter
 from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import InboundMessage
 from actant.runtime.types.threads import AgentThread, ThreadStatus
 
