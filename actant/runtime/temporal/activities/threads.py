@@ -7,6 +7,7 @@ from temporalio import activity
 import actant.runtime.admission as admission
 import actant.runtime.batches as batches
 import actant.runtime.lineage as lineage
+import actant.runtime.name_cleanup as name_cleanup
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
 from actant.runtime.cancellation import record_cancelled
@@ -81,8 +82,14 @@ class ThreadActivities:
         if self.context.cancel_descendants is not None:
             complete = await self.context.cancel_descendants(payload)
         elif self.context.cancel_children is not None:
-            await self.context.cancel_children(payload.thread_id)
-            complete = True
+            complete = await name_cleanup.invoke(
+                self.context.stores,
+                payload.agent_id,
+                payload.thread_id,
+                payload.run_id,
+                "children",
+                self.context.cancel_children,
+            )
         await self.release_resources(payload, descendants=complete)
 
     async def release_resources(
@@ -110,7 +117,11 @@ class ThreadActivities:
             )
         else:
             released = thread.sandbox_id is not None or await resources.release(
-                stores, self.context.sandboxes, payload.thread_id, None
+                stores,
+                self.context.sandboxes,
+                payload.thread_id,
+                None,
+                legacy=(payload.agent_id, payload.run_id),
             )
         async with stores.thread_transaction(payload.agent_id, payload.thread_id) as tx:
             await stops.acknowledge(tx, payload.run_id, cleanup=released, descendants=descendants)

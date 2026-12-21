@@ -60,7 +60,7 @@ class InMemoryThreadStore(_Writer):
 
     def __init__(self) -> None:
         super().__init__()
-        self._threads: dict[tuple[str, str], AgentThread] = {}
+        self._threads: MutableMapping[tuple[str, str], AgentThread] = {}
 
     async def get_or_create(self, agent_id: str, thread_id: str) -> AgentThread:
         self._check()
@@ -532,6 +532,8 @@ class InMemoryRuntimeStores:
             # Stage writes until a clean exit. Records are replaced on update
             # so aborting drops the overlay without changing the originals.
             tx = InMemoryRuntimeStores()
+            # Discovery includes committed candidates outside this writer's own key.
+            tx.threads._threads = ChainMap({}, self.threads._threads)
             tx.threads._threads[key] = self.threads._threads.get(
                 key, AgentThread(id=thread_id, agent_id=agent_id)
             )

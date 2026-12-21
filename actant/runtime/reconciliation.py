@@ -1,6 +1,9 @@
 """External verdicts for local and Temporal runs. Only the host verifies provider evidence."""
 
+from dataclasses import replace
+
 import actant.runtime.effects as effects
+import actant.runtime.name_cleanup as name_cleanup
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
 from actant.runtime.evidence import require_reference
@@ -106,3 +109,34 @@ async def reconcile_sandbox_absence(
         return True
     current = await stores.sandboxes.get(thread_id)
     return current is None or current.lease_id != lease_id
+
+
+async def reconcile_name_cleanup(
+    stores: RuntimeStores, work: name_cleanup.NameCleanup, *, evidence: str
+) -> bool:
+    """Attest completion after quiescing the hook and verifying its full external outcome.
+
+    The operator must also finish any omitted work. This never invokes the callback.
+    Retry with the same evidence after a lost acknowledgement.
+    """
+    row = await name_cleanup.attest(stores, work, evidence)
+    if row.state == "done":
+        return True
+    if work.action == "workspace" and row.state == "invoking":
+        held = name_cleanup.reservation(work.thread_id, work.token)
+        if not await stores.sandboxes.forget_if(held):
+            current = await stores.sandboxes.get(work.thread_id)
+            if current and current.lease_id == held.lease_id:
+                return False
+
+    async with stores.thread_transaction(work.agent_id, work.thread_id) as tx:
+        current = await tx.receipts.get(row.kind, row.key)
+        done = replace(row, state="done")
+        if current != row:
+            return current == done
+        if work.action == "children":
+            await stops.acknowledge(tx, work.run_id, descendants=True)
+        else:
+            await resources.confirm_hook(tx, work.run_id)
+        await tx.receipts.put(done)
+        return True

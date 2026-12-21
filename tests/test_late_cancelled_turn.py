@@ -347,15 +347,19 @@ async def test_cancellation_during_publication_cannot_dispatch_tools_or_close_a_
             if event["type"] == "assistant_message":
                 await record_cancelled(stores, agent.id, "t", expected_run_id="r")
 
-    async def cancel_children(thread_id: str) -> None:
-        await runs.start_run(StartRunInput(agent.id, thread_id, "new", 5))
+    async def cancel_descendants(target: ApplyThreadCancellationInput) -> bool:
+        assert target.run_id == "r"
+        assert not (
+            await runs.start_run(StartRunInput(agent.id, target.thread_id, "new", 5))
+        ).conflict
+        return True
 
     sandboxes = AsyncMock()
     context = ActivityContext(
         stores=stores,
         resolve_agent=static_agents({agent.id: agent}),
         event_sink=CancelOnAnswer(),
-        cancel_children=cancel_children,
+        cancel_descendants=cancel_descendants,
         sandboxes=sandboxes,
     )
     runs = RunActivities(context)
@@ -408,14 +412,20 @@ async def test_sandbox_cleanup_rechecks_generation_after_descendant_cleanup(
     agent = _agent(FakeLLM([]))
     sandboxes = AsyncMock()
 
-    async def replace_and_stop(thread_id: str) -> None:
-        await runs.start_run(StartRunInput(agent.id, thread_id, "new", 5))
-        await record_cancelled(runtime_stores, agent.id, thread_id, expected_run_id="new")
+    async def replace_and_stop(target: ApplyThreadCancellationInput) -> bool:
+        assert target.run_id == "r"
+        assert not (
+            await runs.start_run(StartRunInput(agent.id, target.thread_id, "new", 5))
+        ).conflict
+        assert await record_cancelled(
+            runtime_stores, agent.id, target.thread_id, expected_run_id="new"
+        )
+        return True
 
     context = ActivityContext(
         stores=runtime_stores,
         resolve_agent=static_agents({agent.id: agent}),
-        cancel_children=replace_and_stop,
+        cancel_descendants=replace_and_stop,
         sandboxes=sandboxes,
     )
     runs = RunActivities(context)

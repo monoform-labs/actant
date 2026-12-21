@@ -36,7 +36,9 @@ from actant.runtime.dispatch import DeliveryPending
 from actant.runtime.stops import CancellationHandler, CancellationReceipt, CancellationState
 from actant.runtime.snapshot import ThreadSnapshot, thread_snapshot
 from actant.runtime.effects import EffectState, ToolEffect
+from actant.runtime.name_cleanup import NameCleanup, pending_name_cleanups
 from actant.runtime.reconciliation import (
+    reconcile_name_cleanup,
     reconcile_sandbox_absence,
     reconcile_tool_effect,
     tool_effect,
@@ -64,6 +66,9 @@ __all__ = [
     "ToolEffect",
     "reconcile_tool_effect",
     "reconcile_sandbox_absence",
+    "NameCleanup",
+    "pending_name_cleanups",
+    "reconcile_name_cleanup",
     "tool_effect",
     "DeliveryPending",
     "accepted_message",

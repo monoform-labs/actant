@@ -26,6 +26,7 @@ import actant.runtime.notes as notes
 import actant.runtime.replies as replies
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
+import actant.runtime.name_cleanup as name_cleanup
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     ModelView,
@@ -182,9 +183,16 @@ class RunActivities:
         verified: generations.Generation | None = None
         turn_count = 0
         for _ in range(3):
-            async with self.context.stores.thread_transaction(
-                payload.agent_id, payload.thread_id
+            async with name_cleanup.opening(
+                self.context.stores, payload.agent_id, payload.thread_id
             ) as tx:
+                if tx is None:
+                    return StartedRun(
+                        turn_count,
+                        max_turns,
+                        "name-only cleanup requires confirmation",
+                        conflict=True,
+                    )
                 if (existing := await self._started(tx, payload)) is not None:
                     return existing
                 thread = await tx.threads.get(payload.agent_id, payload.thread_id)

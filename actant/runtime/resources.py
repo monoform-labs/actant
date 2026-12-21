@@ -15,6 +15,7 @@ from actant.infra.sandbox.base import Sandbox, SandboxSpec
 from actant.infra.sandbox.registry import AllocationClaimed, SandboxRegistry
 from actant.infra.sandbox.store import SandboxRecord, snapshot, spec_key
 import actant.runtime.effects as effects
+import actant.runtime.name_cleanup as name_cleanup
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.notifications import verified_completion
@@ -230,13 +231,25 @@ class CloseHook(Protocol):
 
 
 async def release(
-    stores: RuntimeStores, registry: CloseHook | None, thread_id: str, owner: Owner | None
+    stores: RuntimeStores,
+    registry: CloseHook | None,
+    thread_id: str,
+    owner: Owner | None,
+    *,
+    legacy: tuple[str, str | None] | None = None,
 ) -> bool:
     """An in-flight allocation is responsible for returning its own late handle."""
     record = await stores.sandboxes.get(thread_id)
     if record is None:
         if registry is not None and not isinstance(registry, SandboxRegistry):
-            await registry.close(thread_id)
+            if owner is not None and owner.thread_id != thread_id:
+                return False
+            subject = (owner.agent_id, owner.run_id) if owner else legacy
+            if not subject:
+                return False
+            return await name_cleanup.invoke(
+                stores, subject[0], thread_id, subject[1], "workspace", registry.close
+            )
         return True
     if owner is None or owner.thread_id != thread_id:
         return False
@@ -363,11 +376,20 @@ async def retire(
         if row.state not in ("pending", "releasing"):
             return False
         owner = Owner(agent, thread_id, run_id, subject.number)
-        if registry is not None and not isinstance(registry, SandboxRegistry):
+        hook = registry is not None and not isinstance(registry, SandboxRegistry)
+        seen = await name_cleanup.workspace_state(tx, run_id)
+        if seen not in (None, "done") or (row.data.get("hook") and not hook and seen != "done"):
+            return False
+        if hook:
             thread = await tx.threads.get(agent, thread_id)
             if thread.active_run_id or await generations.latest_run_id(tx, thread) != run_id:
                 return False
-        claim = replace(row, state="releasing", ready_at=time.time() + RETRY_AFTER)
+        claim = replace(
+            row,
+            data={**row.data, "hook": True} if hook else row.data,
+            state="releasing",
+            ready_at=time.time() + RETRY_AFTER,
+        )
         if row.state == claim.state and (row.ready_at or 0) > time.time():
             return False
         await tx.receipts.put(claim)
@@ -391,3 +413,23 @@ async def retire(
             # Provider release alone cannot attest that the worker stopped.
             await stops.acknowledge(tx, run_id, cleanup=True)
     return released
+
+
+async def confirm_hook(tx: LockedThread, run_id: str) -> None:
+    """Only the exact proven hook can settle a managed retirement."""
+    owner = await generations.generation(tx, run_id)
+    if owner is None:
+        return
+    row = await tx.receipts.get("retirement", run_id)
+    if (
+        not row
+        or row.data.get("hook") is not True
+        or row.state not in ("pending", "releasing", "released")
+    ):
+        raise ValueError("unrecognized callback retirement")
+    released = replace(row, state="released", ready_at=None)
+    if owner.run_id != run_id or not _released(released, owner):
+        raise ValueError("cleanup belongs to another generation")
+    await tx.receipts.put(released)
+    if await tx.receipts.get("worker_cleanup", run_id) == _witness(owner):
+        await stops.acknowledge(tx, run_id, cleanup=True)
