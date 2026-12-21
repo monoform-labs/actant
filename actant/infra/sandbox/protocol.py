@@ -20,6 +20,8 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveFloat
 class Route(StrEnum):
     #: ``POST`` a :class:`CallRequest`; the reply is a :class:`CallResponse`.
     CALL = "/v1/call"
+    #: Recheck the normalized arguments on the host before invoking a tool.
+    VERIFIED = "/v1/verified"
     #: ``POST`` a :class:`CancelRequest`: the caller gave up on that call; stop it.
     CANCEL = "/v1/cancel"
     #: Observe a matching run. Never start one, even after a host restart.
@@ -40,6 +42,8 @@ class _Message(BaseModel):
 
 
 class CallRequest(_Message):
+    model_config = ConfigDict(extra="forbid")
+    expected_arguments: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     service: str
     key: str
     method: str
@@ -53,12 +57,19 @@ class CallRequest(_Message):
 
     def fingerprint(self) -> str:
         """Match JSON types even where Python equality conflates them."""
-        return wire_digest(self.model_dump())
+        return wire_digest(self.model_dump(exclude_none=True))
 
 
 def wire_digest(value: object) -> str:
     encoded = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
     return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+class VerifiedCall(_Message):
+    """A dedicated envelope. An older host must decline this request."""
+
+    model_config = ConfigDict(extra="forbid")
+    request: CallRequest
 
 
 class ResumeRequest(_Message):
@@ -74,6 +85,7 @@ class ResumeRequest(_Message):
 
 
 class CancelRequest(_Message):
+    model_config = ConfigDict(extra="forbid")
     call_id: str = Field(min_length=1)
 
 
@@ -123,7 +135,7 @@ class CallResponse(_Message):
     #: Only from a host that pushes storage; absent on the wire otherwise.
     storage: StorageStatus | None = None
 
-    #: Sent only on a successful resume. Names the exact call observed.
+    #: Names the exact call observed or verified on the host.
     observed: str | None = None
     #: The host or transport lost the outcome after the call could have started.
     uncertain: bool = False

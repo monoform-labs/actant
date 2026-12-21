@@ -35,6 +35,9 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from http import HTTPStatus
 from typing import TYPE_CHECKING, Protocol
+from uuid import uuid4
+
+from pydantic import ConfigDict, TypeAdapter
 
 from actant.infra.json_values import decode_object
 
@@ -50,6 +53,8 @@ from actant.infra.sandbox.protocol import (
     CancelRequest,
     ResumeRequest,
     Route,
+    VerifiedCall,
+    wire_digest,
 )
 
 DEFAULT_CALL_TIMEOUT_S = 600.0
@@ -58,6 +63,14 @@ DEFAULT_CALL_TIMEOUT_S = 600.0
 MAX_HOST_CONNECTIONS = 64
 #: How long a caller that gave up on a call waits for the host to take its cancel.
 CANCEL_SEND_S = 5.0
+
+
+_FIELDS = TypeAdapter(dict[str, object], config=ConfigDict(ser_json_inf_nan="constants"))
+
+
+def _wire_fields(fields: Mapping[str, object]) -> dict[str, object]:
+    """Snapshot service inputs and nested models before the first await."""
+    return decode_object(_FIELDS.dump_json(dict(fields), warnings="error").decode())
 
 
 class Runner(Protocol):
@@ -87,6 +100,10 @@ class LocalRunner:
     def __init__(self, instance: object) -> None:
         self.instance = instance
 
+    def service_identity(self) -> str:
+        cls = type(self.instance)
+        return wire_digest([cls.__module__, cls.__qualname__])
+
     async def call(
         self,
         method: str,
@@ -95,14 +112,21 @@ class LocalRunner:
         key: str | None = None,
         sandbox: Sandbox | None = None,
         call_id: str | None = None,
+        expected_arguments: str | None = None,
     ) -> CallResponse:
         del key, sandbox, call_id
-        return await host.call_method(self.instance, method, args)
+        return await host.call_method(
+            self.instance, method, args, expected_arguments=expected_arguments
+        )
 
 
 class _HostRunner(ABC):
     service: str
     init: dict[str, object]
+    timeout: float
+
+    def service_identity(self) -> str:
+        return wire_digest([self.service, _wire_fields(self.init), self.timeout])
 
     @abstractmethod
     def _key(self, key: str | None) -> str | None: ...
@@ -120,11 +144,12 @@ class _HostRunner(ABC):
         key: str | None = None,
         sandbox: Sandbox | None = None,
         call_id: str | None = None,
+        expected_arguments: str | None = None,
     ) -> CallResponse:
         target = self._key(key)
         if target is None:
             return CallResponse(error="SandboxRunner.call needs a key")
-        request = _call(self.service, target, self.init, method, args, call_id)
+        request = _call(self.service, target, self.init, method, args, call_id, expected_arguments)
         return await self._dispatch(request, sandbox)
 
     async def resume(
@@ -135,12 +160,13 @@ class _HostRunner(ABC):
         key: str | None = None,
         sandbox: Sandbox | None = None,
         call_id: str,
+        expected_arguments: str | None = None,
     ) -> CallResponse:
         """Only observe the retained request. Losing the observer cannot stop it."""
         target = self._key(key)
         if target is None or not call_id:
             return _unknown()[1]
-        request = _call(self.service, target, self.init, method, args, call_id)
+        request = _call(self.service, target, self.init, method, args, call_id, expected_arguments)
         return await self._dispatch(ResumeRequest.for_call(request), sandbox)
 
 
@@ -179,13 +205,19 @@ class RemoteRunner(_HostRunner):
     async def __aexit__(self, *exc: object) -> None:
         await self.close()
 
+    def service_identity(self) -> str:
+        return wire_digest(
+            [super().service_identity(), self.key, self.endpoint.url, dict(self.endpoint.headers)]
+        )
+
     def _key(self, key: str | None) -> str:
         return self.key
 
     async def _dispatch(
         self, request: CallRequest | ResumeRequest, sandbox: Sandbox | None
     ) -> CallResponse:
-        return (await _send(self.endpoint, request, self.timeout, self._client))[1]
+        endpoint = Endpoint(self.endpoint.url, dict(self.endpoint.headers))
+        return (await _send(endpoint, request, self.timeout, self._client))[1]
 
 
 class SandboxRunner(_HostRunner):
@@ -273,14 +305,17 @@ def _call(
     method: str,
     args: Mapping[str, object],
     call_id: str | None,
+    expected_arguments: str | None = None,
 ) -> CallRequest:
-    request = CallRequest(
-        service=service, key=key, init=dict(init), method=method, args=dict(args)
+    return CallRequest(
+        service=service,
+        key=key,
+        init=_wire_fields(init),
+        method=method,
+        args=_wire_fields(args),
+        call_id=uuid4().hex if call_id is None else call_id,
+        expected_arguments=expected_arguments,
     )
-    if call_id is not None:
-        request = request.model_copy(update={"call_id": call_id})
-    # Capture the exact wire values before resolving or refreshing a credential.
-    return CallRequest.model_validate(decode_object(request.model_dump_json()), strict=True)
 
 
 async def _send(
@@ -308,12 +343,20 @@ async def _post(
         async with httpx.AsyncClient(trust_env=False) as owned:
             return await _post(endpoint, request, timeout, owned)
     observing = isinstance(request, ResumeRequest)
-    route = Route.RESUME if observing else Route.CALL
+    if isinstance(request, ResumeRequest):
+        route, expected = Route.RESUME, request.fingerprint
+        body = request.model_dump_json()
+    elif request.expected_arguments is not None:
+        route, expected = Route.VERIFIED, request.fingerprint()
+        body = VerifiedCall(request=request).model_dump_json()
+    else:
+        route, expected = Route.CALL, None
+        body = request.model_dump_json(exclude_none=True)
     try:
         async with asyncio.timeout(timeout):
             response = await client.post(
                 endpoint.url.rstrip("/") + route,
-                content=request.model_dump_json().encode(),
+                content=body.encode(),
                 headers={"Content-Type": "application/json", **endpoint.headers},
                 timeout=timeout,
                 follow_redirects=False,
@@ -327,7 +370,7 @@ async def _post(
         if not observing:
             await _abandon(endpoint, request.call_id, client)
         return _unknown()
-    return _reply(status, data, request.fingerprint if observing else None)
+    return _reply(status, data, expected)
 
 
 def _unknown() -> tuple[None, CallResponse]:

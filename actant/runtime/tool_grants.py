@@ -16,6 +16,7 @@ from actant.tools.base import Tool, ToolSchema
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 from actant.tools.function import FunctionTool
 from actant.tools.task import TaskTool
+from actant.tools.service import ServiceTool
 
 _RESULT = TypeAdapter(TurnResult)
 
@@ -61,6 +62,15 @@ def contract(tool: Tool, schema: ToolSchema | None = None, *, agent: AgentDefini
             approval=tool.approval if isinstance(tool.approval, str) else _handler(tool.approval),
             gate=_handler(tool.admission),
             callback=_handler(tool.resolve),
+        )
+    if isinstance(tool, ServiceTool):
+        runner = tool.runner
+        identity = getattr(runner, "service_identity", None)
+        policy.update(
+            service=_handler(tool.service_class),
+            runner=_handler(type(runner)),
+            target=identity() if callable(identity) else None,
+            max_image_bytes=tool.max_image_bytes,
         )
     if isinstance(tool, TaskTool):
         policy.update(background=tool.background, parent=tool.parent_thread_id)

@@ -15,6 +15,8 @@ import asyncio
 import base64
 import hashlib
 import inspect
+from copy import deepcopy
+from typing import TypeGuard
 
 from pydantic import ValidationError
 
@@ -24,6 +26,7 @@ from actant.core import JSONObject
 import actant.infra.sandbox.host as host
 from actant.infra.sandbox.protocol import CallResponse, wire_digest
 from actant.infra.sandbox.service import LocalRunner, Runner, RemoteRunner, SandboxRunner
+from actant.tools.validated import argument_key
 from actant.tools.base import BaseToolInvocation, CallContext, MetadataKey, ToolResult, ToolSchema
 
 #: The most image bytes (decoded) one service response may carry.
@@ -111,46 +114,82 @@ async def _store(response: CallResponse, thread_id: str, store: AssetStore) -> l
     ]
 
 
+def _remote(runner: Runner) -> TypeGuard[RemoteRunner | SandboxRunner]:
+    return type(runner) in (RemoteRunner, SandboxRunner)
+
+
 class ServiceInvocation(BaseToolInvocation[dict[str, object], ToolResult]):
-    def __init__(self, tool: ServiceTool, params: dict[str, object], ctx: CallContext) -> None:
+    def __init__(
+        self,
+        tool: ServiceTool,
+        params: dict[str, object],
+        ctx: CallContext,
+        *,
+        original: JSONObject,
+    ) -> None:
         super().__init__(params)
         self._tool = tool
         self._ctx = ctx
+        self._original = original
 
     def get_description(self) -> str:
         return f"Running {self._tool.name}"
 
+    def argument_key(self) -> str:
+        return argument_key(self.params)
+
     async def execute(self) -> ToolResult:
         ctx = self._ctx
-        runner = self._tool.runner
-        if ctx.resume_service_id is not None:
-            if not isinstance(runner, (RemoteRunner, SandboxRunner)) or not self._tool.retry_safe:
-                raise RuntimeError("this service cannot recover a previous invocation")
-            dispatch = runner.resume
-            call_id = ctx.resume_service_id
-        else:
-            dispatch = runner.call
-            call_id = ctx.operation_id or "direct_" + wire_digest(
-                [ctx.agent_id, ctx.thread_id, ctx.run_id, ctx.turn_id, ctx.tool_call_id]
-            )
-        response = await dispatch(
-            self._tool.name,
-            self.params,
-            key=ctx.thread_id,
-            sandbox=ctx.sandbox,
-            call_id=call_id,
-        )
+        params = deepcopy(self.params)
+        if ctx.admitted_arguments is not None and ctx.admitted_arguments != argument_key(params):
+            return ToolResult.fail("Validated service arguments changed after admission")
+        max_image_bytes = self._tool.max_image_bytes
+        response = await self._dispatch(params)
         if ctx.invocation_token and response.uncertain:
             raise RuntimeError("unconfirmed service outcome")
         result = await to_tool_result(
             response,
             thread_id=ctx.thread_id,
             store=ctx.asset_store,
-            max_image_bytes=self._tool.max_image_bytes,
+            max_image_bytes=max_image_bytes,
         )
         if ctx.invocation_token and response.error is None and not result.is_success():
             raise RuntimeError("could not deliver the successful service response")
         return result
+
+    async def _dispatch(self, params: dict[str, object]) -> CallResponse:
+        ctx = self._ctx
+        runner, method = self._tool.runner, self._tool.name
+        target = ctx.resume_service_id
+        call_id = (
+            target
+            or ctx.operation_id
+            or "direct_"
+            + wire_digest([ctx.agent_id, ctx.thread_id, ctx.run_id, ctx.turn_id, ctx.tool_call_id])
+        )
+        if _remote(runner):
+            send = runner.resume if target is not None else runner.call
+        elif target is not None:
+            raise RuntimeError("this service cannot recover a previous invocation")
+        elif type(runner) is LocalRunner:
+            send = runner.call
+        else:
+            return await runner.call(
+                method, params, key=ctx.thread_id, sandbox=ctx.sandbox, call_id=call_id
+            )
+
+        # The receiver applies its own validator once to the original input.
+        # The old wire format sent normalized values, including for legacy resumes.
+        legacy = target is not None and target != ctx.operation_id
+        expected = wire_digest(params) if ctx.invocation_token and not legacy else None
+        return await send(
+            method,
+            params if legacy else deepcopy(self._original),
+            key=ctx.thread_id,
+            sandbox=ctx.sandbox,
+            call_id=call_id,
+            expected_arguments=expected,
+        )
 
 
 class ServiceTool:
@@ -162,6 +201,7 @@ class ServiceTool:
     def __init__(
         self, cls: type, method: str, runner: Runner, max_image_bytes: int = MAX_IMAGE_BYTES
     ) -> None:
+        self.service_class = cls
         self.name = method
         self.runner = runner
         self.max_image_bytes = max_image_bytes
@@ -179,18 +219,19 @@ class ServiceTool:
 
     @property
     def retry_safe(self) -> bool:
-        return type(self.runner) in (RemoteRunner, SandboxRunner)
+        return _remote(self.runner)
 
     @property
     def schema(self) -> ToolSchema:
         return self._schema
 
     async def build(self, params: JSONObject, ctx: CallContext) -> ServiceInvocation:
+        original = deepcopy(params)
         try:
-            validated = self._model.model_validate(params).model_dump(mode="json")
+            validated = self._model.model_validate(deepcopy(params)).model_dump(mode="json")
         except ValidationError as exc:
             raise ValueError(f"Invalid arguments for {self.name}: {exc}") from exc
-        return ServiceInvocation(self, validated, ctx)
+        return ServiceInvocation(self, validated, ctx, original=original)
 
 
 def tools(

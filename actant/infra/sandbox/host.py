@@ -20,6 +20,7 @@ its own code makes (setup, stages, checks) on another, without filtering.
 Protocol (JSON bodies, typed in :mod:`actant.infra.sandbox.protocol`)::
 
     POST /v1/call CallRequest -> CallResponse
+    POST /v1/verified VerifiedCall -> check the admitted values, run and acknowledge
     POST /v1/resume ResumeRequest -> observe a retained call without dispatch
     POST /v1/cancel CancelRequest -> stop that call (its method sees CancelledError)
     POST /v1/shutdown         -> close instances, push, exit
@@ -78,7 +79,9 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 
-from pydantic import BaseModel, ConfigDict, ValidationError, create_model
+from pydantic import BaseModel, ConfigDict, create_model
+
+from actant.infra.json_values import decode_object
 
 from actant.infra.logs import log_to_stderr
 from actant.infra.sandbox.base import Endpoint
@@ -95,6 +98,8 @@ from actant.infra.sandbox.protocol import (
     Route,
     ServiceConfig,
     StorageStatus,
+    VerifiedCall,
+    wire_digest,
 )
 from actant.infra.sandbox.processes import Workers
 
@@ -268,7 +273,13 @@ def current_service() -> str | None:
     return _CALL_SERVICE.get()
 
 
-async def call_method(instance: object, method: str, args: Mapping[str, object]) -> CallResponse:
+async def call_method(
+    instance: object,
+    method: str,
+    args: Mapping[str, object],
+    *,
+    expected_arguments: str | None = None,
+) -> CallResponse:
     """Validate the arguments, run one service method, and encode its result or its exception.
 
     A plain ``def`` runs in a worker thread, so it never stalls other calls. An
@@ -278,6 +289,10 @@ async def call_method(instance: object, method: str, args: Mapping[str, object])
     """
     try:
         params = parameters_model(type(instance), method).model_validate(args)
+        if expected_arguments is not None and expected_arguments != wire_digest(
+            params.model_dump(mode="json")
+        ):
+            return CallResponse(error="validated service arguments changed")
         kwargs = {name: getattr(params, name) for name in type(params).model_fields}
         function = getattr(instance, method)
         if inspect.iscoroutinefunction(function):
@@ -555,7 +570,12 @@ class Host:
             payload = await workers.call(request) if workers is not None else None
             if payload is None:
                 instance = await self.instance(request.service, request.key, request.init)
-                payload = await call_method(instance, request.method, request.args)
+                payload = await call_method(
+                    instance,
+                    request.method,
+                    request.args,
+                    expected_arguments=request.expected_arguments,
+                )
         except Exception as error:  # noqa: BLE001 -- ``open`` failed; report, keep serving
             payload = failure(error)
         finally:
@@ -627,10 +647,25 @@ class Host:
 
     async def route(self, body: bytes) -> tuple[HTTPStatus, CallResponse]:
         try:
-            request = CallRequest.model_validate_json(body)
-        except ValidationError as error:
-            return HTTPStatus.BAD_REQUEST, CallResponse(error=f"bad call request: {error}")
+            request = CallRequest.model_validate(decode_object(body.decode()), strict=True)
+        except (ValueError, RecursionError):
+            return HTTPStatus.BAD_REQUEST, CallResponse(error="bad call request")
         return await self.call(request)
+
+    async def verified(self, body: bytes) -> tuple[HTTPStatus, CallResponse]:
+        try:
+            request = VerifiedCall.model_validate(
+                decode_object(body.decode()), strict=True
+            ).request
+            if request.expected_arguments is None:
+                raise ValueError("missing admitted arguments")
+            identity = request.fingerprint()
+        except (ValueError, RecursionError):
+            return HTTPStatus.BAD_REQUEST, CallResponse(error="bad verified request")
+        status, response = await self.call(request)
+        if status == HTTPStatus.OK:
+            response = response.model_copy(update={"observed": identity})
+        return status, response
 
     async def connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         """HTTP/1.1 with keep-alive: requests on one connection are answered in turn."""
@@ -683,17 +718,21 @@ class Host:
         except (ValueError, asyncio.IncompleteReadError) as error:
             bad = CallResponse(error=f"malformed request: {error}")
             return HTTPStatus.BAD_REQUEST, bad, True
+        if path == Route.VERIFIED:
+            return *(await self.verified(body)), close
         if path == Route.RESUME:
             try:
-                request = ResumeRequest.model_validate_json(body)
-            except ValidationError:
+                request = ResumeRequest.model_validate(decode_object(body.decode()), strict=True)
+            except (ValueError, RecursionError):
                 return HTTPStatus.BAD_REQUEST, CallResponse(error="bad resume request"), close
             return *(await self.resume(request)), close
         if path == Route.CANCEL:
             try:
-                call_id = CancelRequest.model_validate_json(body).call_id
-            except ValidationError as error:
-                bad = CallResponse(error=f"bad cancel request: {error}")
+                call_id = CancelRequest.model_validate(
+                    decode_object(body.decode()), strict=True
+                ).call_id
+            except (ValueError, RecursionError):
+                bad = CallResponse(error="bad cancel request")
                 return HTTPStatus.BAD_REQUEST, bad, close
             return HTTPStatus.OK, await self.cancel(call_id), close
         if path == Route.SHUTDOWN:

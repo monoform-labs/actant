@@ -52,7 +52,7 @@ from actant.tools.admission import (
 from actant.tools.base import MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 from actant.tools.function import FunctionTool, FunctionToolInvocation
-from actant.tools.service import ServiceTool
+from actant.tools.service import ServiceInvocation, ServiceTool
 
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
@@ -214,9 +214,11 @@ class ToolActivities:
                 invocation, FunctionToolInvocation
             ):
                 raise ValueError("missing validated function arguments")
+            if isinstance(tool, ServiceTool) and not isinstance(invocation, ServiceInvocation):
+                raise ValueError("missing validated service arguments")
             key = (
                 invocation.argument_key()
-                if isinstance(invocation, FunctionToolInvocation)
+                if isinstance(invocation, (FunctionToolInvocation, ServiceInvocation))
                 else None
             )
         except Exception:  # noqa: BLE001
@@ -240,8 +242,11 @@ class ToolActivities:
         if await self._preparing(record) is None:
             return AdmitOutcome(record.id, AdmitDecision.DENY), None
         decision = ToolDecision.checked(await _tool_decision(tool, record, invocation, context))
-        if isinstance(invocation, FunctionToolInvocation) and invocation.argument_key() != key:
-            raise ValueError("admission changed the function arguments")
+        if (
+            isinstance(invocation, (FunctionToolInvocation, ServiceInvocation))
+            and invocation.argument_key() != key
+        ):
+            raise ValueError("admission changed the validated arguments")
         grant = Grant(policy, key, ctx.workspace.key if ctx.workspace else None)
         if decision.kind == ToolDecisionKind.EXECUTE:
             return AdmitOutcome(record.id, AdmitDecision.EXECUTE), grant
