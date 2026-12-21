@@ -16,14 +16,15 @@ from temporalio import activity
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
-from actant.runtime.temporal.activities import deliverables, tool_groups
+import actant.runtime.temporal.activities.deliverables as deliverables
+import actant.runtime.temporal.activities.tool_groups as tool_groups
+from actant.infra.json_values import fingerprint
 from actant.runtime.temporal.activities.context import ActivityContext, PreparedCall
 from actant.runtime.tool_grants import (
     Grant,
     contract,
     offered,
     remember_admission,
-    fingerprint,
     workspace_configuration,
 )
 from actant.runtime.temporal.binding import attempt, bound_activity, retried_host

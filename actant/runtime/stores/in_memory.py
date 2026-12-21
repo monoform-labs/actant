@@ -6,10 +6,9 @@ Transaction-scoped overlays keep receipts and projections consistent.
 from __future__ import annotations
 
 import asyncio
-import json
 from collections import ChainMap
-from collections.abc import AsyncIterator, Collection, MutableMapping, Sequence
-from contextlib import AsyncExitStack, asynccontextmanager
+from collections.abc import AsyncIterator, Collection, Iterator, MutableMapping, Sequence
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import count
@@ -20,8 +19,8 @@ from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved
-from actant.runtime.stores.scope import LockOrder, Scope, require_call_owners
-from actant.runtime.session import referenced_call_ids, tool_result_blocks
+from actant.runtime.stores.scope import Identity, LockOrder, Scope, require_call_owners
+from actant.runtime.session import referenced_call_ids, tool_result_content, tool_result_payload
 from actant.runtime.types.threads import (
     AgentRun,
     AgentThread,
@@ -30,6 +29,21 @@ from actant.runtime.types.threads import (
 )
 from actant.infra.sandbox.store import InMemorySandboxStore
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
+
+
+@contextmanager
+def _write(scope: Scope | None) -> Iterator[None]:
+    if scope is not None:
+        scope.check()
+    try:
+        yield
+    except RunIdReserved:
+        # A pre-write reservation refusal is an expected start-run conflict.
+        raise
+    except BaseException:
+        if scope is not None:
+            scope.close()
+        raise
 
 
 class _Writer:
@@ -45,12 +59,15 @@ class _Writer:
         if self._scope is not None:
             self._scope.check()
 
-    def _lock(self, agent_id: str, thread_id: str) -> asyncio.Lock:
-        self._check()
-        if self._locked is not None and self._locked != (agent_id, thread_id):
-            raise ValueError("cannot write another thread inside a thread transaction")
-        self._order.check((agent_id, thread_id))
-        return self._locks.setdefault((agent_id, thread_id), asyncio.Lock())
+    @asynccontextmanager
+    async def _lock(self, agent_id: str, thread_id: str) -> AsyncIterator[None]:
+        key = agent_id, thread_id
+        with _write(self._scope):
+            if self._locked is not None and self._locked != key:
+                raise ValueError("cannot write another thread inside a thread transaction")
+            self._order.check(key)
+            async with self._locks.setdefault(key, asyncio.Lock()):
+                yield
 
 
 class InMemoryThreadStore(_Writer):
@@ -78,8 +95,9 @@ class InMemoryThreadStore(_Writer):
         return replace(self._threads[(agent_id, thread_id)])
 
     async def update(self, thread: AgentThread) -> None:
+        thread = replace(thread)
         async with self._lock(thread.agent_id, thread.id):
-            self._threads[(thread.agent_id, thread.id)] = replace(thread)
+            self._threads[(thread.agent_id, thread.id)] = thread
 
     async def list_children(self, thread_id: str) -> list[AgentThread]:
         self._check()
@@ -160,11 +178,12 @@ class InMemoryRunStore(_Writer):
         return None
 
     async def update(self, run: AgentRun) -> None:
+        run = replace(run)
         async with self._lock(run.agent_id, run.thread_id):
             original = self._runs[run.id]
             if (original.agent_id, original.thread_id) != (run.agent_id, run.thread_id):
                 raise ValueError("run belongs to another thread")
-            self._runs[run.id] = replace(run)
+            self._runs[run.id] = run
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[AgentRun]:
         self._check()
@@ -199,8 +218,9 @@ class InMemoryToolCallStore(_Writer):
             raise ValueError("tool call ID already in use")
 
     async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
+        tc = deepcopy(tc)
         async with self._lock(tc.agent_id, tc.thread_id):
-            return self._insert({tc.id: deepcopy(tc)})
+            return self._insert({tc.id: tc})
 
     def _insert(self, calls: dict[str, ToolCallRecord]) -> bool:
         if any(key in self._records for key in calls) or not self._ids.acquire(calls):
@@ -218,7 +238,10 @@ class InMemoryToolCallStore(_Writer):
         wait_request: JSONObject | None = None,
     ) -> bool:
         self._check()
-        previous = self._records[tc_id]
+        wait_request = deepcopy(wait_request)
+        result = deepcopy(result)
+        with _write(self._scope):
+            previous = self._records[tc_id]
         async with self._lock(previous.agent_id, previous.thread_id):
             tc = self._records[tc_id]
             if tc.status in {
@@ -229,11 +252,11 @@ class InMemoryToolCallStore(_Writer):
                 return False
             tc = replace(tc, status=status)
             if result is not None:
-                tc.result = deepcopy(result)
+                tc.result = result
             if prompt is not None:
                 tc.prompt = prompt
             if wait_request is not None:
-                tc.wait_request = deepcopy(wait_request)
+                tc.wait_request = wait_request
             self._records[tc_id] = tc
             return True
 
@@ -245,12 +268,15 @@ class InMemoryToolCallStore(_Writer):
         result: object,
     ) -> bool:
         self._check()
-        previous = self._records[tc_id]
+        result = deepcopy(result)
+        previous = self._records.get(tc_id)
+        if previous is None:
+            return False
         async with self._lock(previous.agent_id, previous.thread_id):
             tc = self._records[tc_id]
             if tc.status is not ToolCallStatus.WAITING:
                 return False
-            self._records[tc_id] = replace(tc, status=status, result=deepcopy(result))
+            self._records[tc_id] = replace(tc, status=status, result=result)
             return True
 
     async def get(self, tc_id: str) -> ToolCallRecord:
@@ -282,7 +308,7 @@ class InMemoryToolCallStore(_Writer):
 class InMemoryMessageStore(_Writer):
     def __init__(self) -> None:
         super().__init__()
-        self._messages: dict[tuple[str, str], list[Message]] = {}
+        self._messages: MutableMapping[Identity, list[Message]] = {}
         self._ids = count(1)
         self._tool_call_store: "InMemoryToolCallStore | None" = None
         self._turns: MutableMapping[str, str] = {}  # message id -> the turn that stored it
@@ -325,14 +351,14 @@ class InMemoryMessageStore(_Writer):
         message: Message,
         tool_calls: "Sequence[ToolCallRecord]",
     ) -> MessageRecord:
+        message = deepcopy(message)
+        tool_calls = tuple(deepcopy(tc) for tc in tool_calls)
         require_call_owners(agent_id, thread_id, turn_id, tool_calls)
-        calls = {tc.id: deepcopy(tc) for tc in tool_calls}
+        calls = {tc.id: tc for tc in tool_calls}
         async with self._lock(agent_id, thread_id):
-            if len(calls) != len(tool_calls) or (
-                self._tool_call_store is not None and not self._tool_call_store._insert(calls)
-            ):
+            if len(calls) != len(tool_calls):
                 raise ValueError("tool call ID already in use")
-            return self._append_locked(agent_id, thread_id, message, turn_id)
+            return self._append_locked(agent_id, thread_id, message, turn_id, calls=calls)
 
     async def append_tool_result(
         self,
@@ -343,19 +369,19 @@ class InMemoryMessageStore(_Writer):
         name: str,
         result: object,
     ) -> MessageRecord:
+        result = deepcopy(tool_result_payload(result))
         async with self._lock(agent_id, thread_id):
             rows = self._messages.get((agent_id, thread_id), [])
             for message in rows:
                 if message.role == "tool" and message.tool_call_id == tool_call_id:
                     assert message.id is not None
                     return MessageRecord(message.id, agent_id, thread_id, deepcopy(message))
-            blocks = tool_result_blocks(result)
             return self._append_locked(
                 agent_id,
                 thread_id,
                 Message(
                     role="tool",
-                    content=list(blocks) if blocks else _json_text(result),
+                    content=tool_result_content(result),
                     tool_call_id=tool_call_id,
                     name=name,
                     tag=f"tool:{name}",
@@ -415,16 +441,30 @@ class InMemoryMessageStore(_Writer):
     async def _append(
         self, agent_id: str, thread_id: str, message: Message, turn_id: str | None = None
     ) -> MessageRecord:
+        message = deepcopy(message)
         async with self._lock(agent_id, thread_id):
             return self._append_locked(agent_id, thread_id, message, turn_id)
 
     def _append_locked(
-        self, agent_id: str, thread_id: str, message: Message, turn_id: str | None = None
+        self,
+        agent_id: str,
+        thread_id: str,
+        message: Message,
+        turn_id: str | None = None,
+        *,
+        calls: dict[str, ToolCallRecord] | None = None,
     ) -> MessageRecord:
         message.id = f"msg_{next(self._ids)}"
+        # Finish all copies before publishing any part of a direct write.
+        stored = deepcopy(message)
+        if calls:
+            if self._tool_call_store is None:
+                raise RuntimeError("use InMemoryRuntimeStores for atomic call batches")
+            if not self._tool_call_store._insert(calls):
+                raise ValueError("tool call ID already in use")
         if turn_id is not None:
             self._turns[message.id] = turn_id
-        self._messages.setdefault((agent_id, thread_id), []).append(deepcopy(message))
+        self._messages.setdefault((agent_id, thread_id), []).append(stored)
         return MessageRecord(
             id=message.id,
             agent_id=agent_id,
@@ -463,8 +503,8 @@ class _Receipts:
         return deepcopy(self.rows.get((kind, key)))
 
     async def put(self, receipt: Receipt) -> None:
-        self.scope.check()
-        self.rows[receipt.kind, receipt.key] = deepcopy(receipt)
+        with _write(self.scope):
+            self.rows[receipt.kind, receipt.key] = deepcopy(receipt)
 
     async def ordered(self, kind: str, *, state: str | None = None) -> list[Receipt]:
         self.scope.check()
@@ -514,65 +554,83 @@ class InMemoryRuntimeStores:
     async def thread_transactions(
         self, identities: Sequence[tuple[str, str]]
     ) -> AsyncIterator[dict[tuple[str, str], LockedThread]]:
-        group = object()
-        async with AsyncExitStack() as stack:
-            locked = {}
-            for key in sorted(set(identities)):
-                tx = await stack.enter_async_context(self.thread_transaction(*key))
-                locked[key] = replace(tx, group=group)
-            # The overlays below are published synchronously, with no suspension point.
-            yield locked
+        keys = sorted(set(identities))
+        async with self._order.hold(keys), AsyncExitStack() as stack:
+            for key in keys:
+                await stack.enter_async_context(self._locks.setdefault(key, asyncio.Lock()))
+            group = _Group(self)
+            try:
+                yield {key: group.view(key) for key in keys}
+                group.scope.check()
+                group.commit()
+            finally:
+                group.close()
 
     @asynccontextmanager
     async def thread_transaction(
         self, agent_id: str, thread_id: str
     ) -> AsyncIterator[LockedThread]:
         key = (agent_id, thread_id)
-        async with self._order.hold([key]), self._locks.setdefault(key, asyncio.Lock()):
-            # Stage writes until a clean exit. Records are replaced on update
-            # so aborting drops the overlay without changing the originals.
-            tx = InMemoryRuntimeStores()
-            # Discovery includes committed candidates outside this writer's own key.
-            tx.threads._threads = ChainMap({}, self.threads._threads)
-            tx.threads._threads[key] = self.threads._threads.get(
-                key, AgentThread(id=thread_id, agent_id=agent_id)
-            )
-            tx.messages._messages[key] = list(self.messages._messages.get(key, []))
-            tx.messages._ids = self.messages._ids
-            tx.messages._turns = turns = ChainMap({}, self.messages._turns)
-            tx.runs._runs = runs = ChainMap({}, self.runs._runs)
-            tx.tool_calls._records = calls = ChainMap({}, self.tool_calls._records)
-            tx.runs._ids = self.runs._ids.stage()
-            tx.tool_calls._ids = self.tool_calls._ids.stage()
-            receipts = ChainMap({}, self._receipts.get(key, {}))
-            scope = Scope()
-            for writer in (tx.threads, tx.runs, tx.messages, tx.tool_calls):
-                writer._scope = scope
-                writer._locked = key
-            try:
-                yield LockedThread(
-                    agent_id,
-                    thread_id,
-                    tx.threads,
-                    tx.runs,
-                    tx.messages,
-                    tx.tool_calls,
-                    _Receipts(receipts, scope),
-                )
-            finally:
-                scope.close()
-                tx.runs._ids.release()
-                tx.tool_calls._ids.release()
-            self._receipts.setdefault(key, {}).update(receipts.maps[0])
-            self.threads._threads[key] = tx.threads._threads[key]
-            self.messages._messages[key] = tx.messages._messages[key]
-            self.messages._turns.update(turns.maps[0])
-            self.runs._runs.update(runs.maps[0])
-            self.tool_calls._records.update(calls.maps[0])
+        async with self.thread_transactions([key]) as locked:
+            yield locked[key]
 
 
-def _json_text(value: object) -> str:
-    try:
-        return json.dumps(value)
-    except (TypeError, ValueError):
-        return json.dumps({"result": str(value)})
+class _Group:
+    """One private set of changes, with a distinct write authority per locked key."""
+
+    def __init__(self, stores: InMemoryRuntimeStores) -> None:
+        self.stores = stores
+        self.scope = Scope()
+        self.identity = object()
+        self.threads = ChainMap[Identity, AgentThread]({}, stores.threads._threads)
+        self.messages = ChainMap[Identity, list[Message]]({}, stores.messages._messages)
+        self.turns = ChainMap[str, str]({}, stores.messages._turns)
+        self.runs = ChainMap[str, AgentRun]({}, stores.runs._runs)
+        self.calls = ChainMap[str, ToolCallRecord]({}, stores.tool_calls._records)
+        self.receipts: dict[Identity, ChainMap[tuple[str, str], Receipt]] = {}
+        self.run_ids = stores.runs._ids.stage()
+        self.call_ids = stores.tool_calls._ids.stage()
+
+    def view(self, key: Identity) -> LockedThread:
+        agent, thread = key
+        self.threads[key] = self.threads.get(key, AgentThread(id=thread, agent_id=agent))
+        self.messages[key] = list(self.messages.get(key, []))
+        self.receipts[key] = ChainMap({}, self.stores._receipts.get(key, {}))
+        threads = InMemoryThreadStore()
+        runs = InMemoryRunStore()
+        messages = InMemoryMessageStore()
+        calls = InMemoryToolCallStore()
+        for writer in (threads, runs, messages, calls):
+            writer._scope = self.scope
+            writer._locked = key
+        threads._threads = self.threads
+        runs._runs, runs._ids = self.runs, self.run_ids
+        calls._records, calls._ids = self.calls, self.call_ids
+        messages._messages, messages._turns = self.messages, self.turns
+        messages._ids = self.stores.messages._ids
+        messages._tool_call_store = calls
+        return LockedThread(
+            agent,
+            thread,
+            threads,
+            runs,
+            messages,
+            calls,
+            _Receipts(self.receipts[key], self.scope),
+            self.identity,
+        )
+
+    def commit(self) -> None:
+        # No suspension or callback between publishing the individual projections.
+        self.stores.threads._threads.update(self.threads.maps[0])
+        self.stores.messages._messages.update(self.messages.maps[0])
+        self.stores.messages._turns.update(self.turns.maps[0])
+        self.stores.runs._runs.update(self.runs.maps[0])
+        self.stores.tool_calls._records.update(self.calls.maps[0])
+        for key, rows in self.receipts.items():
+            self.stores._receipts.setdefault(key, {}).update(rows.maps[0])
+
+    def close(self) -> None:
+        self.scope.close()
+        self.run_ids.release()
+        self.call_ids.release()

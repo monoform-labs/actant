@@ -13,6 +13,7 @@ from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
+from actant.infra.sessions import store_session
 from actant.infra.sandbox.base import SandboxSpec
 from actant.infra.sandbox.store import SandboxRecord, stored_spec, spec_to_json, spec_key
 
@@ -50,7 +51,7 @@ class SQLAlchemySandboxStore:
         self.session_factory = session_factory
 
     async def get(self, sandbox_id: str) -> SandboxRecord | None:
-        async with self.session_factory() as session:
+        async with store_session(self.session_factory) as session:
             return _sandbox_record(await session.get(ActantSandboxModel, sandbox_id))
 
     async def exchange(self, expected: SandboxRecord | None, new: SandboxRecord) -> bool:
@@ -64,7 +65,7 @@ class SQLAlchemySandboxStore:
             lease_id=new.lease_id,
             transition=new.transition,
         )
-        async with self.session_factory.begin() as session:
+        async with store_session(self.session_factory, write=True) as session:
             if expected is None:
                 statement = (
                     insert(model)
@@ -81,7 +82,7 @@ class SQLAlchemySandboxStore:
 
     async def forget_if(self, expected: SandboxRecord) -> bool:
         model = ActantSandboxModel
-        async with self.session_factory.begin() as session:
+        async with store_session(self.session_factory, write=True) as session:
             return (
                 await session.scalar(
                     delete(model)

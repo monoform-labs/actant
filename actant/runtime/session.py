@@ -164,6 +164,11 @@ def _flush_assistant(
     tool_results.clear()
 
 
+def tool_result_payload(result: object) -> dict[str, object]:
+    """Match the object envelope in existing SQL tool-result parts."""
+    return result if isinstance(result, dict) else {"value": result}
+
+
 def tool_result_blocks(result: object) -> list[Block] | None:
     """The blocks under a tool result's ``content_blocks`` key (:meth:`ToolResult.to_dict`),
     validated; ``None`` when it has none."""

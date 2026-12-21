@@ -10,7 +10,7 @@ from actant.runtime.effects import EffectState, lookup
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.session import referenced_call_ids
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
-from actant.runtime.temporal.activities.decisions import fingerprint
+from actant.infra.json_values import fingerprint
 from actant.runtime.temporal.types import RunTurnInput
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 

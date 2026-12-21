@@ -6,7 +6,7 @@ from test_workflow_thread import _tool_call
 from worker_fixtures import context
 
 from actant.llm.providers.fake import FakeLLM, FakeResponse
-from actant.runtime.temporal.activities.decisions import fingerprint
+from actant.infra.json_values import fingerprint
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.types import (
     CompactionConfig,

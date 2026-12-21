@@ -2,18 +2,19 @@
 
 from __future__ import annotations
 
-from asyncio import CancelledError
-from collections.abc import AsyncIterator
+from asyncio import CancelledError, current_task
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from sqlalchemy import func, select
+from sqlalchemy import Executable, func, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
-from actant.runtime.stores.scope import LockOrder, Scope
+from actant.infra.sessions import store_session
+from actant.runtime.stores.scope import Identity, LockOrder, Scope
 from actant.runtime.stores.postgres.models import (
     ActantRunModel,
     ActantThreadModel,
@@ -22,11 +23,48 @@ from actant.runtime.stores.postgres.models import (
 from actant.runtime.types.threads import ThreadStatus
 
 
+class ProjectionOrder(LockOrder):
+    """Thread lock order alone cannot prevent waiting on our own unique inserts."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._pending: dict[object, dict[AsyncSession, set[tuple[str, str]]]] = {}
+
+    @asynccontextmanager
+    async def group(self, session: AsyncSession, keys: Sequence[Identity]) -> AsyncIterator[None]:
+        async with self.hold(keys, single_writer=session.get_bind().dialect.name == "sqlite"):
+            task = current_task()
+            groups = self._pending.setdefault(task, {})
+            groups[session] = set()
+            try:
+                yield
+            finally:
+                del groups[session]
+                if not groups:
+                    del self._pending[task]
+
+    async def insert(
+        self, session: AsyncSession, kind: str, key: str, statement: Executable
+    ) -> bool:
+        groups = self._pending.get(current_task(), {})
+        for owner, ids in groups.items():
+            if session is not owner and (kind, key) in ids:
+                raise RuntimeError(
+                    "nested unique insert would wait for itself, use thread_transactions"
+                )
+        if await session.scalar(statement) is None:
+            return False
+        if session in groups:
+            groups[session].add((kind, key))
+        return True
+
+
 @dataclass(frozen=True)
 class BoundView:
     session: AsyncSession
     key: tuple[str, str]
     scope: Scope
+    order: ProjectionOrder
 
     @asynccontextmanager
     async def use(self, *, write: bool = False) -> AsyncIterator[AsyncSession]:
@@ -49,31 +87,27 @@ class ProjectionStore:
         session_factory: async_sessionmaker[AsyncSession],
         *,
         view: BoundView | None = None,
-        order: LockOrder | None = None,
+        order: ProjectionOrder | None = None,
     ) -> None:
         self.session_factory = session_factory
         self._view = view
-        self._order = order
+        self._order = view.order if view is not None else order or ProjectionOrder()
 
     @asynccontextmanager
     async def _session(self, *, write: bool = False) -> AsyncIterator[AsyncSession]:
         if self._view is not None:
             async with self._view.use(write=write) as session:
                 yield session
-        elif write:
-            async with self.session_factory.begin() as session:
-                yield session
         else:
-            async with self.session_factory() as session:
+            async with store_session(self.session_factory, write=write) as session:
                 yield session
 
     async def _lock_thread(self, session: AsyncSession, agent_id: str, thread_id: str) -> None:
         if self._view is None:
-            if self._order:
-                self._order.check(
-                    (agent_id, thread_id),
-                    single_writer=session.get_bind().dialect.name == "sqlite",
-                )
+            self._order.check(
+                (agent_id, thread_id),
+                single_writer=session.get_bind().dialect.name == "sqlite",
+            )
             await lock_thread(session, agent_id, thread_id)
         elif session is not self._view.session or self._view.key != (agent_id, thread_id):
             raise ValueError("cannot write another thread inside a thread transaction")

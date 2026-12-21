@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
+from copy import deepcopy
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
@@ -13,15 +15,21 @@ from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
+from actant.infra.sessions import store_session
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
 from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.stores.scope import LockOrder, Scope, require_call_owners
-from actant.runtime.stores.postgres.bound import BoundView, ProjectionStore, lock_thread
-from actant.runtime.session import message_to_parts, tool_result_content
+from actant.runtime.stores.scope import Scope, require_call_owners
+from actant.runtime.stores.postgres.bound import (
+    BoundView,
+    ProjectionOrder,
+    ProjectionStore,
+    lock_thread,
+)
+from actant.runtime.session import message_to_parts, tool_result_content, tool_result_payload
 from actant.runtime.stores.postgres.conversion import (
     message_from_header,
     message_part_row,
@@ -68,6 +76,7 @@ class SQLAlchemyThreadStore(ProjectionStore):
             return thread_from_row(thread)
 
     async def update(self, thread: AgentThread) -> None:
+        thread = replace(thread)
         async with self._session(write=True) as session:
             await self._lock_thread(session, thread.agent_id, thread.id)
             model = await _get_thread(session, thread.agent_id, thread.id)
@@ -120,7 +129,10 @@ class SQLAlchemyRunStore(ProjectionStore):
         )
         async with self._session(write=True) as session:
             await self._lock_thread(session, agent_id, thread_id)
-            await session.execute(
+            await self._order.insert(
+                session,
+                "run",
+                run_id,
                 insert(ActantRunModel)
                 .values(
                     # Positions order retained rows. Generations remain the durable owner.
@@ -137,15 +149,22 @@ class SQLAlchemyRunStore(ProjectionStore):
                     max_turns=run.max_turns,
                 )
                 .on_conflict_do_nothing(index_elements=[ActantRunModel.run_id])
+                .returning(ActantRunModel.run_id),
             )
-        return await self.get(run_id)
+            # A finalizer may be waiting on this lock. Read the winning row
+            # before releasing it, including on an idempotent retry.
+            return await self._read(session, run_id)
 
     async def get(self, run_id: str) -> AgentRun:
         async with self._session() as session:
-            run = await session.get(ActantRunModel, run_id)
-            if run is None:
-                raise KeyError(run_id)
-            return run_from_row(run)
+            return await self._read(session, run_id)
+
+    @staticmethod
+    async def _read(session: AsyncSession, run_id: str) -> AgentRun:
+        run = await session.get(ActantRunModel, run_id)
+        if run is None:
+            raise KeyError(run_id)
+        return run_from_row(run)
 
     async def latest_id(self, agent_id: str, thread_id: str) -> str | None:
         async with self._session() as session:
@@ -157,6 +176,7 @@ class SQLAlchemyRunStore(ProjectionStore):
             )
 
     async def update(self, run: AgentRun) -> None:
+        run = replace(run)
         async with self._session(write=True) as session:
             await self._lock_thread(session, run.agent_id, run.thread_id)
             model = await session.get(ActantRunModel, run.id)
@@ -330,6 +350,7 @@ class SQLAlchemyMessageStore(ProjectionStore):
         name: str,
         result: object,
     ) -> MessageRecord:
+        result = deepcopy(tool_result_payload(result))
         # The lookup and insert share the same lock as cancellation repair.
         async with self._session(write=True) as session:
             await self._lock_thread(session, agent_id, thread_id)
@@ -363,17 +384,15 @@ class SQLAlchemyMessageStore(ProjectionStore):
                 )
             )
             session.add(tool_result_part_row(message_id, tool_call_id, name, result))
-        return MessageRecord(
-            message_id,
-            agent_id,
-            thread_id,
-            Message(
+            message = Message(
                 role="tool",
+                id=message_id,
+                tag=f"tool:{name}",
                 content=tool_result_content(result),
                 tool_call_id=tool_call_id,
                 name=name,
-            ),
-        )
+            )
+        return MessageRecord(message_id, agent_id, thread_id, message)
 
     async def referenced_calls(
         self, agent_id: str, thread_id: str, candidates: set[str]
@@ -464,8 +483,11 @@ class SQLAlchemyMessageStore(ProjectionStore):
         message: Message,
         tool_calls: Sequence[ToolCallRecord] = (),
     ) -> MessageRecord:
+        message = deepcopy(message)
+        tool_calls = tuple(deepcopy(tc) for tc in tool_calls)
         require_call_owners(agent_id, thread_id, turn_id, tool_calls)
         message_id = new_id("msg")
+        message.id = message_id
         parts = message_to_parts(message)
         async with self._session(write=True) as session:
             await self._lock_thread(session, agent_id, thread_id)
@@ -488,12 +510,12 @@ class SQLAlchemyMessageStore(ProjectionStore):
             for index, part in enumerate(parts):
                 session.add(message_part_row(message_id, index, part))
             for tc in sorted(tool_calls, key=lambda call: call.id):
-                if not await _insert_call(session, tc):
+                if not await _insert_call(self._order, session, tc):
                     raise ValueError("tool call ID already in use")
         return MessageRecord(message_id, agent_id, thread_id, message)
 
 
-async def _insert_call(session: AsyncSession, tc: ToolCallRecord) -> bool:
+async def _insert_call(order: ProjectionOrder, session: AsyncSession, tc: ToolCallRecord) -> bool:
     model = ActantToolCallModel
     statement = (
         insert(model)
@@ -515,7 +537,7 @@ async def _insert_call(session: AsyncSession, tc: ToolCallRecord) -> bool:
         .on_conflict_do_nothing(index_elements=[model.tool_call_id])
         .returning(model.tool_call_id)
     )
-    return await session.scalar(statement) is not None
+    return await order.insert(session, "tool", tc.id, statement)
 
 
 class SQLAlchemyToolCallStore(ProjectionStore):
@@ -524,9 +546,10 @@ class SQLAlchemyToolCallStore(ProjectionStore):
             raise ValueError("tool call ID already in use")
 
     async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
+        tc = deepcopy(tc)
         async with self._session(write=True) as session:
             await self._lock_thread(session, tc.agent_id, tc.thread_id)
-            return await _insert_call(session, tc)
+            return await _insert_call(self._order, session, tc)
 
     async def update_status(
         self,
@@ -539,11 +562,11 @@ class SQLAlchemyToolCallStore(ProjectionStore):
     ) -> bool:
         values: dict[str, object] = {"status": status.value, "updated_at": datetime.now(UTC)}
         if result is not None:
-            values["result"] = result
+            values["result"] = deepcopy(result)
         if prompt is not None:
             values["prompt"] = prompt
         if wait_request is not None:
-            values["wait_request"] = wait_request
+            values["wait_request"] = deepcopy(wait_request)
         async with self._session(write=True) as session:
             owner = await self._lock_record(session, ActantToolCallModel, tc_id)
             if owner is None:
@@ -580,6 +603,7 @@ class SQLAlchemyToolCallStore(ProjectionStore):
         *,
         result: object,
     ) -> bool:
+        result = deepcopy(result)
         async with self._session(write=True) as session:
             owner = await self._lock_record(session, ActantToolCallModel, tc_id)
             if owner is None:
@@ -667,6 +691,7 @@ class _Receipts:
 
     async def put(self, receipt: Receipt) -> None:
         async with self._view.use(write=True) as session:
+            receipt = deepcopy(receipt)
             fields = dict(
                 position=receipt.position,
                 state=receipt.state,
@@ -708,7 +733,7 @@ def _read_receipt(row: ActantReceiptModel) -> Receipt:
 class SQLAlchemyRuntimeStores:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self.sandboxes = SQLAlchemySandboxStore(session_factory)
-        self._order = LockOrder()
+        self._order = ProjectionOrder()
         self.threads = SQLAlchemyThreadStore(session_factory, order=self._order)
         self.runs = SQLAlchemyRunStore(session_factory, order=self._order)
         self.messages = SQLAlchemyMessageStore(session_factory, order=self._order)
@@ -716,7 +741,7 @@ class SQLAlchemyRuntimeStores:
 
     async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
         m = ActantReceiptModel
-        async with self.threads.session_factory() as session:
+        async with store_session(self.threads.session_factory) as session:
             rows = await session.execute(
                 select(m.agent_id, m.thread_id, m.key)
                 .where(m.kind == kind, m.scope == scope, m.ready_at <= before)
@@ -739,8 +764,8 @@ class SQLAlchemyRuntimeStores:
     ) -> AsyncIterator[dict[tuple[str, str], LockedThread]]:
         keys = sorted(set(identities))
         async with (
-            self.threads.session_factory.begin() as session,
-            self._order.hold(keys, single_writer=session.get_bind().dialect.name == "sqlite"),
+            store_session(self.threads.session_factory, write=True) as session,
+            self._order.group(session, keys),
         ):
             group = object()
             locked = {}
@@ -752,7 +777,7 @@ class SQLAlchemyRuntimeStores:
             factory = self.threads.session_factory
             for agent_id, thread_id in keys:
                 await lock_thread(session, agent_id, thread_id)
-                view = BoundView(session, (agent_id, thread_id), scope)
+                view = BoundView(session, (agent_id, thread_id), scope, self._order)
                 locked[view.key] = LockedThread(
                     agent_id,
                     thread_id,

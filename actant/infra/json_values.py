@@ -2,6 +2,12 @@
 
 import json
 import math
+from hashlib import sha256
+
+
+def fingerprint(value: object) -> str:
+    """Preserve the exact serialization used by existing decision receipts."""
+    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:

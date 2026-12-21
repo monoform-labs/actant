@@ -78,13 +78,10 @@ async def test_borrowing_a_connection_or_holding_another_lock_does_not_extend_th
     assert [m.content for m in await stores.messages.list_for_thread("a", "t")] == ["inside"]
 
 
-async def test_sql_projection_write_error_aborts_all_views_even_when_handled(stores):
+async def test_projection_write_error_aborts_all_views_even_when_handled(stores):
     from actant.llm.messages import Message
-    from actant.runtime.stores import SQLAlchemyRuntimeStores
     from actant.tools.calls import ToolCallRecord
 
-    if not isinstance(stores, SQLAlchemyRuntimeStores):
-        return
     a, b = ("a", "first"), ("a", "second")
     call = ToolCallRecord("taken", "g", "r", *b, "turn", 1, "task", {})
     await stores.tool_calls.save(call)
@@ -101,3 +98,32 @@ async def test_sql_projection_write_error_aborts_all_views_even_when_handled(sto
     assert not await stores.messages.list_for_thread(*b)
     async with stores.thread_transaction(*a) as fresh:
         assert await fresh.receipts.get("test", "late") is None
+
+
+async def test_missing_waiter_is_a_clean_loss_of_the_decision(stores):
+    from actant.tools.calls import ToolCallStatus
+
+    async with stores.thread_transaction("a", "t") as tx:
+        assert not await tx.tool_calls.finish_waiting("missing", ToolCallStatus.FAILED, result={})
+        await tx.messages.append_user("a", "t", "still valid")
+    assert len(await stores.messages.list_for_thread("a", "t")) == 1
+
+
+@pytest.mark.parametrize("failure", ["lookup", "receipt"])
+async def test_handled_indirect_write_errors_cannot_commit_a_previous_append(stores, failure):
+    from actant.tools.calls import ToolCallStatus
+
+    class FailsSnapshot:
+        def __deepcopy__(self, memo):
+            raise ValueError("unavailable")
+
+    with pytest.raises(RuntimeError, match="transaction"):
+        async with stores.thread_transaction("a", "t") as tx:
+            await tx.messages.append_user("a", "t", "uncommitted")
+            if failure == "lookup":
+                with pytest.raises(KeyError):
+                    await tx.tool_calls.update_status("unknown", ToolCallStatus.FAILED)
+            else:
+                with pytest.raises(ValueError, match="unavailable"):
+                    await tx.receipts.put(Receipt("type", "id", {"field": FailsSnapshot()}))
+    assert not await stores.messages.list_for_thread("a", "t")

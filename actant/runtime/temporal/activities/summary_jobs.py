@@ -8,7 +8,7 @@ from temporalio.exceptions import ApplicationError
 from actant.runtime.compaction import ModelView, pending_start
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.temporal.activities.decisions import fingerprint
+from actant.infra.json_values import fingerprint
 from actant.runtime.temporal.generations import generation
 from actant.runtime.temporal.types import (
     CompactContextInput,

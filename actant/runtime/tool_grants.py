@@ -1,11 +1,10 @@
 """The winning turn and admission are independent of the mutable call projection."""
 
 from dataclasses import asdict, dataclass, replace
-from hashlib import sha256
-import json
 
 from pydantic import TypeAdapter
 
+from actant.infra.json_values import fingerprint
 from actant.agents import AgentDefinition
 from actant.infra.sandbox.store import spec_to_json
 from actant.llm.arguments import parse_arguments
@@ -19,10 +18,6 @@ from actant.tools.task import TaskTool
 from actant.tools.service import ServiceTool
 
 _RESULT = TypeAdapter(TurnResult)
-
-
-def fingerprint(value: object) -> str:
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 def _handler(handler: object) -> tuple[str, str] | None:

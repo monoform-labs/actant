@@ -63,7 +63,6 @@ from actant.runtime.temporal.activities.decisions import (
     ContextChanged,
     decide,
     decision,
-    fingerprint,
     preparing,
     previous_group_settled,
     require_revision,
@@ -89,6 +88,7 @@ from actant.runtime.temporal.types import (
 )
 from actant.runtime.types.context import TurnContext
 from actant.runtime.types.threads import AgentRun, AgentThread, RunStatus, ThreadStatus
+from actant.infra.json_values import fingerprint
 from actant.runtime.tool_grants import contract
 from actant.tools.base import Tool, ToolSchema
 from actant.tools.calls import ToolCallRecord

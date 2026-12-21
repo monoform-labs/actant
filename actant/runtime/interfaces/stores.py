@@ -133,7 +133,11 @@ class MessageStore(Protocol):
         name: str,
         result: object,
     ) -> MessageRecord:
-        """Publish one result per (agent, thread, call), even across concurrent retries."""
+        """Publish one JSON result per (agent, thread, call), including retries.
+
+        A JSON object is stored as supplied. A scalar or list is stored under
+        the key ``value`` as in existing transcripts.
+        """
         ...
 
     async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:

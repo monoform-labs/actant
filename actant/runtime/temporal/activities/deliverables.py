@@ -7,8 +7,9 @@ import mimetypes
 from actant.agents import AgentDefinition
 from actant.infra.sandbox.base import ArtifactRef
 from actant.infra.sandbox.store import snapshot as snapshot_spec
-from actant.runtime.tool_grants import fingerprint, workspace_configuration
-from actant.runtime import effects
+from actant.infra.json_values import fingerprint
+from actant.runtime.tool_grants import workspace_configuration
+import actant.runtime.effects as effects
 from actant.runtime.temporal.activities.context import ActivityContext, PreparedCall
 from actant.runtime.tool_results import snapshot
 from actant.tools.base import MetadataKey, ToolResult
