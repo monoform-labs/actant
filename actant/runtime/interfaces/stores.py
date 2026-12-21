@@ -7,6 +7,7 @@ written from inside activities and read by application code.
 
 from __future__ import annotations
 
+from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 from actant.infra.blocks import Block, CompactionBlock
@@ -164,7 +165,9 @@ class ToolCallStore(Protocol):
     async def get_open_for_thread(self, agent_id: str, thread_id: str) -> list[ToolCallRecord]: ...
 
 
-class RuntimeStores(Protocol):
+class ThreadProjections(Protocol):
+    """The projections that change together at a run boundary."""
+
     @property
     def threads(self) -> ThreadStore: ...
 
@@ -176,6 +179,18 @@ class RuntimeStores(Protocol):
 
     @property
     def tool_calls(self) -> ToolCallStore: ...
+
+
+class RuntimeStores(ThreadProjections, Protocol):
+    def thread_transaction(
+        self, agent_id: str, thread_id: str
+    ) -> AbstractAsyncContextManager[ThreadProjections]:
+        """Serialize this thread's writers and commit their projections together.
+
+        The thread exists when the block starts. Use only the yielded stores
+        inside it. Never hold the transaction across a model, tool or callback.
+        """
+        ...
 
     @property
     def sandboxes(self) -> SandboxStore:

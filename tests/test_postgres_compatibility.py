@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import json
-import os
 import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
@@ -16,9 +15,9 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
+from runtime_fixtures import postgres_stores
 from sqlalchemy import text
-from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine
 
 from actant.infra.assets import AssetReference
 from actant.cli import invalid_block_rows
@@ -32,7 +31,7 @@ from actant.infra.blocks import (
 )
 from actant.tools.base import ToolResult
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
-from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
+from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores
 from actant.runtime.types.threads import RunStatus
 from actant.infra.sandbox import SandboxSpec
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -45,23 +44,8 @@ def postgres_schema() -> str:
 
 @pytest.fixture
 async def stores(postgres_schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
-    raw = os.environ.get("ACTANT_TEST_POSTGRES_URL")
-    if not raw:
-        pytest.skip("requires disposable ACTANT_TEST_POSTGRES_URL")
-    url = make_url(raw)
-    if url.host not in {"localhost", "127.0.0.1"} or url.database != "actant_core_test":
-        raise ValueError("test requires local actant_core_test database")
-    schema = postgres_schema
-    engine = create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
-    try:
-        async with engine.begin() as connection:
-            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
-            await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all)
-        yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
-    finally:
-        async with engine.begin() as connection:
-            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-        await engine.dispose()
+    async with postgres_stores(postgres_schema) as backend:
+        yield backend
 
 
 async def test_typed_blocks_usage_and_tool_results_round_trip(

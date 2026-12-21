@@ -1,7 +1,14 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
+from uuid import uuid4
+
+import pytest
+
+from actant.runtime.stores import InMemoryRuntimeStores, RuntimeStores
+from runtime_fixtures import postgres_stores
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
@@ -13,3 +20,13 @@ if str(SRC) not in sys.path:
 INFRA_TESTS = Path(__file__).resolve().parent / "infra"
 if str(INFRA_TESTS) not in sys.path:
     sys.path.insert(0, str(INFRA_TESTS))
+
+
+@pytest.fixture(params=["memory", "postgres"])
+async def runtime_stores(request: pytest.FixtureRequest) -> AsyncIterator[RuntimeStores]:
+    """Run the same lifecycle checks against both built-in stores."""
+    if request.param == "memory":
+        yield InMemoryRuntimeStores()
+    else:
+        async with postgres_stores("test_" + uuid4().hex) as stores:
+            yield stores

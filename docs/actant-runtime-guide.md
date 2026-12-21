@@ -148,6 +148,26 @@ In-memory stores are suitable for tests and local examples. Use the included
 SQLAlchemy Postgres stores, or implement the store protocols, when projections
 must survive process restarts.
 
+### Atomic projection writes
+
+Use `async with stores.thread_transaction(agent_id, thread_id) as tx` to read
+and update one thread. Use only `tx.threads`, `tx.runs`, `tx.messages` and
+`tx.tool_calls` inside the block. The thread exists on entry. A clean exit
+commits the writes together. Exceptions, including task cancellation, roll
+them back. Do model calls, tools, notifications and other remote work outside
+the block. Read fresh state inside the block before changing it.
+
+The PostgreSQL implementation needs `READ COMMITTED` so a writer that waited
+on the thread row sees the previous writer's changes. A thread transaction
+or transcript append with a different isolation level raises `ValueError`.
+Disable driver autocommit and use the default isolation on a dedicated runtime session factory.
+SQLite adapters serialize writes across a database file.
+
+Custom `RuntimeStores` implementations need the same transaction boundary
+and consistent message order. Direct transcript appends must wait for
+pending writes on the same agent and thread. Upgrade writers that share
+threads together. The built-in stores need no schema migration for this.
+
 ## Migrating the schema
 
 Actant owns the five tables its SQLAlchemy stores read and write, so it ships

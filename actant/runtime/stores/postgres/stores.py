@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Sequence
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import literal, or_, select, tuple_, update
+from sqlalchemy import func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
-from sqlalchemy.engine import CursorResult
+from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import selectinload
 
@@ -215,44 +216,7 @@ class SQLAlchemyMessageStore:
         message: Message,
         tool_calls: Sequence[ToolCallRecord],
     ) -> MessageRecord:
-        message_id = new_id("msg")
-        parts = message_to_parts(message)
-        async with self.session_factory() as session:
-            async with session.begin():
-                session.add(
-                    ActantMessageModel(
-                        message_id=message_id,
-                        agent_id=agent_id,
-                        thread_id=thread_id,
-                        turn_id=turn_id,
-                        role=message.role,
-                        input_tokens=message.input_tokens,
-                        output_tokens=message.output_tokens,
-                        cache_read_tokens=message.cache_read_tokens,
-                        cache_write_tokens=message.cache_write_tokens,
-                    )
-                )
-                for index, part in enumerate(parts):
-                    session.add(message_part_row(message_id, index, part))
-                for tc in tool_calls:
-                    session.add(
-                        ActantToolCallModel(
-                            tool_call_id=tc.id,
-                            group_id=tc.group_id,
-                            run_id=tc.run_id,
-                            agent_id=tc.agent_id,
-                            thread_id=tc.thread_id,
-                            turn_id=tc.turn_id,
-                            turn_index=tc.turn_index,
-                            name=tc.name,
-                            args=tc.args,
-                            status=tc.status.value,
-                            prompt=tc.prompt,
-                            wait_request=tc.wait_request,
-                            result=tc.result,
-                        )
-                    )
-        return MessageRecord(message_id, agent_id, thread_id, message)
+        return await self._append(agent_id, thread_id, turn_id, message, tool_calls)
 
     async def append_tool_result(
         self,
@@ -310,6 +274,7 @@ class SQLAlchemyMessageStore:
         message_id = new_id("msg")
         async with self.session_factory() as session:
             async with session.begin():
+                await _lock_thread(session, agent_id, thread_id)
                 session.add(
                     ActantMessageModel(
                         message_id=message_id,
@@ -396,12 +361,18 @@ class SQLAlchemyMessageStore:
             return [message_from_header(row) for row in rows]
 
     async def _append(
-        self, agent_id: str, thread_id: str, turn_id: str | None, message: Message
+        self,
+        agent_id: str,
+        thread_id: str,
+        turn_id: str | None,
+        message: Message,
+        tool_calls: Sequence[ToolCallRecord] = (),
     ) -> MessageRecord:
         message_id = new_id("msg")
         parts = message_to_parts(message)
         async with self.session_factory() as session:
             async with session.begin():
+                await _lock_thread(session, agent_id, thread_id)
                 session.add(
                     ActantMessageModel(
                         message_id=message_id,
@@ -419,6 +390,24 @@ class SQLAlchemyMessageStore:
                 )
                 for index, part in enumerate(parts):
                     session.add(message_part_row(message_id, index, part))
+                for tc in tool_calls:
+                    session.add(
+                        ActantToolCallModel(
+                            tool_call_id=tc.id,
+                            group_id=tc.group_id,
+                            run_id=tc.run_id,
+                            agent_id=tc.agent_id,
+                            thread_id=tc.thread_id,
+                            turn_id=tc.turn_id,
+                            turn_index=tc.turn_index,
+                            name=tc.name,
+                            args=tc.args,
+                            status=tc.status.value,
+                            prompt=tc.prompt,
+                            wait_request=tc.wait_request,
+                            result=tc.result,
+                        )
+                    )
         return MessageRecord(message_id, agent_id, thread_id, message)
 
 
@@ -570,6 +559,71 @@ class SQLAlchemyRuntimeStores:
         self.messages = SQLAlchemyMessageStore(session_factory)
         self.tool_calls = SQLAlchemyToolCallStore(session_factory)
 
+    @asynccontextmanager
+    async def thread_transaction(
+        self, agent_id: str, thread_id: str
+    ) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+        async with self.threads.session_factory.begin() as session:
+            await _lock_thread(session, agent_id, thread_id)
+            # Store methods open their own sessions. Bound to this connection
+            # their commits flush writes but only the outer transaction commits.
+            yield SQLAlchemyRuntimeStores(
+                async_sessionmaker(
+                    await session.connection(),
+                    expire_on_commit=False,
+                    join_transaction_mode="rollback_only",
+                    info={"actant_locked_thread": (agent_id, thread_id)},
+                )
+            )
+
+
+def _require_transaction(connection: Connection) -> None:
+    # Server isolation describes a single statement even when the driver
+    # commits each statement. Inspect the checked-out connection, including
+    # caller-supplied binds and engine defaults, before the first write.
+    driver = connection.connection.dbapi_connection
+    if connection.dialect.name == "sqlite":
+        autocommit = getattr(driver, "isolation_level", None) is None
+    else:
+        autocommit = getattr(driver, "autocommit", None) is not False
+    if autocommit:
+        raise ValueError(
+            "Actant projection writes require a transactional driver without AUTOCOMMIT"
+        )
+
+
+async def _lock_thread(session: AsyncSession, agent_id: str, thread_id: str) -> None:
+    """Serialize appends with the snapshot a compaction or turn is about to publish."""
+    locked = session.info.get("actant_locked_thread")
+    if locked is not None:
+        if locked != (agent_id, thread_id):
+            raise ValueError("cannot write another thread inside a thread transaction")
+        return
+    await (await session.connection()).run_sync(_require_transaction)
+    create = (
+        insert(ActantThreadModel)
+        .values(agent_id=agent_id, thread_id=thread_id, status=ThreadStatus.IDLE.value)
+        .on_conflict_do_nothing()
+    )
+    if session.get_bind().dialect.name == "sqlite":
+        # SQLite ignores FOR UPDATE. Start the write before assigning message timestamps.
+        await session.execute(create)
+        return
+    # A repeatable snapshot taken before waiting for this lock would still miss
+    # the other writer's message. Check the actual transaction, including outer binds.
+    lock = (
+        select(func.current_setting("transaction_isolation"))
+        .select_from(ActantThreadModel)
+        .where(ActantThreadModel.agent_id == agent_id, ActantThreadModel.thread_id == thread_id)
+        .with_for_update()
+    )
+    isolation = await session.scalar(lock)
+    if isolation is None:
+        await session.execute(create)
+        isolation = await session.scalar(lock)
+    if isolation != "read committed":
+        raise ValueError("Actant projection writes require PostgreSQL READ COMMITTED")
+
 
 async def _get_thread(
     session: AsyncSession, agent_id: str, thread_id: str
@@ -586,14 +640,9 @@ async def _get_or_create_thread(
     thread = await _get_thread(session, agent_id, thread_id)
     if thread is not None:
         return thread
-    thread = ActantThreadModel(
-        agent_id=agent_id,
-        thread_id=thread_id,
-        status=ThreadStatus.IDLE.value,
-        turn_count=0,
-    )
-    session.add(thread)
-    await session.flush()
+    await _lock_thread(session, agent_id, thread_id)
+    thread = await _get_thread(session, agent_id, thread_id)
+    assert thread is not None
     return thread
 
 

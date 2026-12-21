@@ -119,8 +119,14 @@ class ActantMessageModel(ActantRuntimeBase):
     # ``compaction`` rows mark where the model's view starts; see list_for_model.
     kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'message'"))
     tag: Mapped[str | None] = mapped_column(Text)
+    # A transaction may insert an answer and a reminder. PostgreSQL's now()
+    # would give both the same time and leave their order to random UUIDs.
+    # An adapter that supplies timestamps before insertion keeps its own order.
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True), nullable=False, server_default=func.now()
+        DateTime(timezone=True),
+        nullable=False,
+        default=func.clock_timestamp(),
+        server_default=func.now(),
     )
     parts: Mapped[list["ActantMessagePartModel"]] = relationship(
         "ActantMessagePartModel",
