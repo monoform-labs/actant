@@ -155,8 +155,16 @@ async def test_sandbox_compare_handles_a_legacy_spec_without_discarding_unknown_
             ("future", {"backend": "test", "future": True}),
         ]:
             session.add(ActantSandboxModel(sandbox_id=key, provider_id="one", spec=spec))
+    from actant.infra.sandbox.store import SandboxRecord
+
+    with pytest.raises(ValueError, match="unsupported"):
+        await stores.sandboxes.get("future")
     for key in ("legacy", "future"):
-        current = await stores.sandboxes.get(key)
+        current = (
+            await stores.sandboxes.get(key)
+            if key == "legacy"
+            else SandboxRecord(key, "one", SandboxSpec(backend="test"))
+        )
         assert current
         held = replace(current, lease_id="lease")
         assert await stores.sandboxes.exchange(current, held) == (key == "legacy")

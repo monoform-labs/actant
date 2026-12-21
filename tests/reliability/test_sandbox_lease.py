@@ -181,7 +181,12 @@ async def test_publish_reply_loss_rereads_the_exact_lease(stores, loss, monkeypa
             await registry.provision(reservation, valid)
         held = await store.get("t")
         assert held and held.transition == "allocating"
-        assert "publication_unknown lease=1 provider_id=provider" in caplog.text
+        from hashlib import sha256
+
+        assert (
+            "publication_unknown lease=1 provider_fingerprint=" + sha256(b"provider").hexdigest()
+            in caplog.text
+        )
     elif loss == "transferred":
         with pytest.raises(RuntimeError, match="lost its lease"):
             await registry.provision(reservation, valid)

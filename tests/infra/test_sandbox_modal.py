@@ -751,3 +751,44 @@ async def test_managed_open_tags_the_lease_without_changing_storage(
     _, kwargs = fake.created
     assert kwargs["tags"] == {"actant_thread": "t1", "actant_allocation": "abc123"}
     assert kwargs["volumes"][MOUNT_PATH][2]["key_prefix"] == "sandboxes/t1/"
+
+
+async def test_tagged_open_preserves_product_setup_and_isolates_parallel_calls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import AsyncMock
+    from actant.infra.sandbox.base import Sandbox
+
+    staged = []
+    allocated = []
+
+    class ScanProvider(ModalSandboxProvider):
+        async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
+            await asyncio.sleep(0)
+            live = await super().open(spec, sandbox_id=sandbox_id)
+            staged.append(live.id)
+            return live
+
+    provider = ScanProvider("app", "bucket")
+
+    async def allocate(
+        spec: SandboxSpec, sandbox_id: str, *, lease_id: str | None = None
+    ) -> Sandbox:
+        await asyncio.sleep(0)
+        allocated.append((sandbox_id, lease_id))
+        handle = AsyncMock(spec=Sandbox)
+        handle.id = sandbox_id
+        return handle
+
+    monkeypatch.setattr(provider, "_open", allocate)
+    spec = SandboxSpec(backend="modal")
+    await asyncio.gather(
+        *(
+            provider.open_for_lease(spec, sandbox_id=str(i), lease_id=f"L{i}")
+            if i % 2 == 0
+            else provider.open(spec, sandbox_id=str(i))
+            for i in range(10)
+        )
+    )
+    assert sorted(staged) == [str(i) for i in range(10)]
+    assert sorted(allocated) == [(str(i), f"L{i}" if i % 2 == 0 else None) for i in range(10)]

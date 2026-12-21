@@ -106,6 +106,28 @@ def spec_from_json(data: Mapping[str, Any]) -> SandboxSpec:
     return SandboxSpec(**args)
 
 
+def _preserved(raw: object, encoded: object) -> bool:
+    """Older specifications may omit defaults. No supplied value may be lost or coerced."""
+    if isinstance(raw, dict) and isinstance(encoded, dict):
+        return all(k in encoded and _preserved(v, encoded[k]) for k, v in raw.items())
+    if isinstance(raw, list) and isinstance(encoded, list):
+        return len(raw) == len(encoded) and all(
+            _preserved(v, w) for v, w in zip(raw, encoded, strict=True)
+        )
+    return type(raw) is type(encoded) and raw == encoded
+
+
+def stored_spec(data: Mapping[str, Any]) -> SandboxSpec:
+    """A durable allocation must be readable in full before attaching or mutating it."""
+    try:
+        spec = spec_from_json(data)
+        if _preserved(data, spec_to_json(spec)):
+            return spec
+    except (AttributeError, TypeError, KeyError, ValueError, OverflowError):
+        pass
+    raise ValueError("unsupported stored sandbox specification")
+
+
 def spec_key(spec: SandboxSpec) -> str:
     """Retain wire types. Plain dictionary equality considers 1 equal to True."""
     return json.dumps(spec_to_json(spec), sort_keys=True, allow_nan=False)

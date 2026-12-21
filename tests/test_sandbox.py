@@ -137,7 +137,7 @@ async def test_attaching_a_key_nobody_opened_is_refused(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_an_owner_open_with_a_new_spec_records_it_and_keeps_the_sandbox(
+async def test_an_owner_changes_the_spec_only_after_retiring_the_live_sandbox(
     tmp_path: Path,
 ) -> None:
     store = InMemorySandboxStore()
@@ -146,9 +146,14 @@ async def test_an_owner_open_with_a_new_spec_records_it_and_keeps_the_sandbox(
     first = await registry.open("k", SandboxSpec(backend="fake"))
     later = SandboxSpec(backend="fake", push_exclude=("capture",))
 
-    assert (await registry.open("k", later)).id == first.id and provider.opened == 1
+    with pytest.raises(RuntimeError, match="specification"):
+        await registry.open("k", later)
+    assert (await registry.attach("k")).id == first.id and provider.opened == 1
+    await registry.close("k")
+    second = await registry.open("k", later)
+    assert second.id != first.id and provider.opened == 2
     record = await store.get("k")
-    assert record is not None and record.spec == later and record.provider_id == first.id
+    assert record is not None and record.spec == later and record.provider_id == second.id
 
 
 @pytest.mark.asyncio
@@ -201,10 +206,9 @@ async def test_two_workers_opening_one_key_keep_one_sandbox(tmp_path: Path) -> N
 
     got = await asyncio.gather(*(w.open("t", spec) for w in workers))
     record = await store.get("t")
-    assert record is not None and provider.opened == 2
+    assert record is not None and provider.opened == 1
     assert [sb.id for sb in got] == [record.provider_id, record.provider_id]
-    [loser] = {str(tmp_path / "t-1"), str(tmp_path / "t-2")} - {record.provider_id}
-    assert loser in _Closable.closed and record.provider_id not in _Closable.closed
+    assert record.provider_id not in _Closable.closed
 
 
 @pytest.mark.asyncio

@@ -53,6 +53,7 @@ import logging
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
+from contextvars import ContextVar
 from functools import partial
 from http import HTTPStatus
 from itertools import takewhile
@@ -119,6 +120,24 @@ _LS = (
 
 
 @dataclass
+class _Launch:
+    """Carry one lease through a product's existing override of open."""
+
+    provider: ModalSandboxProvider
+    sandbox_id: str
+    lease_id: str | None
+
+    def take(self, provider: ModalSandboxProvider, sandbox_id: str) -> str | None:
+        if self.provider is not provider or self.sandbox_id != sandbox_id:
+            return None
+        lease_id, self.lease_id = self.lease_id, None
+        return lease_id
+
+
+_launch: ContextVar[_Launch | None] = ContextVar("actant_modal_launch", default=None)
+
+
+@dataclass
 class ModalSandboxProvider:
     """``app_name`` groups the sandboxes on Modal; the bucket settings describe storage.
 
@@ -150,15 +169,23 @@ class ModalSandboxProvider:
 
     async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
         # An open waits up to spec.restore_timeout_s on its restore: the caller's activity beats.
+        launch = _launch.get()
+        lease_id = launch.take(self, sandbox_id) if launch else None
         async with heartbeating():
-            return await self._open(spec, sandbox_id)
+            return await self._open(spec, sandbox_id, lease_id=lease_id)
 
     async def open_for_lease(
         self, spec: SandboxSpec, *, sandbox_id: str, lease_id: str
     ) -> Sandbox:
         """Tag the provider request so an operator can find a lost allocation reply."""
-        async with heartbeating():
-            return await self._open(spec, sandbox_id, lease_id=lease_id)
+        launch = _Launch(self, sandbox_id, lease_id)
+        token = _launch.set(launch)
+        try:
+            return await self.open(spec, sandbox_id=sandbox_id)
+        finally:
+            # A task created by an override can outlive this call with a copied context.
+            launch.lease_id = None
+            _launch.reset(token)
 
     async def _open(
         self, spec: SandboxSpec, sandbox_id: str, *, lease_id: str | None = None

@@ -49,6 +49,6 @@ async def test_a_lease_compare_that_cannot_progress_does_not_repeat_allocation(
         else:
             await ctx.sandbox_for(agent, thread)
     assert len(attempts) == 1
-    assert provider.open.await_count == int(stage == "application")
-    assert candidate.close.await_count == int(stage == "application")
+    provider.open.assert_not_awaited()
+    candidate.close.assert_not_awaited()
     live.close.assert_not_awaited()

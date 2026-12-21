@@ -14,7 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from actant.infra.sandbox.base import SandboxSpec
-from actant.infra.sandbox.store import SandboxRecord, spec_from_json, spec_to_json, spec_key
+from actant.infra.sandbox.store import SandboxRecord, stored_spec, spec_to_json, spec_key
 
 
 class SandboxBase(DeclarativeBase):
@@ -94,41 +94,20 @@ class SQLAlchemySandboxStore:
     async def claim(
         self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
     ) -> SandboxRecord | None:
-        values = {"provider_id": provider_id, "spec": spec_to_json(spec), "lease_id": uuid4().hex}
-        row = ActantSandboxModel.sandbox_id == sandbox_id
-        async with self.session_factory() as session:
-            async with session.begin():
-                if expected is None:
-                    await session.execute(
-                        insert(ActantSandboxModel)
-                        .values(sandbox_id=sandbox_id, **values)
-                        .on_conflict_do_nothing(index_elements=[ActantSandboxModel.sandbox_id])
-                    )
-                else:
-                    # The row lock makes a racing claim re-check ``expected`` after this commits.
-                    await session.execute(
-                        update(ActantSandboxModel)
-                        .where(
-                            row,
-                            ActantSandboxModel.provider_id == expected,
-                            ActantSandboxModel.owner_id.is_(None),
-                            ActantSandboxModel.transition.is_(None),
-                        )
-                        .values(**values, updated_at=datetime.now(UTC))
-                    )
-                found = await session.execute(select(ActantSandboxModel).where(row))
-                return _sandbox_record(found.scalar_one_or_none())
+        current = await self.get(sandbox_id)
+        if (current and (current.owner_id is not None or current.transition is not None)) or (
+            current.provider_id if current else None
+        ) != expected:
+            return current
+        await self.exchange(
+            current, SandboxRecord(sandbox_id, provider_id, spec, lease_id=uuid4().hex)
+        )
+        return await self.get(sandbox_id)
 
     async def forget(self, sandbox_id: str) -> None:
-        async with self.session_factory() as session:
-            async with session.begin():
-                await session.execute(
-                    delete(ActantSandboxModel).where(
-                        ActantSandboxModel.sandbox_id == sandbox_id,
-                        ActantSandboxModel.owner_id.is_(None),
-                        ActantSandboxModel.transition.is_(None),
-                    )
-                )
+        current = await self.get(sandbox_id)
+        if current and current.owner_id is None and current.transition is None:
+            await self.forget_if(current)
 
 
 async def _matches(session: AsyncSession, record: SandboxRecord):
@@ -140,10 +119,11 @@ async def _matches(session: AsyncSession, record: SandboxRecord):
     raw = await session.scalar(select(wire).where(model.sandbox_id == record.sandbox_id))
     if raw is None:
         return false()
-    data = json.loads(raw)
-    if data.keys() - spec_to_json(record.spec).keys() or spec_key(
-        spec_from_json(data)
-    ) != spec_key(record.spec):
+    try:
+        observed = stored_spec(json.loads(raw))
+    except ValueError:
+        return false()
+    if spec_key(observed) != spec_key(record.spec):
         return false()
     return (
         (model.sandbox_id == record.sandbox_id)
@@ -161,7 +141,7 @@ def _sandbox_record(row: ActantSandboxModel | None) -> SandboxRecord | None:
     return SandboxRecord(
         row.sandbox_id,
         row.provider_id,
-        spec_from_json(row.spec),
+        stored_spec(row.spec),
         row.owner_id,
         row.lease_id,
         row.transition,

@@ -311,6 +311,13 @@ started with `ThreadInput(sandbox_id="scan_42")`. An exec's `timeout` must stay
 under the ten-minute tool activity. Mounted buckets write whole files only
 (no append, no seek), which is what `write` promises anyway.
 
+Retry `open` with the original specification. Earlier registries could
+record a changed spec while the old deployment kept running. The registry
+now rejects a mismatch before contacting the provider. Drain the borrowers,
+confirm the old allocation has closed, then open with the new spec. Follow
+the same procedure for an image or provider configuration change. Only the
+serializable settings can be compared across workers.
+
 `scrub_env` names variables (service keys from `secrets`) that `exec` removes
 from the agent's own commands. It is best effort, not a security boundary.
 
