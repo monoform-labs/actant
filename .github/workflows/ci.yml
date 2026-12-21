@@ -7,17 +7,20 @@ on:
   # still code someone is about to merge, and it was going unchecked.
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   python:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     services:
       pg1: &test-db
-        image: postgres:17
+        image: postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
         env:
           POSTGRES_PASSWORD: actant-test-only
           POSTGRES_DB: actant_core_test
@@ -29,15 +32,25 @@ jobs:
       pg3: *test-db
       pg4: *test-db
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
 
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
+          version: "0.14.0"
+          python-version: "3.11.18"
           enable-cache: true
+          prune-cache: true
           cache-dependency-glob: uv.lock
 
       - name: Install
-        run: uv sync --locked --python 3.11 --extra dev --extra providers
+        run: uv sync --locked --python 3.11.18 --extra dev --extra providers
 
       - name: Lint
         run: uv run --no-sync ruff check actant tests examples dev/ci
@@ -82,23 +95,29 @@ jobs:
           if-no-files-found: warn
 
   package:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          version: "0.14.0"
+          python-version: "3.11.18"
+          enable-cache: false
 
       - name: Build distributions
         run: uv build
 
       - name: Check distribution metadata
-        run: uvx twine check dist/*
+        run: uvx twine==7.0.0 check dist/*
 
       - name: Install and import the provider-neutral wheel
         run: |
           test_env="$(mktemp -d)/venv"
-          uv venv "$test_env" --python 3.11
+          uv venv "$test_env" --python 3.11.18
           uv pip install --python "$test_env/bin/python" dist/*.whl
           cd "$(mktemp -d)"
           "$test_env/bin/python" - <<'PY'
@@ -137,23 +156,33 @@ jobs:
   # type-checked against real dependencies. It is checked because it went
   # stale unnoticed: the library changed under it and nothing failed.
   demo:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     defaults:
       run:
         working-directory: examples/demo/server
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
 
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
+          version: "0.14.0"
+          python-version: "3.11.18"
           enable-cache: true
+          prune-cache: true
           cache-dependency-glob: |
             pyproject.toml
             examples/demo/server/uv.lock
 
       - name: Install
-        run: uv sync --locked --python 3.11
+        run: uv sync --locked --python 3.11.18
 
       # Type check only. Linting happens in the python job, from the repo
       # root, so examples are held to the same ruff config as the library
@@ -162,15 +191,24 @@ jobs:
         run: uv run --no-sync pyright --venvpath . --project . app
 
   viewer:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     defaults:
       run:
         working-directory: examples/demo/ui
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
 
       - name: Install
         run: bun install --frozen-lockfile
@@ -182,14 +220,19 @@ jobs:
         run: bun run build
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
+          version: "0.14.0"
+          python-version: "3.11.18"
           enable-cache: true
+          prune-cache: true
           cache-dependency-glob: uv.lock
 
       - name: Build docs
@@ -197,7 +240,7 @@ jobs:
 
   required:
     name: ci / required
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     needs: [python, package, demo, viewer, docs]
     if: always()
