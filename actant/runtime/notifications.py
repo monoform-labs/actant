@@ -9,6 +9,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
+from actant.runtime import admission
 from actant.runtime.completion import RunCompletion
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
@@ -38,6 +39,7 @@ async def record_completion(
             await tx.receipts.put(existing)
         return existing
 
+    await admission.finish(tx, run_id, outcome, reason)
     artifacts: list[dict[str, object]] = []
     for call in await tx.tool_calls.get_by_run(run_id):
         if (call.agent_id, call.thread_id) != (tx.agent_id, tx.thread_id):

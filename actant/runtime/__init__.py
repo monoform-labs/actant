@@ -16,11 +16,17 @@ if TYPE_CHECKING:
     from actant.runtime.thread import ThreadHandle
     from actant.runtime.local import LocalRun, LocalThreadRuntime
 from actant.runtime.runtime import AgentRuntime
+from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState
+from actant.runtime.dispatch import DeliveryPending
 
 __all__ = [
     "LocalRun",
     "LocalThreadRuntime",
     "AgentRuntime",
+    "DeliveryPending",
+    "MessageConflict",
+    "MessageReceipt",
+    "SubmissionState",
     "AgentResolver",
     "ActivityTimeouts",
     "CompactionConfig",

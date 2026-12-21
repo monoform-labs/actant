@@ -6,6 +6,7 @@ import json
 
 from pydantic import TypeAdapter
 
+from actant.runtime import admission
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import RunTurnInput, TurnResult
@@ -64,6 +65,7 @@ async def decision(tx: LockedThread, payload: RunTurnInput) -> TurnResult | None
     if row is None or row.state == "preparing":
         return None
     result = _RESULT.validate_python(row.data["result"])
+    await admission.release(tx, payload.run_id, payload.new_messages[count:])
     return replace(result, unconsumed=max(0, len(payload.new_messages) - count))
 
 
@@ -77,13 +79,23 @@ async def decide(
     unconsumed: int = 0,
 ) -> None:
     """The caller holds the same lock for writing the transcript and counters."""
+    count = len(payload.new_messages) - unconsumed
+    await admission.cover(
+        tx,
+        payload.run_id,
+        payload.turn_id,
+        payload.new_messages[:count],
+        held=result.held,
+        reason=result.stop_reason,
+    )
+    await admission.release(tx, payload.run_id, payload.new_messages[count:])
     await tx.receipts.put(
         Receipt(
             "turn",
             payload.turn_id,
             {
                 "run_id": payload.run_id,
-                "inputs": _inputs(payload)[: len(payload.new_messages) - unconsumed],
+                "inputs": _inputs(payload)[:count],
                 "revision": revision,
                 "ordinal": ordinal,
                 "result": _RESULT.dump_python(result, mode="json"),

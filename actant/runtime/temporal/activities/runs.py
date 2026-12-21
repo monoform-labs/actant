@@ -21,6 +21,7 @@ from actant.llm.base import LLMClient
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall as LLMToolCall
 from actant.runtime.cancellation import repair_calls
+from actant.runtime import admission
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     ModelView,
@@ -191,6 +192,9 @@ class RunActivities:
     async def _started(self, tx: LockedThread, payload: StartRunInput) -> StartedRun | None:
         saved = await generations.generation(tx, payload.run_id)
         if saved is None:
+            if payload.opening is not None and not await admission.available(tx, payload.opening):
+                thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+                return StartedRun(thread.turn_count, 0, skipped=True)
             return None
         thread = await tx.threads.get(payload.agent_id, payload.thread_id)
         if thread.active_run_id == payload.run_id and saved == await generations.current(tx):
@@ -215,6 +219,7 @@ class RunActivities:
         *,
         retire: str | None = None,
     ) -> StartedRun:
+        batch = await admission.available(tx, payload.opening) if payload.opening else []
         run = await tx.runs.create(
             payload.agent_id,
             payload.thread_id,
@@ -236,14 +241,26 @@ class RunActivities:
         if payload.sandbox_access and thread.sandbox_access is None:
             thread.sandbox_access = payload.sandbox_access
         await tx.threads.update(thread)
-        started = StartedRun(thread.turn_count, run.max_turns, error)
+        started = StartedRun(
+            thread.turn_count,
+            run.max_turns,
+            error,
+            opening=batch if payload.opening is not None and batch != payload.opening else None,
+        )
         info = activity.info() if activity.in_activity() else None
-        await generations.acquire(
+        owner = await generations.acquire(
             tx,
             payload.run_id,
             started,
             scope=delivery_scope(info.namespace, info.task_queue) if info else "",
             notify=self.context.run_completion_handler is not None,
+        )
+        await admission.claim(
+            tx,
+            batch,
+            run_id=owner.run_id,
+            generation=owner.number,
+            execution_id=owner.execution_id,
         )
         return started
 

@@ -27,7 +27,11 @@ from actant.runtime.exceptions import (
     ToolCallNotFoundError,
     ToolCallNotWaitingError,
 )
-from actant.runtime.interfaces.stores import RuntimeStores
+from actant.runtime import admission
+from actant.runtime.admission import MessageReceipt
+from actant.runtime.dispatch import wake
+from actant.runtime.interfaces.receipts import Due
+from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import delivery_scope
 from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import (
@@ -38,7 +42,6 @@ from actant.runtime.temporal.activities.context import (
 from actant.runtime.temporal.types import (
     DeferredToolResolution,
     InboundMessage,
-    SignalName,
     TemporalRuntimeConfig,
     ThreadInput,
     ThreadStateView,
@@ -136,7 +139,7 @@ class AgentRuntime:
 
     @property
     def _scope(self) -> str:
-        namespace = self.client.namespace
+        namespace = getattr(self.client, "namespace", None)
         return delivery_scope(
             namespace if isinstance(namespace, str) else self.config.namespace,
             self.config.task_queue,
@@ -151,7 +154,30 @@ class AgentRuntime:
             await asyncio.sleep(10)
 
     async def reconcile_pending(self, *, limit: int = 32) -> int:
-        """Retry due deliveries for this worker's namespace and queue, returning successes."""
+        """Check due work on this namespace and task queue. Never hold a lock across delivery."""
+        return sum(await asyncio.gather(self._wake_pending(limit), self._notify_pending(limit)))
+
+    async def _wake_pending(self, limit: int) -> int:
+        before = time.time()
+        due = await self.stores.due_receipts("inbox", self._scope, before=before, limit=limit)
+        count = 0
+        for target in due:
+            try:
+                async with asyncio.timeout(20):
+                    await wake(
+                        self.stores,
+                        self.client,
+                        target,
+                        scope=self._scope,
+                        queue=self.config.task_queue,
+                        due_by=before,
+                    )
+                count += 1
+            except Exception:
+                logger.exception("actant.recovery.wake_failed request=%s", target.key)
+        return count
+
+    async def _notify_pending(self, limit: int) -> int:
         if self._context.run_completion_handler is None:
             return 0
         before = time.time()
@@ -202,37 +228,103 @@ class AgentRuntime:
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> str:
-        """Signal the thread workflow with a new inbound message.
+        """Accept a message and return the workflow ID, including on an identical retry.
 
-        ``key`` makes a send safe to run again: a second message with a key the thread's
-        open execution already took is dropped, queued or read. A closed execution has
-        forgotten its keys. Check the transcript by ``tag`` before sending again.
-        A gate refusal keeps the message even though the model never ran.
-
-        ``parent_thread_id`` marks the thread as a subagent's; pass it when
-        starting a sub-thread so the runtime records the link and its tools
-        see ``CallContext.parent_thread_id``. ``sandbox_id`` names a sandbox the
-        caller opened (``SandboxRegistry.open``) for the thread to work in; it is
-        recorded on the thread's first run and the thread never closes it.
-        ``sandbox_access`` is what this thread may write in it, in place of the agent
-        definition's (``SandboxAccess``); recorded on the first run like ``sandbox_id``.
-
-        Uses ``signal_with_start`` so the workflow is created on first
-        contact and signalled on every subsequent call. Idempotent:
-        re-sending starts no new execution if one is already running.
+        A key names one operation for this thread even across execution close.
+        Use ``submit_message`` to get an individual receipt. An unacknowledged
+        wake raises ``DeliveryPending`` with the committed receipt.
         """
-        wf_id = self._workflow_id(agent_id, thread_id)
-        await self.client.start_workflow(
-            AgentThreadWorkflow.run,
-            self._thread_input(agent_id, thread_id, parent_thread_id, sandbox_id, sandbox_access),
-            id=wf_id,
-            task_queue=self.config.task_queue,
-            start_signal=SignalName.INBOUND,
-            start_signal_args=[_inbound(content, tag, key)],
+        result = await self.submit_message(
+            agent_id,
+            thread_id,
+            content,
+            parent_thread_id=parent_thread_id,
+            tag=tag,
+            key=key,
+            sandbox_id=sandbox_id,
+            sandbox_access=sandbox_access,
         )
-        # Signals don't have ids in Temporal; return the workflow id as
-        # a stable handle the caller can correlate against.
-        return wf_id
+        return result.workflow_id
+
+    async def submit_message(
+        self,
+        agent_id: str,
+        thread_id: str,
+        content: str | list[Block],
+        *,
+        parent_thread_id: str | None = None,
+        tag: str | None = None,
+        key: str | None = None,
+        sandbox_id: str | None = None,
+        sandbox_access: SandboxAccess | None = None,
+    ) -> MessageReceipt:
+        """Persist input before contacting Temporal. Reuse a key only for identical requests."""
+        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+            receipt = await self.admit_message(
+                tx,
+                content,
+                parent_thread_id=parent_thread_id,
+                tag=tag,
+                key=key,
+                sandbox_id=sandbox_id,
+                sandbox_access=sandbox_access,
+            )
+        return await self.dispatch_message(receipt)
+
+    async def admit_message(
+        self,
+        tx: LockedThread,
+        content: str | list[Block],
+        *,
+        parent_thread_id: str | None = None,
+        tag: str | None = None,
+        key: str | None = None,
+        sandbox_id: str | None = None,
+        sandbox_access: SandboxAccess | None = None,
+    ) -> MessageReceipt:
+        """Stage an input with application writes. Dispatch only after leaving the transaction."""
+        settings = self._thread_input(
+            tx.agent_id, tx.thread_id, parent_thread_id, sandbox_id, sandbox_access
+        )
+        receipt, _ = await admission.accept(
+            tx,
+            settings,
+            _inbound(content, tag, key),
+            scope=self._scope,
+            workflow_id=self._workflow_id(tx.agent_id, tx.thread_id),
+        )
+        return receipt
+
+    async def dispatch_message(self, receipt: MessageReceipt) -> MessageReceipt:
+        """Wake accepted work. A stale retry cannot create a second run."""
+        return await wake(
+            self.stores,
+            self.client,
+            Due(receipt.agent_id, receipt.thread_id, receipt.request_id),
+            scope=self._scope,
+            queue=self.config.task_queue,
+        )
+
+    async def message_receipt(
+        self,
+        agent_id: str,
+        thread_id: str,
+        *,
+        key: str | None = None,
+        request_id: str | None = None,
+    ) -> MessageReceipt | None:
+        """Read the current disposition without creating a missing thread."""
+        if (key is None) == (request_id is None):
+            raise ValueError("supply a key or request_id")
+        if key is not None:
+            request_id = admission.operation_id(agent_id, thread_id, key)
+        assert request_id is not None
+        try:
+            await self.stores.threads.get(agent_id, thread_id)
+        except KeyError:
+            return None
+        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+            return await admission.lookup(tx, request_id)
 
     async def spawn(
         self,

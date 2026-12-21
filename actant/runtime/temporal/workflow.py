@@ -60,6 +60,7 @@ from actant.runtime.temporal.types import (
     AdmitInput,
     AdmitOutcome,
     ApplyThreadCancellationInput,
+    ClaimInboxInput,
     CompactContextInput,
     CompactionConfig,
     CompactionTrigger,
@@ -192,10 +193,13 @@ class AgentThreadWorkflow:
         self._agent_id = payload.agent_id
         self._thread_id = payload.thread_id
         self._turn_count_total = payload.turn_count_total
-        # Carry-forward inbox lands here on continue_as_new.
-        if payload.carry_inbox:
+        if (payload.carry_inbox or payload.carry_keys) and workflow.patched(
+            "actant-carry-first-v2"
+        ):
+            self._restore_inbox(payload)
+        else:
             self._inbox.extend(payload.carry_inbox)
-        self._keys.update(payload.carry_keys)
+            self._keys.update(payload.carry_keys)
 
         try:
             while True:
@@ -258,6 +262,9 @@ class AgentThreadWorkflow:
                 sandbox_id=payload.sandbox_id,
                 sandbox_access=payload.sandbox_access,
                 summarizer=(payload.context_compaction or CompactionConfig()).summarizer,
+                opening=self._inbox[:opening]
+                if any(msg.request_id for msg in self._inbox[:opening])
+                else None,
             ),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
@@ -267,8 +274,11 @@ class AgentThreadWorkflow:
                 type="RunOwnershipConflict",
                 non_retryable=True,
             )
-        new_messages = self._inbox[:opening]
+        new_messages = started.opening if started.opening is not None else self._inbox[:opening]
         del self._inbox[:opening]
+        if started.skipped:
+            self._current_run_id = None
+            return
         self._turn_count_total = started.turn_count
         payload = replace(payload, max_turns_per_run=started.max_turns)
         self._stop_reason = started.error
@@ -327,7 +337,7 @@ class AgentThreadWorkflow:
                 # them after its tool results and ahead of this model call.
                 # Without the flag this branch is never taken, and a history
                 # recorded before the flag existed replays unchanged.
-                new_messages = [*new_messages, *self._drain_inbox()]
+                new_messages = [*new_messages, *await self._drain_inbox(run_id)]
             turn_id = workflow.uuid4().hex
             turn_index = self._turn_count_total + 1
 
@@ -362,7 +372,7 @@ class AgentThreadWorkflow:
                     summary = await self._take_summary()
                     if summary is not None:
                         if payload.interleave_inbox and self._inbox:
-                            new_messages = [*new_messages, *self._drain_inbox()]
+                            new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                         turn_input = replace(
                             turn_input, new_messages=new_messages, summary=summary, admitted=True
                         )
@@ -403,7 +413,7 @@ class AgentThreadWorkflow:
                     # A competing summary invalidates the old measurement.
                     # Recheck the enlarged request without running the gate again.
                     if payload.interleave_inbox and self._inbox:
-                        new_messages = [*new_messages, *self._drain_inbox()]
+                        new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                     turn = await workflow.execute_activity_method(
                         RunActivities.run_turn,
                         replace(
@@ -706,6 +716,26 @@ class AgentThreadWorkflow:
                 )
         return self._ready_summary()
 
+    def _restore_inbox(self, payload: ThreadInput) -> None:
+        """Temporal may run signals queued on the first task before the run method."""
+        received = self._inbox
+        self._inbox = list(payload.carry_inbox)
+        carried = {m.key: i for i, m in enumerate(self._inbox) if m.key is not None}
+        self._keys = set(payload.carry_keys).union(carried)
+        for message in received:
+            if message.key is not None and message.key in carried:
+                index = carried[message.key]
+                previous = self._inbox[index]
+                if (
+                    previous.request_id is None
+                    and message.request_id is not None
+                    and previous == replace(message, request_id=None, position=None)
+                ):
+                    # A durable retry can supply the identity of a carried legacy message.
+                    self._inbox[index] = message
+            else:
+                self.inbound(message)
+
     def _rotate_history_if_needed(self, payload: ThreadInput) -> None:
         """Rotate Temporal's event history between agent runs, preserving thread state.
 
@@ -717,26 +747,27 @@ class AgentThreadWorkflow:
         if self._summary_ready is not None:
             return  # soft: rotate after the summary sent to this execution is stored
         workflow.continue_as_new(
-            ThreadInput(
-                agent_id=payload.agent_id,
-                thread_id=payload.thread_id,
-                max_turns_per_run=payload.max_turns_per_run,
-                external_resolution_timeout_seconds=(payload.external_resolution_timeout_seconds),
+            replace(
+                payload,
                 carry_inbox=list(self._inbox),
                 carry_keys=sorted(self._keys),
-                history_size_threshold=payload.history_size_threshold,
                 turn_count_total=self._turn_count_total,
-                interleave_inbox=payload.interleave_inbox,
-                context_compaction=payload.context_compaction,
-                activity_timeouts=payload.activity_timeouts,
-                context=payload.context,
             )
         )
 
-    def _drain_inbox(self) -> list[InboundMessage]:
+    async def _drain_inbox(self, run_id: str) -> list[InboundMessage]:
         msgs = list(self._inbox)
-        self._inbox.clear()
-        return msgs
+        batch = msgs
+        if any(m.request_id is not None for m in msgs):
+            batch = await workflow.execute_local_activity_method(
+                ThreadActivities.claim_inbox,
+                ClaimInboxInput(
+                    self._agent_id, self._thread_id, run_id, workflow.uuid4().hex, msgs
+                ),
+                start_to_close_timeout=_PROJECTION_TIMEOUT,
+            )
+        del self._inbox[: len(msgs)]
+        return batch
 
 
 def _cancelled_activity(error: BaseException) -> bool:

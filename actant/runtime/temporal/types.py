@@ -177,6 +177,7 @@ class ActivityName(StrEnum):
 
     START_RUN = "start_run"
     RUN_TURN = "run_turn"
+    CLAIM_INBOX = "claim_inbox"
     COMPACT_CONTEXT = "compact_context"
     SUMMARIZE_CONTEXT = "summarize_context"
     STORE_SUMMARY = "store_summary"
@@ -260,8 +261,11 @@ class InboundMessage:
     correlation_id: str | None = None
     # Stored on the message; ``CompactionConfig.keep`` names tags to keep.
     tag: str | None = None
-    # A second message with a key the thread's open execution already took is dropped.
+    # The caller's operation key survives closure in the thread receipt.
     key: str | None = None
+    # Absent on signals scheduled before durable admission.
+    request_id: str | None = None
+    position: int | None = None
 
 
 @dataclass(frozen=True)
@@ -323,6 +327,17 @@ class StartRunInput:
     #: ``CompactionConfig.summarizer``, checked before the run opens: a name the worker
     #: never registered fails the thread once, rather than every run that compacts.
     summarizer: str | None = None
+    # An absent batch keeps the original local and legacy start contract.
+    opening: list[InboundMessage] | None = None
+
+
+@dataclass(frozen=True)
+class ClaimInboxInput:
+    agent_id: str
+    thread_id: str
+    run_id: str
+    batch_id: str
+    messages: list[InboundMessage]
 
 
 @dataclass(frozen=True)
@@ -332,6 +347,9 @@ class StartedRun:
     error: str | None = None
     # No run was opened. The workflow must report a delivery failure.
     conflict: bool = False
+    # A reordered wake can recover earlier input. A stale wake opens no run.
+    opening: list[InboundMessage] | None = None
+    skipped: bool = False
 
 
 @dataclass(frozen=True)
