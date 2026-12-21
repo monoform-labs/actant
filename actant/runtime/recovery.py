@@ -5,7 +5,7 @@ import logging
 import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from typing import Any, Protocol, runtime_checkable
 
@@ -15,7 +15,19 @@ from actant.runtime.stores.scope import Identity
 
 logger = logging.getLogger(__name__)
 POLL_INTERVAL = 10.0
-Scan = Callable[[int], Coroutine[Any, Any, int]]
+_MIN_THREADS = 4
+
+
+@dataclass(frozen=True)
+class PollPage:
+    """Background polls may scan two disjoint pages of this size."""
+
+    size: int
+
+
+# An explicit reconcile_pending(limit=N) must never try more than N deliveries.
+Limit = int | PollPage
+Scan = Callable[[Limit], Coroutine[Any, Any, int]]
 
 
 async def once(scans: dict[str, Scan], limit: int) -> int:
@@ -50,7 +62,7 @@ async def _poll(channel: str, scan: Scan, limit: int) -> None:
     while True:
         try:
             # A callback cancelling itself must not cancel its supervisor.
-            await asyncio.create_task(scan(limit))
+            await asyncio.create_task(scan(PollPage(limit)))
         except (Exception, asyncio.CancelledError) as error:
             if parent.cancelling():
                 raise asyncio.CancelledError() from None
@@ -70,17 +82,21 @@ class _PeerReader(Protocol):
 
 
 async def _queues(
-    stores: RuntimeStores, kind: str, scope: str, before: float, limit: int
+    stores: RuntimeStores, kind: str, scope: str, before: float, limit: Limit
 ) -> deque[deque[Due]]:
-    first = await stores.due_receipts(kind, scope, before=before, limit=limit)
+    page = limit.size if isinstance(limit, PollPage) else limit
+    first = await stores.due_receipts(kind, scope, before=before, limit=page)
     owners: dict[Identity, deque[Due]] = {}
     for item in first:
         owners.setdefault((item.agent_id, item.thread_id), deque()).append(item)
-    # A hot thread can fill the entire oldest-first page. Seek beyond those owners
-    # once, keeping the original cutoff and the original limit on actual deliveries.
-    if len(first) == limit and len(owners) < min(4, limit) and isinstance(stores, _PeerReader):
+    # Seek once past a hot page at the same cutoff. For a background poll,
+    # reserve the entire oldest page even if a peer uses its slot for a stale
+    # wake. Displacing the tail would split a burst across two poll intervals.
+    target = min(_MIN_THREADS, page)
+    if len(first) == page and len(owners) < target and isinstance(stores, _PeerReader):
+        peer_limit = page if isinstance(limit, PollPage) else page - len(owners)
         others = await stores.due_outside(
-            kind, scope, before=before, limit=limit - len(owners), excluded=list(owners)
+            kind, scope, before=before, limit=peer_limit, excluded=list(owners)
         )
         for item in others:
             owners.setdefault((item.agent_id, item.thread_id), deque()).append(item)
@@ -91,7 +107,7 @@ async def sweep(
     stores: RuntimeStores,
     kind: str,
     scope: str,
-    limit: int,
+    limit: Limit,
     deliver: Callable[[Due, float], Awaitable[bool]],
     *,
     timeout: float,
@@ -102,7 +118,10 @@ async def sweep(
     queues = await _queues(stores, kind, scope, before, limit)
     owners = len(queues)
     oldest = min((q[0].ready_at for q in queues if q[0].ready_at is not None), default=before)
-    remaining = limit
+    # A manual scan shares its caller's cap. A background poll can finish
+    # both pages, still at most one page per owner and two deliveries at once.
+    budget = 2 * limit.size if isinstance(limit, PollPage) else limit
+    remaining = budget
 
     async def worker() -> int:
         nonlocal remaining
@@ -137,7 +156,7 @@ async def sweep(
         "actant.recovery.scan kind=%s threads=%d attempted=%d delivered=%d oldest_due_s=%.3f",
         kind,
         owners,
-        limit - remaining,
+        budget - remaining,
         count,
         max(0.0, before - oldest),
     )
