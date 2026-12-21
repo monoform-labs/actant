@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import json
 import mimetypes
+from dataclasses import replace
 from hashlib import sha256
 from collections.abc import Mapping
 from typing import Any, cast
@@ -43,6 +44,7 @@ from actant.tools.admission import (
 )
 from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
+from actant.tools.finish import deliverable_paths
 
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
@@ -378,10 +380,19 @@ class ToolActivities:
         ``finish`` tool is the explicit way to do it. A missing file or sink is
         the tool's failure, and not terminal, so the model can correct it.
         """
-        raw = result.metadata.get(MetadataKey.DELIVERABLES)
-        if not result.metadata.get(MetadataKey.TERMINAL) or not raw:
+        # A tool may reuse its result object. Only the runtime may attach
+        # stored references, and a failed tool cannot end the group.
+        metadata = dict(result.metadata)
+        metadata.pop(MetadataKey.ARTIFACTS, None)
+        if not result.is_success() or metadata.get(MetadataKey.TERMINAL) is not True:
+            metadata.pop(MetadataKey.TERMINAL, None)
+        result = replace(result, metadata=metadata)
+        if MetadataKey.TERMINAL not in metadata:
             return result
-        paths = [str(item) for item in raw] if isinstance(raw, list) else []
+        try:
+            paths = deliverable_paths(metadata.get(MetadataKey.DELIVERABLES, []))
+        except ValueError as error:
+            return ToolResult.fail(str(error))
         if not paths:
             return result
         if not await effects.owns_invocation(self.context.stores, record, effect):
@@ -539,7 +550,7 @@ def _outcome(tool_call_id: str, result: ToolResult) -> ExecuteOutcome:
     return ExecuteOutcome(
         tool_call_id=tool_call_id,
         status=(ExecuteStatus.COMPLETED if result.is_success() else ExecuteStatus.FAILED).value,
-        terminal=bool(result.metadata.get(MetadataKey.TERMINAL)),
+        terminal=result.is_success() and result.metadata.get(MetadataKey.TERMINAL) is True,
     )
 
 

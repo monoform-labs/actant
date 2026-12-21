@@ -18,6 +18,7 @@ from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.generations import Generation, disarm, generation
 from actant.runtime.temporal.types import RunOutcome, positive_duration
 from actant.tools.base import MetadataKey
+from actant.tools.calls import ToolCallStatus
 
 _COMPLETION = TypeAdapter(RunCompletion)
 RETRY_AFTER = 30.0
@@ -64,7 +65,14 @@ async def record_completion(
             continue
         raw = call.result if isinstance(call.result, dict) else {}
         metadata = raw.get("metadata")
-        refs = metadata.get(MetadataKey.ARTIFACTS) if isinstance(metadata, dict) else None
+        if (
+            call.status != ToolCallStatus.COMPLETED
+            or raw.get("error") is not None
+            or not isinstance(metadata, dict)
+            or metadata.get(MetadataKey.TERMINAL) is not True
+        ):
+            continue
+        refs = metadata.get(MetadataKey.ARTIFACTS)
         if isinstance(refs, list):
             artifacts.extend(ref for ref in refs if isinstance(ref, dict))
 

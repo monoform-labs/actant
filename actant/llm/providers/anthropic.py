@@ -19,6 +19,7 @@ from anthropic.types.tool_union_param import ToolUnionParam
 
 from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, UrlImageBlock
+from actant.llm.arguments import encode_arguments
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -386,11 +387,7 @@ def _returned(message: Message) -> bool:
 
 
 def _tool_call_from_block(block: object) -> ToolCall:
-    tool_input = getattr(block, "input", None) or {}
-    try:
-        arguments = json.dumps(tool_input)
-    except (TypeError, ValueError):
-        arguments = "{}"
+    arguments = encode_arguments(getattr(block, "input", None))
     return ToolCall(
         id=getattr(block, "id", "") or "",
         function=ToolCallFunction(

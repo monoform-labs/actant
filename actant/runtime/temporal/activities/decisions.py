@@ -6,6 +6,7 @@ import json
 
 from pydantic import TypeAdapter
 
+from actant.llm.arguments import parse_arguments
 import actant.runtime.admission as admission
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, MessageStore
@@ -159,8 +160,15 @@ async def _return_suffix(
 async def offered(tx: LockedThread, record: ToolCallRecord) -> bool:
     """A resolver reload cannot retroactively grant a tool the model never saw."""
     row = await tx.receipts.get("turn", record.turn_id)
+    head = await tx.receipts.get("turn_head", record.run_id)
     if row is None:
-        return True  # Standalone calls and legacy workers have no turn receipt.
+        # Only standalone or pre-receipt calls have no current turn or charge.
+        return head is None and await tx.receipts.get("budget", record.run_id) is None
+    if head is None or (head.data.get("turn_id"), head.position) != (
+        record.turn_id,
+        record.turn_index,
+    ):
+        return False
     if (
         row.state != "answered"
         or row.data["run_id"] != record.run_id
@@ -172,6 +180,14 @@ async def offered(tx: LockedThread, record: ToolCallRecord) -> bool:
         if not isinstance(permitted, list) or record.id not in permitted:
             return False
     result = _RESULT.validate_python(row.data["result"])
+    # Older receipts refer to the stored assistant without its argument keys.
+    keys = (
+        row.data["argument_keys"]
+        if "argument_keys" in row.data
+        else await _argument_keys(tx, result)
+    )
+    if not isinstance(keys, dict) or keys.get(record.id) != fingerprint(record.args):
+        return False
     return any(
         (call.id, call.name, call.group_id, call.run_id, call.turn_id, call.turn_index)
         == (
@@ -184,6 +200,21 @@ async def offered(tx: LockedThread, record: ToolCallRecord) -> bool:
         )
         for call in result.tool_calls
     )
+
+
+async def _argument_keys(tx: LockedThread, result: TurnResult) -> dict[str, str]:
+    """Bind the exact stored request, including JSONB's representation of numbers."""
+    rows = await tx.messages.list_for_turn(tx.agent_id, tx.thread_id, result.turn_id)
+    replies = [m for m in rows if m.role == "assistant"]
+    if len(replies) != 1:
+        raise ValueError("expected one assistant for a tool call group")
+    calls = replies[0].tool_calls or []
+    source = [(c.id, c.function.name, c.type) for c in calls]
+    if source != [(c.id, c.name, "function") for c in result.tool_calls] or len(
+        set(c.id for c in calls)
+    ) != len(calls):
+        raise ValueError("stored assistant does not match the tool call group")
+    return {call.id: fingerprint(parse_arguments(call.function.arguments)) for call in calls}
 
 
 async def decide(
@@ -208,7 +239,9 @@ async def decide(
     )
     await admission.release(tx, payload.run_id, payload.new_messages[count:])
     fingerprints = _inputs(payload)
-    grants = {}
+    grants: dict[str, object] = {}
+    if result.tool_calls:
+        grants["argument_keys"] = await _argument_keys(tx, result)
     if offered_names is not None and result.tool_calls:
         grants["permitted"] = [call.id for call in result.tool_calls if call.name in offered_names]
     await tx.receipts.put(

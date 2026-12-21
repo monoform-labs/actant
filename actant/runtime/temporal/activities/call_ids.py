@@ -1,28 +1,35 @@
 """Persist a unique call and its matching assistant reference in the turn transaction."""
 
 from dataclasses import replace
-import json
-from typing import cast
 
-from actant.core import JSONObject, new_id
-from actant.llm.messages import Message, ToolCall as LLMToolCall
+from actant.core import new_id
+from actant.llm.arguments import parse_arguments
+from actant.llm.messages import Message
 from actant.runtime.effects import EffectState, lookup
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
+from actant.runtime.temporal.activities.decisions import fingerprint
 from actant.runtime.temporal.types import RunTurnInput
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 
-def _parse_tool_args(tool_call: LLMToolCall) -> JSONObject:
+def _identity(value: str) -> bool:
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        return False
     try:
-        parsed = json.loads(tool_call.function.arguments or "{}")
-    except json.JSONDecodeError:
-        return {}
-    return cast(JSONObject, parsed) if isinstance(parsed, dict) else {}
+        value.encode("utf-8")
+    except UnicodeError:
+        return False
+    return True
 
 
-def _new_calls(payload: RunTurnInput, assistant: Message) -> list[ToolCallRecord]:
-    group_id = new_id("group")
+def _requested(payload: RunTurnInput, assistant: Message, group_id: str) -> list[ToolCallRecord]:
+    calls = assistant.tool_calls or []
+    if any(not _identity(call.id) for call in calls) or len({c.id for c in calls}) != len(calls):
+        raise ValueError("tool call IDs in one response must be unique and nonempty")
+    for call in calls:
+        if call.type != "function" or not _identity(call.function.name):
+            raise ValueError("expected a named tool function")
     return [
         ToolCallRecord(
             id=tool_call.id,
@@ -33,24 +40,49 @@ def _new_calls(payload: RunTurnInput, assistant: Message) -> list[ToolCallRecord
             turn_id=payload.turn_id,
             turn_index=payload.turn_index,
             name=tool_call.function.name,
-            args=_parse_tool_args(tool_call),
+            args=parse_arguments(tool_call.function.arguments),
         )
-        for tool_call in (assistant.tool_calls or [])
+        for tool_call in calls
     ]
 
 
 async def stored_calls(
     tx: ThreadProjections, payload: RunTurnInput, assistant: Message
 ) -> list[ToolCallRecord]:
-    if not assistant.tool_calls:
+    records = [
+        r for r in await tx.tool_calls.get_by_run(payload.run_id) if r.turn_id == payload.turn_id
+    ]
+    if not records and not assistant.tool_calls:
         return []
-    by_id = {
-        r.id: r
-        for r in await tx.tool_calls.get_by_run(payload.run_id)
-        if r.turn_id == payload.turn_id
-    }
-    # Preserve the model's order, even if the store returns the records out of order.
-    return [by_id[call.id] for call in assistant.tool_calls]
+    if not records or not _identity(records[0].group_id):
+        raise ValueError("missing recovered tool call group")
+    expected = _requested(payload, assistant, records[0].group_id)
+    by_id = {r.id: r for r in records}
+    if len(by_id) != len(records) or len(records) != len(expected):
+        raise ValueError("inconsistent recovered tool call set")
+    ordered = []
+    for request in expected:
+        record = by_id.get(request.id)
+        if record is None or (
+            record.agent_id,
+            record.thread_id,
+            record.run_id,
+            record.group_id,
+            record.turn_index,
+            record.name,
+            fingerprint(record.args),
+        ) != (
+            payload.agent_id,
+            payload.thread_id,
+            payload.run_id,
+            request.group_id,
+            payload.turn_index,
+            request.name,
+            fingerprint(request.args),
+        ):
+            raise ValueError("recovered tool call differs from the assistant request")
+        ordered.append(record)
+    return ordered
 
 
 async def _check_predecessor(tx: LockedThread, call_id: str) -> None:
@@ -99,10 +131,8 @@ async def allocate_calls(
     """Reserve IDs in a consistent order, then restore the model's order."""
     if not assistant.tool_calls:
         return assistant, []
-    records = _new_calls(payload, assistant)
+    records = _requested(payload, assistant, new_id("group"))
     offered = {record.id for record in records}
-    if len(records) != len(offered) or any(not key.strip() for key in offered):
-        raise ValueError("tool call IDs in one response must be unique and nonempty")
     assigned = {
         record.id: await _allocate(tx, record, offered)
         for record in sorted(records, key=lambda r: r.id)

@@ -3,10 +3,9 @@
 from __future__ import annotations
 
 import json
-from typing import cast
 
 from actant.infra.blocks import BLOCKS, Block, PromptBlock
-from actant.core import JSONObject, JSONValue
+from actant.llm.arguments import parse_arguments
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime.types.session import MessagePart, PartKind, WaitStatus
 
@@ -44,7 +43,7 @@ def message_to_parts(message: Message) -> list[MessagePart]:
                 kind=PartKind.TOOL_CALL,
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.function.name,
-                args=_args_to_object(tool_call.function.arguments),
+                args=parse_arguments(tool_call.function.arguments),
                 signature=tool_call.thought_signature,
             )
         )
@@ -172,31 +171,3 @@ def tool_result_content(result: object) -> str | list[PromptBlock]:
     :func:`~actant.llm.assets.prepare_messages` later resolves, otherwise its JSON."""
     blocks = tool_result_blocks(result)
     return list(blocks) if blocks else json.dumps(result)
-
-
-def _args_to_object(arguments: str) -> JSONObject:
-    try:
-        parsed = json.loads(arguments or "{}")
-    except json.JSONDecodeError:
-        return {}
-    if isinstance(parsed, dict):
-        return cast(JSONObject, _json_dict(parsed))
-    return {}
-
-
-def _json_dict(value: dict[str, object]) -> JSONObject:
-    result: JSONObject = {}
-    for key, item in value.items():
-        if _is_json_value(item):
-            result[key] = cast(JSONValue, item)
-    return result
-
-
-def _is_json_value(value: object) -> bool:
-    if value is None or isinstance(value, str | int | float | bool):
-        return True
-    if isinstance(value, list):
-        return all(_is_json_value(item) for item in value)
-    if isinstance(value, dict):
-        return all(isinstance(key, str) and _is_json_value(item) for key, item in value.items())
-    return False

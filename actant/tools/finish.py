@@ -24,16 +24,42 @@ DESCRIPTION = (
 )
 
 
+def deliverable_paths(raw: object) -> list[str]:
+    """Validate all paths before publishing. The sink receives only the basename."""
+    if not isinstance(raw, list):
+        raise ValueError("deliverables must be a list of workspace paths")
+    names: set[str] = set()
+    paths: list[str] = []
+    for path in raw:
+        if not isinstance(path, str) or "\0" in path or path.startswith("/"):
+            raise ValueError("each deliverable must be a relative workspace path")
+        parts = path.split("/")
+        name = parts[-1]
+        if not name.strip() or name == "." or ".." in parts:
+            raise ValueError("each deliverable must name a workspace file")
+        if name in names:
+            raise ValueError("deliverables need distinct filenames even in separate directories")
+        names.add(name)
+        paths.append(path)
+    return paths
+
+
 class _FinishInvocation(BaseToolInvocation[JSONObject, JSONObject]):
     def get_description(self) -> str:
         return "Finishing"
 
     async def execute(self) -> ToolResult:
-        paths = self.params.get("paths") or []
-        if not isinstance(paths, list) or not all(isinstance(p, str) for p in paths):
-            return ToolResult.fail("`paths` must be a list of workspace paths")
+        if not isinstance(self.params.get("summary"), str) or self.params.keys() - {
+            "summary",
+            "paths",
+        }:
+            return ToolResult.fail("finish expects a summary string and optional paths")
+        try:
+            paths = deliverable_paths(self.params.get("paths", []))
+        except ValueError as error:
+            return ToolResult.fail(str(error))
         return ToolResult.ok(
-            {"status": "done", "summary": self.params.get("summary", "")},
+            {"status": "done", "summary": self.params["summary"]},
             terminal=True,
             deliverables=paths,
         )
@@ -51,7 +77,7 @@ class FinishTool(BaseDeclarativeTool):
                     "paths": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "Workspace paths of the deliverables.",
+                        "description": "Relative workspace paths with distinct filenames.",
                     },
                 },
                 required=["summary"],

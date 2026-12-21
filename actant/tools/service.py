@@ -49,7 +49,7 @@ async def to_tool_result(
     pushes fail, without the call itself failing.
     """
     result = await _result(response, thread_id, store, max_image_bytes)
-    if response.terminal and response.error is None:
+    if response.terminal and result.is_success():
         result.metadata[MetadataKey.TERMINAL] = True
     if response.storage is not None:
         result.metadata[MetadataKey.STORAGE] = response.storage.model_dump(mode="json")
