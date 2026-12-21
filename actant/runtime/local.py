@@ -354,13 +354,13 @@ class LocalThreadRuntime:
                 break
 
             try:
-                terminal = await self._run_tool_group(payload, turn)
+                group_outcome = await self._run_tool_group(payload, turn)
             except Exception as error:
                 stop_reason = str(error.__cause__ or error)
                 outcome = RunOutcome.FAILED
                 break
-            if terminal:
-                outcome = RunOutcome.COMPLETED
+            if group_outcome is not None:
+                outcome = group_outcome
                 break
 
         result = await self._finalize_run(
@@ -466,7 +466,7 @@ class LocalThreadRuntime:
         except Exception as error:
             self._summary_failed(payload, error)
 
-    async def _run_tool_group(self, payload: ThreadInput, turn: TurnResult) -> bool:
+    async def _run_tool_group(self, payload: ThreadInput, turn: TurnResult) -> RunOutcome | None:
         """Admit every call, run what may run, then finalize the group once.
 
         A local call cannot be resumed by an external approval. Deny the request
@@ -487,6 +487,8 @@ class LocalThreadRuntime:
             )
             for spec in turn.tool_calls
         )
+        if any(a.cancelled for a in admits):
+            return RunOutcome.CANCELLED
         decisions = {a.tool_call_id: a.decision for a in admits}
 
         running = [
@@ -504,5 +506,6 @@ class LocalThreadRuntime:
         ]
         outcomes = await _drain(running)
         terminal = any(outcome.terminal for outcome in outcomes)
-        await self._tools.finalize_tool_group(ToolGroupInput.for_turn(payload, turn))
-        return terminal
+        if await self._tools.finalize_tool_group(ToolGroupInput.for_turn(payload, turn)):
+            return RunOutcome.CANCELLED
+        return RunOutcome.COMPLETED if terminal else None

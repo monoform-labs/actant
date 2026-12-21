@@ -576,6 +576,8 @@ class AdmitOutcome:
     # Set when ``decision == WAIT``; the prompt the external resolver
     # should display / use. Surfaces to ``on_tool_waiting`` hook.
     wait_request: dict[str, Any] | None = None
+    # A stop can arrive while the host is publishing the approval prompt.
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)

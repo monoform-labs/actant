@@ -53,7 +53,7 @@ async def _authorize(tx: LockedThread, ctx: CallContext) -> None:
         or effects.operation_id(record) != ctx.operation_id
         or not await effects.writable(tx, record, effect.expected)
     ):
-        raise LineageConflict("the delegating turn is no longer active")
+        raise LineageConflict("the delegating turn has stopped accepting children")
 
 
 async def _new_binding(parent: LockedThread, child: LockedThread, ctx: CallContext) -> bool:

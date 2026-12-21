@@ -15,9 +15,11 @@ from temporalio import activity
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
+from actant.runtime.temporal.activities import tool_groups
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import offered
 from actant.runtime.temporal.binding import attempt, bound_activity, retried_host
+from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.temporal.types import (
     ActivityName,
     AdmitDecision,
@@ -30,6 +32,7 @@ from actant.runtime.temporal.types import (
     ToolGroupInput,
 )
 from actant.runtime.types.context import TurnContext
+from actant.runtime.types.threads import AgentThread
 from actant.tools.admission import (
     ToolCallView,
     ToolCanExecute,
@@ -41,7 +44,6 @@ from actant.tools.admission import (
 from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
-_TERMINAL = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
 #: ``retry_safe``: the model decides what to do, knowing the effect is uncertain.
@@ -57,13 +59,40 @@ class ToolActivities:
     def __init__(self, context: ActivityContext) -> None:
         self.context = context
 
+    async def _load(
+        self, payload: AdmitInput | ExecuteInput | ResolveToolInput
+    ) -> ToolCallRecord | None:
+        """Check ownership before returning even a saved decision to a worker."""
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            if not await worker_owns_run(tx, payload.run_id):
+                return None
+            try:
+                record = await tx.tool_calls.get(payload.tool_call_id)
+            except KeyError:
+                return None
+            return record if _owns_call(payload, record) else None
+
     @activity.defn(name=ActivityName.ADMIT_TOOL)
     async def admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
+        """Check for a concurrent stop even after publishing a prompt."""
+        outcome = await self._admit(payload)
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            if await tx.receipts.get("closing", payload.run_id) and await worker_owns_run(
+                tx, payload.run_id
+            ):
+                return AdmitOutcome(payload.tool_call_id, AdmitDecision.DENY, cancelled=True)
+        return outcome
+
+    async def _admit(self, payload: AdmitInput) -> AdmitOutcome:
         """Classify one tool as allowed, blocked, or waiting."""
         stores = self.context.stores
-        record = await stores.tool_calls.get(payload.tool_call_id)
-        if not _owns_call(payload, record):
-            return AdmitOutcome(record.id, AdmitDecision.DENY)
+        record = await self._load(payload)
+        if record is None:
+            return AdmitOutcome(payload.tool_call_id, AdmitDecision.DENY)
         if record.status != ToolCallStatus.REQUESTED:
             return _admission_from_record(record)
         permitted = await self._offered(record)
@@ -113,7 +142,7 @@ class ToolActivities:
 
     async def _offered(self, record: ToolCallRecord) -> bool:
         async with self.context.stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-            return await offered(tx, record)
+            return await effects.writable(tx, record, record.status) and await offered(tx, record)
 
     async def _resolve(
         self, record: ToolCallRecord, permitted: bool
@@ -132,13 +161,11 @@ class ToolActivities:
         self, payload: AdmitInput, record: ToolCallRecord, permitted: bool
     ) -> AdmitOutcome:
         agent, tool = await self._resolve(record, permitted)
-        latest = await self.context.stores.tool_calls.get(record.id)
-        if latest != record:
-            return _admission_from_record(latest)
         try:
-            invocation = await tool.build(
-                record.args, await self._call_context(agent, tool, record)
-            )
+            ctx = await self._call_context(agent, tool, record)
+            if ctx is None:
+                return AdmitOutcome(record.id, AdmitDecision.DENY)
+            invocation = await tool.build(record.args, ctx)
         except Exception as exc:  # noqa: BLE001
             return AdmitOutcome(record.id, AdmitDecision.DENY, f"Tool build error: {exc}")
 
@@ -152,9 +179,8 @@ class ToolActivities:
             turn_id=record.turn_id,
             turn_index=record.turn_index,
         )
-        latest = await self.context.stores.tool_calls.get(record.id)
-        if latest != record:
-            return _admission_from_record(latest)
+        if await self._preparing(record) is None:
+            return AdmitOutcome(record.id, AdmitDecision.DENY)
         decision = await _tool_decision(tool, record, invocation, context)
         if decision.kind == ToolDecisionKind.EXECUTE:
             return AdmitOutcome(record.id, AdmitDecision.EXECUTE)
@@ -175,10 +201,10 @@ class ToolActivities:
     @activity.defn(name=ActivityName.EXECUTE_TOOL)
     async def execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
         """Execute and persist one previously admitted tool call."""
-        record = await self.context.stores.tool_calls.get(payload.tool_call_id)
-        if not _owns_call(payload, record):
-            return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
-        if record.status in _TERMINAL:
+        record = await self._load(payload)
+        if record is None:
+            return ExecuteOutcome(payload.tool_call_id, ExecuteStatus.FAILED)
+        if record.status in tool_groups.TERMINAL:
             return _outcome_from_record(record)
         if record.status != ToolCallStatus.RUNNING:
             return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
@@ -202,6 +228,8 @@ class ToolActivities:
                 ctx = await self._call_context(
                     agent, tool, record, payload.context, invocation_token=setup.token
                 )
+                if ctx is None:
+                    return await self._observed(record)
                 with calling(ctx):
                     invocation = await tool.build(record.args, ctx)
             except Exception as exc:  # noqa: BLE001
@@ -247,7 +275,7 @@ class ToolActivities:
                 record.run_id,
             ):
                 return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
-            if current.status in _TERMINAL:
+            if current.status in tool_groups.TERMINAL:
                 return _outcome_from_record(current)
             if bound_activity() is None:
                 return ExecuteOutcome(record.id, ExecuteStatus.PENDING)
@@ -256,7 +284,7 @@ class ToolActivities:
                     tx, current, record.status
                 ):
                     latest = await tx.tool_calls.get(record.id)
-                    if latest.status in _TERMINAL:
+                    if latest.status in tool_groups.TERMINAL:
                         return _outcome_from_record(latest)
                     return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
             await asyncio.sleep(0.25)
@@ -282,6 +310,23 @@ class ToolActivities:
             await events.on_tool_result(record.id, result, record.turn_id)
         return _outcome(record.id, result)
 
+    async def _preparing(
+        self, record: ToolCallRecord, token: str | None = None
+    ) -> AgentThread | None:
+        """Recheck a claim after resolver or sandbox work before calling application code."""
+        async with self.context.stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+            if not await effects.writable(tx, record, record.status):
+                return None
+            if token is not None:
+                effect = await effects.lookup(tx, record.id)
+                if (
+                    not effect
+                    or effect.token != token
+                    or effect.state != effects.EffectState.PREPARING
+                ):
+                    return None
+            return await tx.threads.get(record.agent_id, record.thread_id)
+
     async def _call_context(
         self,
         agent: AgentDefinition,
@@ -290,13 +335,18 @@ class ToolActivities:
         context: Mapping[str, Any] | None = None,
         *,
         invocation_token: str | None = None,
-    ) -> CallContext:
+    ) -> CallContext | None:
         """What the tool is being built for. The sandbox is opened only for tools
         that declared they need it, so a plain tool never waits on one."""
-        thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
+        thread = await self._preparing(record, invocation_token)
+        if thread is None:
+            return None
         sandbox = None
         if getattr(tool, "needs_sandbox", False):
             sandbox = await self.context.sandbox_for(agent, thread, run_id=record.run_id)
+            thread = await self._preparing(record, invocation_token)
+            if thread is None:
+                return None
         return CallContext(
             agent_id=record.agent_id,
             thread_id=record.thread_id,
@@ -370,11 +420,11 @@ class ToolActivities:
     @activity.defn(name=ActivityName.RESOLVE_TOOL)
     async def resolve_tool(self, payload: ResolveToolInput) -> ExecuteOutcome:
         """Deliver exactly one decision to the waiting call's callback."""
-        record = await self.context.stores.tool_calls.get(payload.tool_call_id)
+        record = await self._load(payload)
         chosen = payload.resolution
-        if not _owns_call(payload, record) or (chosen and chosen.tool_call_id != record.id):
-            return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
-        if record.status in _TERMINAL:
+        if record is None or (chosen and chosen.tool_call_id != record.id):
+            return ExecuteOutcome(payload.tool_call_id, ExecuteStatus.FAILED)
+        if record.status in tool_groups.TERMINAL:
             return _outcome_from_record(record)
         if record.status != ToolCallStatus.WAITING:
             return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
@@ -404,6 +454,8 @@ class ToolActivities:
                 if callable(callback)
                 else None
             )
+            if callable(callback) and ctx is None:
+                return await self._observed(record)
         except Exception as exc:  # noqa: BLE001 -- setup failed before the callback
             return await self._settle(record, setup, ToolResult.fail(f"on_resolve failed: {exc}"))
 
@@ -434,34 +486,9 @@ class ToolActivities:
         return await self._settle(record, invoking, result)
 
     @activity.defn(name=ActivityName.FINALIZE_TOOL_GROUP)
-    async def finalize_tool_group(self, group_id: ToolGroupInput | str) -> None:
-        """Old activities carry only a short group ID, which is not unique."""
-        calls = self.context.stores.tool_calls
-        if isinstance(group_id, str):
-            # A different run can still be executing a colliding group.
-            records = [r for r in await calls.get_group(group_id) if r.status in _TERMINAL]
-        else:
-            owner = group_id
-            records = [
-                r
-                for r in await calls.get_by_run(owner.run_id)
-                if (r.agent_id, r.thread_id, r.turn_id, r.group_id)
-                == (owner.agent_id, owner.thread_id, owner.turn_id, owner.group_id)
-            ]
-            if sorted(r.id for r in records) != sorted(owner.call_ids) or any(
-                r.status not in _TERMINAL for r in records
-            ):
-                raise ValueError("tool group is incomplete or has changed ownership")
-        for record in sorted(records, key=lambda item: item.id):
-            result = record.result if isinstance(record.result, dict) else {"error": "No result"}
-            await self.context.stores.messages.append_tool_result(
-                record.agent_id,
-                record.thread_id,
-                record.turn_id,
-                record.id,
-                record.name,
-                result,
-            )
+    async def finalize_tool_group(self, group_id: ToolGroupInput | str) -> bool | None:
+        """True if the cancellation activity must close and repair this group."""
+        return await tool_groups.publish(self.context.stores, group_id)
 
 
 def _admission_from_record(record: ToolCallRecord) -> AdmitOutcome:

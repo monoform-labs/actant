@@ -13,6 +13,7 @@ from actant.runtime.admission import operation_id as scoped_id
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.generations import generation, latest_run_id
+from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.types.threads import RunStatus, ThreadStatus
 from actant.tools.base import ToolResult
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -126,7 +127,10 @@ async def _store(tx: LockedThread, effect: ToolEffect) -> ToolEffect:
     return effect
 
 
-async def writable(tx: LockedThread, record: ToolCallRecord, expected: ToolCallStatus) -> bool:
+async def writable(
+    tx: LockedThread, record: ToolCallRecord, expected: ToolCallStatus, *, settling: bool = False
+) -> bool:
+    """A selected stop blocks new work while an invocation can still attest its result."""
     if (record.agent_id, record.thread_id) != (tx.agent_id, tx.thread_id):
         return False
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
@@ -134,6 +138,8 @@ async def writable(tx: LockedThread, record: ToolCallRecord, expected: ToolCallS
         thread.status != ThreadStatus.ACTIVE
         or thread.active_run_id != record.run_id
         or await latest_run_id(tx, thread) != record.run_id
+        or not await worker_owns_run(tx, record.run_id)
+        or (not settling and await tx.receipts.get("closing", record.run_id) is not None)
     ):
         return False
     try:
@@ -235,7 +241,7 @@ async def finish(
     """Publish the call result and effect disposition as one decision."""
     async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
         if await lookup(tx, record.id) != effect or not await writable(
-            tx, record, effect.expected
+            tx, record, effect.expected, settling=effect.state == EffectState.INVOKING
         ):
             return False
         if effect.state != EffectState.INVOKING and (

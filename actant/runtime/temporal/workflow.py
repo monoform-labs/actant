@@ -515,6 +515,13 @@ class AgentThreadWorkflow:
 
             try:
                 should_stop = await self._run_tool_group(payload, turn)
+            except ApplicationError:
+                # A local group's exhausted write can surface directly, with no
+                # ActivityError wrapper. Older histories ended the workflow here.
+                if not workflow.patched("actant-repair-group-failure-v1"):
+                    raise
+                self._stop_reason = "Tool result publication failed"
+                return RunOutcome.FAILED
             except ActivityError as error:
                 if _cancelled_activity(error):
                     raise
@@ -569,6 +576,8 @@ class AgentThreadWorkflow:
                 admits[outcome.tool_call_id] = outcome
             except ActivityError as error:
                 admission_error = error
+        if any(a.cancelled for a in admits.values()):
+            raise _StopSelected
         if admission_error is not None:
             raise admission_error
 
@@ -632,7 +641,7 @@ class AgentThreadWorkflow:
 
         # 4. Finalize the group — appends tool_result messages in
         #    sorted-by-id order, closing the transcript invariant.
-        await workflow.execute_local_activity_method(
+        selected = await workflow.execute_local_activity_method(
             ToolActivities.finalize_tool_group,
             ToolGroupInput.for_turn(payload, turn)
             if workflow.patched("actant-scoped-tool-groups-v1")
@@ -640,6 +649,8 @@ class AgentThreadWorkflow:
             start_to_close_timeout=_FINALIZE_TIMEOUT,
             retry_policy=RetryPolicy(maximum_attempts=2),
         )
+        if selected:
+            raise _StopSelected
         return terminal_tool
 
     async def _resolve_tool(

@@ -10,7 +10,7 @@ import subprocess
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -332,11 +332,11 @@ async def _context_access(
         return LocalSandbox(Path("/tmp"))
 
     monkeypatch.setattr(context, "sandbox_for", sandbox_for)
-    record = SimpleNamespace(
-        agent_id="author", thread_id=thread_id, run_id=owner, id="tc", turn_id="t"
-    )
+    record = ToolCallRecord(f"tc-{owner}", "g", owner, "author", thread_id, "t", 1, "tool", {})
+    await stores.tool_calls.save(record)
     tool = SimpleNamespace(needs_sandbox=True)
-    ctx = await ToolActivities(context)._call_context(agent, tool, cast(ToolCallRecord, record))
+    ctx = await ToolActivities(context)._call_context(agent, tool, record)
+    assert ctx is not None
     return ctx.sandbox_access
 
 
