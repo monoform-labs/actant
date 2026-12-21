@@ -13,7 +13,7 @@ from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.generations import Generation, SandboxGrant, current, generation
 from actant.runtime.temporal.binding import bound_activity
 from actant.runtime.temporal.types import ActivityName
-from actant.runtime.types.threads import AgentThread
+from actant.runtime.types.threads import AgentRun, AgentThread, RunStatus, ThreadStatus
 
 _WORKER_ACTIVITIES = frozenset(ActivityName)
 
@@ -62,6 +62,20 @@ def closed_execution(description: WorkflowExecutionDescription, owner: Generatio
             scope=owner.scope,
         )
         in _CLOSED
+    )
+
+
+def belongs_to_thread(run: AgentRun, thread: AgentThread) -> bool:
+    return (run.agent_id, run.thread_id) == (thread.agent_id, thread.id)
+
+
+def is_active_run(thread: AgentThread, run: AgentRun) -> bool:
+    """Check the projections. Worker ownership needs a separate check under the lock."""
+    return (
+        belongs_to_thread(run, thread)
+        and thread.active_run_id == run.id
+        and thread.status == ThreadStatus.ACTIVE
+        and run.status == RunStatus.ACTIVE
     )
 
 
