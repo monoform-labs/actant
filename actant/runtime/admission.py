@@ -11,11 +11,14 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
+from actant.infra.blocks import BLOCKS
+
 import actant.runtime.notes as notes
 from actant.runtime.addresses import receiving_route
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
+from actant.runtime.types.threads import AgentThread
 
 
 class SubmissionState(StrEnum):
@@ -73,6 +76,7 @@ class Envelope:
 
 
 _ENVELOPE = TypeAdapter(Envelope)
+_MESSAGE = TypeAdapter(InboundMessage)
 
 
 def operation_id(agent_id: str, thread_id: str, key: str) -> str:
@@ -103,6 +107,19 @@ async def lookup(tx: LockedThread, request_id: str) -> MessageReceipt | None:
     return decode(row).receipt if row else None
 
 
+async def pending_spawn(tx: LockedThread) -> MessageReceipt | None:
+    """Only a start with duplicate rejection can authorize the first brief."""
+    first = await tx.receipts.get("spawn", "first")
+    if first is None:
+        return None
+    receipt = await lookup(tx, str(first.data["request_id"]))
+    if receipt is None:
+        raise ValueError("missing spawn receipt")
+    if receipt.state == SubmissionState.ACCEPTED and not receipt.execution_id:
+        return receipt
+    return None
+
+
 async def accepted_message(
     tx: LockedThread, key: str
 ) -> tuple[MessageReceipt, InboundMessage] | None:
@@ -114,6 +131,20 @@ async def accepted_message(
     return saved.receipt, saved.message
 
 
+@dataclass(frozen=True)
+class Prepared:
+    """Validation is read-only so a caller may handle rejection and keep its transaction."""
+
+    tx: LockedThread
+    receipt: MessageReceipt
+    rows: tuple[Receipt, ...] = ()
+
+    async def publish(self) -> tuple[MessageReceipt, bool]:
+        for row in self.rows:
+            await self.tx.receipts.put(row)
+        return self.receipt, bool(self.rows)
+
+
 async def accept(
     tx: LockedThread,
     settings: ThreadInput,
@@ -122,11 +153,73 @@ async def accept(
     scope: str,
     workflow_id: str,
 ) -> tuple[MessageReceipt, bool]:
-    """Commit a receipt and its wake-up intent alongside any caller-owned projection writes."""
+    pending = await prepare(tx, settings, message, scope=scope, workflow_id=workflow_id)
+    return await pending.publish()
+
+
+def _matches_sandbox(owner: AgentThread | ThreadInput, requested: ThreadInput) -> bool:
+    return requested.sandbox_id in (None, owner.sandbox_id) and requested.sandbox_access in (
+        None,
+        owner.sandbox_access,
+    )
+
+
+async def _established(tx: LockedThread) -> AgentThread | None:
+    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+    if (
+        thread.active_run_id is not None
+        or thread.sandbox_access is not None
+        or thread.sandbox_id is not None
+        or thread.turn_count
+        or await tx.receipts.get("owner", "current")
+        or await tx.runs.latest_id(tx.agent_id, tx.thread_id) is not None
+    ):
+        return thread
+    return None
+
+
+async def _check_sandbox(tx: LockedThread, settings: ThreadInput) -> None:
+    if settings.sandbox_id == "":
+        raise ValueError("an external sandbox requires a nonempty ID")
+    if settings.sandbox_id is None and settings.sandbox_access is None:
+        return
+    if thread := await _established(tx):
+        if not _matches_sandbox(thread, settings):
+            raise ValueError("the thread already has a different sandbox or access policy")
+        return
+    # Any earlier admission could become the opening if its predecessors are withdrawn.
+    pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+    if any(not _matches_sandbox(decode(row).settings, settings) for row in pending):
+        raise ValueError("queued work requires a different sandbox or access policy")
+
+
+async def opening_settings(tx: LockedThread, batch: list[InboundMessage]) -> ThreadInput | None:
+    """A retried wake can carry settings for an entirely different, withdrawn request."""
+    for message in batch:
+        if message.request_id is not None:
+            _, item = await _owned(tx, message)
+            return item.settings
+    return None
+
+
+async def prepare(
+    tx: LockedThread,
+    settings: ThreadInput,
+    message: InboundMessage,
+    *,
+    scope: str,
+    workflow_id: str,
+) -> Prepared:
+    """Validate and encode every row before publishing the first one."""
     if (settings.agent_id, settings.thread_id) != (tx.agent_id, tx.thread_id):
         raise ValueError("inbound settings belong to another thread")
     if message.request_id is not None or message.position is not None:
         raise ValueError("the store assigns the request ID and sequence")
+    # A dataclass constructor accepts arbitrary values. Validate its fields
+    # and the storage vocabulary before persisting a retriable wake.
+    message = _MESSAGE.validate_python(vars(message))
+    if isinstance(message.content, list):
+        BLOCKS.validate_python(message.content)
     key = message.key
     request_id = (
         operation_id(tx.agent_id, tx.thread_id, key) if key is not None else "msg_" + uuid4().hex
@@ -145,8 +238,9 @@ async def accept(
             or original.context != settings.context
         ):
             raise MessageConflict(saved.receipt)
-        return saved.receipt, False
+        return Prepared(tx, saved.receipt)
 
+    await _check_sandbox(tx, settings)
     head = await tx.receipts.get("sequence", "inbox")
     if head and (head.scope, head.data.get("workflow")) != (scope, workflow_id):
         # This also validates a queue created before the cursor stored its route.
@@ -155,22 +249,21 @@ async def accept(
             (row.scope, decode(row).receipt.workflow_id) != (scope, workflow_id) for row in pending
         ):
             raise ValueError("drain the pending inbox before changing its route")
+    rows = []
     if message.source == notes.SOURCE:
-        await notes.bind(tx, message, request_id)
+        rows.append(await notes.binding(tx, message, request_id))
     position = 1 if head is None else head.position + 1
-    await tx.receipts.put(
+    rows.append(
         Receipt("sequence", "inbox", {"workflow": workflow_id}, position=position, scope=scope)
     )
     receipt = MessageReceipt(tx.agent_id, tx.thread_id, request_id, position, workflow_id)
     message = replace(message, request_id=request_id, position=position)
-    await tx.receipts.put(
-        encode(Envelope(receipt, message, settings), scope=scope, ready_at=time.time())
-    )
-    return receipt, True
+    rows.append(encode(Envelope(receipt, message, settings), scope=scope, ready_at=time.time()))
+    return Prepared(tx, receipt, tuple(rows))
 
 
 async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[InboundMessage]:
-    """Recover the accepted prefix through the newest valid wake, even if signals reorder."""
+    """Recover the accepted prefix and refuse grants incompatible with a committed owner."""
     legacy = [m for m in offered if m.request_id is None]
     bound = 0
     for msg in offered:
@@ -185,6 +278,7 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
         return legacy
     rows = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
     route = receiving_route()
+    binding: ThreadInput | AgentThread | None = None
     batch = []
     for row in rows:
         if row.position > bound:
@@ -192,6 +286,24 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
         item = decode(row)
         if route is not None and route != (row.scope, item.receipt.workflow_id):
             break
+        if row.position == 1 and item.message not in offered and await pending_spawn(tx):
+            # An unrelated signal may not carry a still-unconfirmed spawn through
+            # prefix recovery. The original worker can claim before its RPC returns.
+            break
+        if binding is None:
+            binding = await _established(tx) or item.settings
+        if not _matches_sandbox(binding, item.settings):
+            if isinstance(binding, ThreadInput):
+                # This earlier input might still be cancelled before acquisition.
+                break
+            failed = replace(
+                item.receipt,
+                state=SubmissionState.FAILED,
+                reason="the thread acquired a different sandbox or access policy",
+            )
+            await notes.withdrawn(tx, item.message)
+            await tx.receipts.put(encode(replace(item, receipt=failed), scope=row.scope))
+            continue
         batch.append(item.message)
     return [*legacy, *batch]
 

@@ -26,17 +26,19 @@ class Note:
 _NOTE = TypeAdapter(Note)
 
 
-async def _save(tx: LockedThread, note: Note) -> Note:
+def _row(note: Note) -> Receipt:
     state = "recorded" if note.message_id else "admitted" if note.request_id else "pending"
-    await tx.receipts.put(
-        Receipt(
-            "note",
-            note.key,
-            _NOTE.dump_python(note, mode="json"),
-            state=state,
-            position=note.position,
-        )
+    return Receipt(
+        "note",
+        note.key,
+        _NOTE.dump_python(note, mode="json"),
+        state=state,
+        position=note.position,
     )
+
+
+async def _save(tx: LockedThread, note: Note) -> Note:
+    await tx.receipts.put(_row(note))
     return note
 
 
@@ -90,7 +92,7 @@ async def record_notes(tx: LockedThread) -> None:
     await flush(tx)
 
 
-async def bind(tx: LockedThread, message: InboundMessage, request_id: str) -> None:
+async def binding(tx: LockedThread, message: InboundMessage, request_id: str) -> Receipt:
     """A single wake can authorize the first queued note. Later ones follow it in order."""
     if (await tx.threads.get(tx.agent_id, tx.thread_id)).active_run_id:
         raise ValueError("cannot wake a running thread with a note")
@@ -100,7 +102,7 @@ async def bind(tx: LockedThread, message: InboundMessage, request_id: str) -> No
     first = pending[0]
     if (message.key, message.content, message.tag) != (first.key, first.content, first.tag):
         raise ValueError("a wake must identify the first pending note")
-    await _save(tx, replace(first, request_id=request_id))
+    return _row(replace(first, request_id=request_id))
 
 
 async def projected(tx: LockedThread, message: InboundMessage, message_id: str) -> None:

@@ -54,3 +54,72 @@ async def test_spawn_lost_reply_before_the_first_poll(stores, monkeypatch, cance
         assert [text for role, text in await transcript(stores) if role == "user"] == (
             [] if cancel else ["first"]
         )
+
+
+async def test_a_later_signal_cannot_admit_a_brief_while_the_server_rejects_spawn(
+    stores, monkeypatch
+):
+    import actant.runtime.admission as admission
+    import actant.runtime.dispatch as dispatch
+    from worker_fixtures import worker, wait
+
+    reached, release = asyncio.Event(), asyncio.Event()
+    starts = []
+
+    async def reject(client, item, queue):
+        starts.append(item.receipt)
+        reached.set()
+        await wait(release)
+        return None
+
+    monkeypatch.setattr(dispatch, "_spawn", reject)
+    async with worker(context(stores)) as (runtime, _):
+        first = asyncio.create_task(runtime.spawn("a", "t", "rejected"))
+        try:
+            await wait(reached)
+            async with stores.thread_transaction("a", "t") as tx:
+                following = await runtime.admit_message(tx, "next", key="second")
+                saved = await admission.accepted_message(tx, "second")
+                assert saved
+                assert await admission.available(tx, [saved[1]]) == []
+            with pytest.raises(DeliveryPending) as raised:
+                await runtime.dispatch_message(following)
+            assert raised.value.receipt == following
+        finally:
+            release.set()
+            await first
+        rejected = await runtime.message_receipt("a", "t", request_id=starts[0].request_id)
+        assert rejected and rejected.state == "failed" and rejected.run_id is None
+        sent = await runtime.dispatch_message(following)
+        handle = runtime.client.get_workflow_handle(sent.workflow_id)
+        assert await asyncio.wait_for(handle.result(), 10) == "stopped"
+        assert [text for role, text in await transcript(stores) if role == "user"] == ["next"]
+
+
+@pytest.mark.parametrize("change", ["queue", "settings"])
+async def test_same_carry_message_alone_is_not_a_spawn_acknowledgement(change):
+    from dataclasses import replace
+    from actant.runtime.admission import Envelope, MessageReceipt
+    from actant.runtime.dispatch import _spawn
+    from actant.runtime.temporal.types import InboundMessage, ThreadInput
+
+    queue = uuid4().hex
+    receipt = MessageReceipt("a", "t", "one", 1, uuid4().hex)
+    message = InboundMessage("brief", request_id="one", position=1)
+    settings = ThreadInput("a", "t", sandbox_id="expected")
+    async with await WorkflowEnvironment.start_local() as server:
+        handle = await server.client.start_workflow(
+            AgentThreadWorkflow.run,
+            replace(settings, carry_inbox=[message]),
+            id=receipt.workflow_id,
+            task_queue=queue,
+        )
+        try:
+            duplicate = Envelope(receipt, message, settings)
+            if change == "queue":
+                queue = uuid4().hex
+            else:
+                duplicate = replace(duplicate, settings=replace(settings, sandbox_id="other"))
+            assert await _spawn(server.client, duplicate, queue) is None
+        finally:
+            await handle.terminate()

@@ -230,6 +230,7 @@ class RunActivities:
         retire: str | None = None,
     ) -> StartedRun:
         batch = await admission.available(tx, payload.opening) if payload.opening else []
+        opening = await admission.opening_settings(tx, batch) or payload
         try:
             run = await tx.runs.create(
                 payload.agent_id,
@@ -247,12 +248,12 @@ class RunActivities:
             await self._retire_owner(tx, thread, retire)
         thread.active_run_id = payload.run_id
         thread.status = ThreadStatus.ACTIVE
-        if payload.parent_thread_id and thread.parent_thread_id is None:
-            thread.parent_thread_id = payload.parent_thread_id
-        if payload.sandbox_id and thread.sandbox_id is None:
-            thread.sandbox_id = payload.sandbox_id
-        if payload.sandbox_access and thread.sandbox_access is None:
-            thread.sandbox_access = payload.sandbox_access
+        if opening.parent_thread_id and thread.parent_thread_id is None:
+            thread.parent_thread_id = opening.parent_thread_id
+        if opening.sandbox_id and thread.sandbox_id is None:
+            thread.sandbox_id = opening.sandbox_id
+        if opening.sandbox_access and thread.sandbox_access is None:
+            thread.sandbox_access = opening.sandbox_access
         await tx.threads.update(thread)
         started = StartedRun(
             thread.turn_count,

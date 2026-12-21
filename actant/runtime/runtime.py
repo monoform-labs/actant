@@ -474,18 +474,12 @@ class AgentRuntime:
             self._legacy_workflow_id(tx.agent_id, tx.thread_id),
             self._scope,
         )
-        receipt, created = await admission.accept(
+        receipt, created = await lineage.admit(
             tx,
             settings,
             message,
             scope=self._scope,
             workflow_id=workflow_id,
-        )
-        await lineage.attach(
-            tx,
-            receipt,
-            created=created,
-            thread_id=parent_thread_id,
             parent=parent,
             run_id=parent_run_id,
             turn_id=parent_turn_id,
@@ -767,7 +761,9 @@ def _inbound(
     content: str | list[Block], tag: str | None, key: str | None = None
 ) -> InboundMessage:
     return InboundMessage(
-        content=BLOCKS.dump_python(content, mode="json") if isinstance(content, list) else content,
+        content=BLOCKS.dump_python(BLOCKS.validate_python(content), mode="json")
+        if isinstance(content, list)
+        else content,
         tag=tag,
         key=key,
     )

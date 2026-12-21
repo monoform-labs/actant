@@ -6,11 +6,11 @@ from dataclasses import dataclass
 
 from pydantic import TypeAdapter
 
-from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState
+from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState, prepare
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 import actant.runtime.temporal.generations as generations
-from actant.runtime.temporal.types import InboundMessage
+from actant.runtime.temporal.types import InboundMessage, ThreadInput
 from actant.runtime.types.threads import AgentThread, ThreadStatus
 
 
@@ -135,7 +135,33 @@ async def _resolve(
     return Parent(thread_id, parent.agent_id, current, owner.number if owner else None)
 
 
-async def attach(
+async def admit(
+    tx: LockedThread,
+    settings: ThreadInput,
+    message: InboundMessage,
+    *,
+    scope: str,
+    workflow_id: str,
+    parent: LockedThread | None = None,
+    run_id: str | None = None,
+    turn_id: str | None = None,
+    tool_call_id: str | None = None,
+) -> tuple[MessageReceipt, bool]:
+    pending = await prepare(tx, settings, message, scope=scope, workflow_id=workflow_id)
+    await _attach(
+        tx,
+        pending.receipt,
+        created=bool(pending.rows),
+        thread_id=settings.parent_thread_id,
+        parent=parent,
+        run_id=run_id,
+        turn_id=turn_id,
+        tool_call_id=tool_call_id,
+    )
+    return await pending.publish()
+
+
+async def _attach(
     tx: LockedThread,
     receipt: MessageReceipt,
     *,
@@ -183,11 +209,6 @@ async def attach(
             active = await read(tx, "lineage", thread.active_run_id)
             if not await _same_delegation(parent, active, related):
                 raise LineageConflict("a different parent owns the active run")
-        if not related.matches(thread):
-            thread.parent_thread_id = thread_id
-            thread.parent_turn_id = turn_id
-            thread.parent_tool_call_id = tool_call_id
-            await tx.threads.update(thread)
 
     pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
     for row in pending:
@@ -195,14 +216,18 @@ async def attach(
             other = await read(tx, "parent", row.key)
             if other is not None and not await _same_delegation(parent, other, related):
                 raise LineageConflict("queued work belongs to a different parent")
-    await tx.receipts.put(
-        Receipt(
-            "parent",
-            receipt.request_id,
-            _PARENT.dump_python(related, mode="json"),
-            position=receipt.position,
-        )
+    link = Receipt(
+        "parent",
+        receipt.request_id,
+        _PARENT.dump_python(related, mode="json"),
+        position=receipt.position,
     )
+    if thread_id is not None and not related.matches(thread):
+        thread.parent_thread_id = thread_id
+        thread.parent_turn_id = turn_id
+        thread.parent_tool_call_id = tool_call_id
+        await tx.threads.update(thread)
+    await tx.receipts.put(link)
 
 
 async def assign(

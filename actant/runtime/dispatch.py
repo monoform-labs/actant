@@ -11,7 +11,14 @@ from temporalio.common import WorkflowIDReusePolicy
 from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
-from actant.runtime.admission import Envelope, MessageReceipt, SubmissionState, decode, encode
+from actant.runtime.admission import (
+    Envelope,
+    MessageReceipt,
+    SubmissionState,
+    decode,
+    encode,
+    pending_spawn,
+)
 from actant.runtime.interfaces.receipts import Due
 from actant.runtime.interfaces.stores import RuntimeStores
 from actant.runtime.temporal.types import SignalName, ThreadInput
@@ -43,10 +50,11 @@ async def _running(client: Client, receipt: MessageReceipt) -> bool:
 
 async def _spawn(client: Client, item: Envelope, queue: str) -> str | None:
     """Retain server-side duplicate rejection even if earlier store rows are gone."""
+    opening = replace(item.settings, carry_inbox=[item.message])
     try:
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            replace(item.settings, carry_inbox=[item.message]),
+            opening,
             id=item.receipt.workflow_id,
             task_queue=queue,
             id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
@@ -59,10 +67,13 @@ async def _spawn(client: Client, item: Envelope, queue: str) -> str | None:
         existing = client.get_workflow_handle(item.receipt.workflow_id, run_id=error.run_id)
         event = await anext(existing.fetch_history_events(page_size=1))
         start = event.workflow_execution_started_event_attributes
-        if start.workflow_type.name != AgentThreadWorkflow.__name__:
+        if (
+            start.workflow_type.name != AgentThreadWorkflow.__name__
+            or start.task_queue.name != queue
+        ):
             return None
         [settings] = await client.data_converter.decode(start.input.payloads, [ThreadInput])
-        return error.run_id if item.message in settings.carry_inbox else None
+        return error.run_id if settings == opening else None
     execution = handle.result_run_id or handle.run_id
     if not execution:
         raise RuntimeError("no execution ID in spawn acknowledgement")
@@ -95,8 +106,12 @@ async def wake(
         elif row.ready_at is None or row.ready_at > due_by:
             return receipt
         token = uuid4().hex
-        first = await tx.receipts.get("spawn", "first") if receipt.position == 1 else None
-        spawn = first is not None and first.data.get("request_id") == receipt.request_id
+        first = await pending_spawn(tx)
+        if first and first.request_id != receipt.request_id:
+            # The first request may still be rejected by the server. A signal
+            # with start here could win the race and defeat duplicate rejection.
+            raise DeliveryPending(receipt)
+        spawn = first is not None
         await tx.receipts.put(
             replace(row, data={**row.data, "sending": token}, ready_at=time.time() + RETRY_AFTER)
         )

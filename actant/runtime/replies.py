@@ -109,7 +109,7 @@ async def at_close(tx: LockedThread, run_id: str, outcome: str) -> admission.Mes
         return None
     first = pending[0]
     settings = _SETTINGS.validate_python(intent.data["settings"])
-    receipt, created = await admission.accept(
+    receipt, created = await lineage.admit(
         tx,
         settings,
         InboundMessage(first.content, tag=first.tag, key=first.key, source=notes.SOURCE),
@@ -120,15 +120,5 @@ async def at_close(tx: LockedThread, run_id: str, outcome: str) -> admission.Mes
         raise admission.MessageConflict(receipt)
     await tx.receipts.put(
         Receipt("reply_origin", receipt.request_id, {"run": run_id}, position=owner.number)
-    )
-    await lineage.attach(
-        tx,
-        receipt,
-        created=True,
-        thread_id=None,
-        parent=None,
-        run_id=None,
-        turn_id=None,
-        tool_call_id=None,
     )
     return receipt
