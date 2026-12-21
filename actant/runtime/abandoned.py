@@ -5,7 +5,7 @@ import time
 
 from temporalio.client import Client, WorkflowExecutionStatus
 
-from actant.runtime import replies
+import actant.runtime.replies as replies
 from actant.runtime.cancellation import repair_calls
 from actant.runtime.interfaces.receipts import Due
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
