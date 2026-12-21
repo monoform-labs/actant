@@ -38,7 +38,7 @@ from actant.runtime.completion import RunCompletion
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
-from actant.runtime.temporal.activities import summary_jobs
+import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import (
     decide,
