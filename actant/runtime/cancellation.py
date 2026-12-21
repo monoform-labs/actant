@@ -5,7 +5,8 @@ from __future__ import annotations
 from types import EllipsisType
 
 from actant.runtime.interfaces.receipts import Receipt
-from actant.runtime import effects, resources
+import actant.runtime.effects as effects
+import actant.runtime.resources as resources
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import record_completion
 from actant.runtime.temporal.generations import current, latest_run_id
