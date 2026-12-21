@@ -14,6 +14,9 @@ dependencies = [
   "asyncpg>=0.30",
 ]
 
+[dependency-groups]
+dev = ["pyright==1.1.411"]
+
 [tool.uv.sources]
 actant = { path = "../../..", editable = true }
 
