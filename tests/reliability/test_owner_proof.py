@@ -1,5 +1,7 @@
 """Positive owner evidence must agree on execution, route, status and closure."""
 
+from dataclasses import replace
+from temporalio.testing import ActivityEnvironment
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
@@ -30,7 +32,10 @@ from actant.runtime.temporal.types import StartedRun
 )
 async def test_replacement_evidence_cannot_cross_routes(monkeypatch, different):
     owner = Generation(1, "r", "w", "prior", StartedRun(0, 1), delivery_scope("n", "q"))
-    info = SimpleNamespace(workflow_id="w", workflow_run_id="next", task_queue="q", namespace="n")
+    env = ActivityEnvironment()
+    env.info = replace(
+        env.info, workflow_id="w", workflow_run_id="next", task_queue="q", namespace="n"
+    )
     prior = SimpleNamespace(
         id="w",
         run_id="prior",
@@ -55,17 +60,15 @@ async def test_replacement_evidence_cannot_cross_routes(monkeypatch, different):
         latest.close_time = 1
     elif different != "control":
         actor, field = different.split("-")
-        setattr(
-            {"candidate": info, "prior": prior, "latest": latest}[actor],
-            "task_queue" if field == "queue" else field,
-            "other",
-        )
+        name = "task_queue" if field == "queue" else field
+        if actor == "candidate":
+            env.info = replace(env.info, **{name: "other"})
+        else:
+            setattr({"prior": prior, "latest": latest}[actor], name, "other")
     client = Mock()
     client.get_workflow_handle.return_value.describe = AsyncMock(side_effect=[prior, latest])
-    monkeypatch.setattr(activity, "in_activity", lambda: True)
-    monkeypatch.setattr(activity, "info", lambda: info)
     monkeypatch.setattr(activity, "client", lambda: client, raising=False)
-    assert await can_replace(owner) == (different == "control")
+    assert await env.run(can_replace, owner) == (different == "control")
     if different.startswith("candidate-"):
         client.get_workflow_handle.assert_not_called()
 
@@ -74,8 +77,6 @@ async def test_replacement_evidence_cannot_cross_routes(monkeypatch, different):
     "changed", ["workflow_id", "workflow_run_id", "task_queue", "namespace", "local"]
 )
 async def test_same_logical_id_does_not_grant_another_execution_a_replay(stores, changed):
-    from dataclasses import replace
-    from temporalio.testing import ActivityEnvironment
     from actant.runtime.temporal.activities.runs import RunActivities
     from actant.runtime.temporal.activities.threads import ThreadActivities
     from actant.runtime.temporal.types import ClaimInboxInput, InboundMessage, StartRunInput
