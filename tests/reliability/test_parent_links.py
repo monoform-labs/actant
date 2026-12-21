@@ -141,3 +141,21 @@ async def test_same_numeric_value_cannot_hide_a_damaged_generation(stores):
             await runtime.admit_message(
                 child, "second", parent_thread_id="p", parent=parent, key="two"
             )
+
+
+async def test_queued_parent_check_rebinds_scope_and_parent_for_each_writer(stores):
+    runtime = AgentRuntime(client=Mock(), stores=stores)
+    scopes = [("a", "t", None), ("b", "t", "p"), ("a", "s", "q")]
+    for agent, thread, parent in scopes:
+        async with stores.thread_transaction(agent, thread) as tx:
+            await runtime.admit_message(tx, "first", key="first", parent_thread_id=parent)
+
+    # Reusing a prior decision or either half of its scope could let an
+    # independent message join a queue that belongs to a different parent.
+    for agent, thread, parent in scopes:
+        async with stores.thread_transaction(agent, thread) as tx:
+            if parent is not None:
+                with pytest.raises(lineage.LineageConflict, match="different parent"):
+                    await runtime.admit_message(tx, "independent", key="bad")
+            second = await runtime.admit_message(tx, "next", key="next", parent_thread_id=parent)
+            assert second.position == 2
