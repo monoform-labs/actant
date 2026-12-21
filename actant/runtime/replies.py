@@ -72,13 +72,6 @@ async def arm(
     )
 
 
-async def retire(tx: LockedThread, run_id: str) -> None:
-    """A replacing execution already has input. Keep the note without an extra wake."""
-    intent = await tx.receipts.get("reply", run_id)
-    if intent and intent.state == "pending":
-        await tx.receipts.put(replace(intent, state="settled"))
-
-
 async def at_close(tx: LockedThread, run_id: str, outcome: str) -> admission.MessageReceipt | None:
     """The result, idle transition and any needed wake share one commit."""
     intent = await tx.receipts.get("reply", run_id)

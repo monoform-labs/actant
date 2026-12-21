@@ -13,7 +13,7 @@ import actant.runtime.admission as admission
 from actant.runtime.completion import RunCompletion
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
-from actant.runtime.temporal.generations import generation
+from actant.runtime.temporal.generations import disarm, generation
 from actant.tools.base import MetadataKey
 
 _COMPLETION = TypeAdapter(RunCompletion)
@@ -28,6 +28,7 @@ async def record_completion(
     tx: LockedThread, run_id: str, outcome: str, reason: str | None, *, notify: bool = False
 ) -> Receipt:
     """Freeze the winning event including artifact references before releasing ownership."""
+    await disarm(tx, run_id)
     existing = await tx.receipts.get("completion", run_id)
     if existing is not None:
         if notify and existing.state == "recorded":

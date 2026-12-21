@@ -10,6 +10,7 @@ import actant.runtime.stops as stops
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.temporal.generations import current, latest_run_id
+from actant.runtime.temporal.ownership import owns_execution
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.legacy_cleanup import cleanup_target
 from actant.runtime.temporal.types import (
@@ -38,6 +39,7 @@ class ThreadActivities:
             if (
                 owner is None
                 or owner.run_id != payload.run_id
+                or not owns_execution(owner)
                 or thread.active_run_id != owner.run_id
             ):
                 return []

@@ -2,14 +2,15 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, replace
 
 from pydantic import TypeAdapter
 from temporalio import activity
 
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.temporal.types import StartedRun
+from actant.runtime.temporal.types import ActivityName, StartedRun
 from actant.runtime.types.threads import AgentThread
 
 
@@ -25,6 +26,14 @@ class Generation:
 
 
 _GENERATION = TypeAdapter(Generation)
+CHECK_INTERVAL = 300.0
+
+
+async def disarm(tx: LockedThread, run_id: str) -> None:
+    """Keep the durable owner after closing, without scheduling any more probes."""
+    row = await tx.receipts.get("owner", "current")
+    if row and row.ready_at is not None and row.data.get("run_id") == run_id:
+        await tx.receipts.put(replace(row, ready_at=None))
 
 
 async def current(tx: LockedThread) -> Generation | None:
@@ -67,5 +76,23 @@ async def acquire(
     )
     data = _GENERATION.dump_python(owner, mode="json")
     await tx.receipts.put(Receipt("generation", run_id, data, position=number))
-    await tx.receipts.put(Receipt("owner", "current", data, position=number))
+    # Local runs can also execute inside an unrelated Temporal activity.
+    # Only a start scheduled by the thread workflow has a managed lifetime.
+    managed = (
+        info is not None
+        and info.activity_type == ActivityName.START_RUN.value
+        and info.workflow_type == "AgentThreadWorkflow"
+        and owner.workflow_id
+        and owner.execution_id
+    )
+    await tx.receipts.put(
+        Receipt(
+            "owner",
+            "current",
+            data,
+            position=number,
+            scope=scope,
+            ready_at=time.time() + CHECK_INTERVAL if managed else None,
+        )
+    )
     return owner

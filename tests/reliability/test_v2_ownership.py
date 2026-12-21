@@ -85,11 +85,17 @@ async def test_retirement_requires_both_server_observations(monkeypatch, failure
     monkeypatch.setattr(activity, "client", lambda: client, raising=False)
     monkeypatch.setattr(activity, "in_activity", lambda: True)
     monkeypatch.setattr(activity, "info", lambda: info)
-    before = SimpleNamespace(id="w", run_id="old", close_time=None if failure == "open" else 1)
+    before = SimpleNamespace(
+        id="w",
+        run_id="old",
+        status=WorkflowExecutionStatus.TERMINATED,
+        close_time=None if failure == "open" else 1,
+    )
     after = SimpleNamespace(
         id="w",
         run_id="newer" if failure == "newer" else "candidate",
         status=WorkflowExecutionStatus.RUNNING,
+        close_time=None,
     )
     errors = {
         "missing": RPCStatusCode.NOT_FOUND,

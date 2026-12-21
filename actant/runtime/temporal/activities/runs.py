@@ -20,6 +20,7 @@ from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message
 from actant.runtime.cancellation import repair_calls
 import actant.runtime.admission as admission
+import actant.runtime.abandoned as abandoned
 import actant.runtime.notes as notes
 import actant.runtime.replies as replies
 import actant.runtime.lineage as lineage
@@ -50,7 +51,7 @@ from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved, ThreadProjections
 import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 import actant.runtime.temporal.generations as generations
-from actant.runtime.temporal.ownership import can_replace
+from actant.runtime.temporal.ownership import can_replace, owns_execution
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.call_ids import allocate_calls, stored_calls
 from actant.runtime.temporal.activities.decisions import (
@@ -179,7 +180,7 @@ class RunActivities:
                     break
                 if verified == owner:
                     return await self._acquire(
-                        tx, thread, payload, max_turns, resolution_error, retire=owner.run_id
+                        tx, thread, payload, max_turns, resolution_error, retire=owner
                     )
             # The original starter can publish while this worker is resolving.
             # Verify the new observation outside the lock and compare it again.
@@ -207,7 +208,11 @@ class RunActivities:
                 )
             return None
         thread = await tx.threads.get(payload.agent_id, payload.thread_id)
-        if thread.active_run_id == payload.run_id and saved == await generations.current(tx):
+        if (
+            thread.active_run_id == payload.run_id
+            and owns_execution(saved)
+            and saved == await generations.current(tx)
+        ):
             try:
                 run = await tx.runs.get(payload.run_id)
             except KeyError:
@@ -227,7 +232,7 @@ class RunActivities:
         max_turns: int,
         error: str | None,
         *,
-        retire: str | None = None,
+        retire: generations.Generation | None = None,
     ) -> StartedRun:
         batch = await admission.available(tx, payload.opening) if payload.opening else []
         opening = await admission.opening_settings(tx, batch) or payload
@@ -244,8 +249,10 @@ class RunActivities:
             return StartedRun(
                 thread.turn_count, max_turns, "run is no longer active", conflict=True
             )
-        if retire is not None:
-            await self._retire_owner(tx, thread, retire)
+        if retire is not None and not await abandoned.retire(tx, thread, retire):
+            raise ApplicationError(
+                "inconsistent records for the previous owner", non_retryable=True
+            )
         thread.active_run_id = payload.run_id
         thread.status = ThreadStatus.ACTIVE
         if opening.parent_thread_id and thread.parent_thread_id is None:
@@ -279,24 +286,6 @@ class RunActivities:
             execution_id=owner.execution_id,
         )
         return started
-
-    async def _retire_owner(self, tx: LockedThread, thread: AgentThread, run_id: str) -> None:
-        """Repair a closed execution before appending the replacement's input."""
-        try:
-            previous = await tx.runs.get(run_id)
-        except KeyError:
-            previous = None
-        if previous is not None and not _belongs_to(previous, thread):
-            raise ApplicationError("run belongs to a different thread", non_retryable=True)
-        reason = "workflow closed before finalization"
-        await repair_calls(
-            tx, thread, await tx.tool_calls.get_by_run(run_id), cancelled=False, reason=reason
-        )
-        if previous is None or previous.status == RunStatus.ACTIVE:
-            if previous is not None:
-                await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)
-            await record_completion(tx, run_id, RunOutcome.FAILED.value, reason)
-        await replies.retire(tx, run_id)
 
     @activity.defn(name=ActivityName.RUN_TURN)
     async def run_turn(self, payload: RunTurnInput) -> TurnResult:

@@ -5,10 +5,47 @@ from __future__ import annotations
 from uuid import UUID
 
 from temporalio import activity
-from temporalio.client import WorkflowExecutionStatus
+from temporalio.client import WorkflowExecutionDescription, WorkflowExecutionStatus
 from temporalio.service import RPCError, RPCStatusCode
 
+from actant.runtime.addresses import delivery_scope
 from actant.runtime.temporal.generations import Generation
+
+_CLOSED = {
+    WorkflowExecutionStatus.COMPLETED,
+    WorkflowExecutionStatus.FAILED,
+    WorkflowExecutionStatus.CANCELED,
+    WorkflowExecutionStatus.TERMINATED,
+    WorkflowExecutionStatus.CONTINUED_AS_NEW,
+    WorkflowExecutionStatus.TIMED_OUT,
+}
+
+
+def _same_scope(description: WorkflowExecutionDescription, scope: str) -> bool:
+    return not scope or delivery_scope(description.namespace, description.task_queue) == scope
+
+
+def closed_execution(description: WorkflowExecutionDescription, owner: Generation) -> bool:
+    return (
+        bool(owner.workflow_id and owner.execution_id)
+        and description.id == owner.workflow_id
+        and description.run_id == owner.execution_id
+        and description.status in _CLOSED
+        and description.close_time is not None
+        and _same_scope(description, owner.scope)
+    )
+
+
+def owns_execution(owner: Generation) -> bool:
+    """A start or inbox replay belongs to the original execution on its own route."""
+    if not activity.in_activity():
+        return owner.workflow_id is None and owner.execution_id is None and not owner.scope
+    info = activity.info()
+    return (
+        bool(owner.workflow_id and owner.execution_id)
+        and (info.workflow_id, info.workflow_run_id) == (owner.workflow_id, owner.execution_id)
+        and owner.scope == delivery_scope(info.namespace, info.task_queue)
+    )
 
 
 def execution_id(run_id: str | None) -> str | None:
@@ -36,6 +73,7 @@ async def can_replace(owner: Generation) -> bool:
         or previous == current
         or not info.workflow_id
         or info.workflow_id != owner.workflow_id
+        or (owner.scope and owner.scope != delivery_scope(info.namespace, info.task_queue))
     ):
         return False
 
@@ -44,7 +82,7 @@ async def can_replace(owner: Generation) -> bool:
     client = activity.client()
     try:
         prior = await client.get_workflow_handle(info.workflow_id, run_id=previous).describe()
-        if prior.id != info.workflow_id or prior.run_id != previous or prior.close_time is None:
+        if not closed_execution(prior, owner):
             return False
         latest = await client.get_workflow_handle(info.workflow_id).describe()
     except RPCError as error:
@@ -59,4 +97,6 @@ async def can_replace(owner: Generation) -> bool:
         latest.id == info.workflow_id
         and latest.run_id == current
         and latest.status == WorkflowExecutionStatus.RUNNING
+        and latest.close_time is None
+        and _same_scope(latest, owner.scope)
     )

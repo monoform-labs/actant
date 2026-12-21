@@ -17,6 +17,8 @@ from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
 import actant.runtime.addresses as addresses
+import actant.runtime.abandoned as abandoned
+from actant.runtime.temporal.generations import CHECK_INTERVAL
 from actant.runtime.resolutions import waiting_workflow
 import actant.runtime.stops as stops
 from actant.runtime.stops import CancellationReceipt
@@ -174,8 +176,33 @@ class AgentRuntime:
                 self._notify_confirmations(limit),
                 self._stop_pending(limit),
                 self._retire_pending(limit),
+                self._check_owners(limit),
             )
         )
+
+    async def _check_owners(self, limit: int) -> int:
+        before = time.time()
+        due = await self.stores.due_receipts("owner", self._scope, before=before, limit=limit)
+        count = 0
+        for item in due:
+            try:
+                async with asyncio.timeout(20):
+                    count += int(
+                        await abandoned.check(
+                            self.stores, self.client, item, scope=self._scope, due_by=before
+                        )
+                    )
+            except Exception as error:
+                await defer_failure(
+                    self.stores,
+                    "owner",
+                    item,
+                    error,
+                    scope=self._scope,
+                    due_by=before,
+                    delay=CHECK_INTERVAL,
+                )
+        return count
 
     async def _notify_confirmations(self, limit: int) -> int:
         handler = self.cancellation_handler
