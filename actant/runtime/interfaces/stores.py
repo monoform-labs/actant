@@ -1,18 +1,19 @@
 """Runtime store interfaces.
 
-The Temporal runtime owns durable execution (inbox, leases, scheduling).
-Stores hold projections — threads, runs, messages, and tool calls —
-written from inside activities and read by application code.
+Temporal schedules execution. Thread transactions commit decisions and
+delivery obligations together with their application-facing projections.
 """
 
 from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
+from dataclasses import dataclass
 from typing import Protocol
 
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message
+from actant.runtime.interfaces.receipts import Due, ReceiptStore
 from actant.runtime.types.threads import (
     AgentRun,
     AgentThread,
@@ -187,10 +188,25 @@ class ThreadProjections(Protocol):
     def tool_calls(self) -> ToolCallStore: ...
 
 
+@dataclass(frozen=True, slots=True)
+class LockedThread:
+    agent_id: str
+    thread_id: str
+    threads: ThreadStore
+    runs: RunStore
+    messages: MessageStore
+    tool_calls: ToolCallStore
+    receipts: ReceiptStore
+
+
 class RuntimeStores(ThreadProjections, Protocol):
+    async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
+        """Find work to recheck within a thread transaction, oldest due first."""
+        ...
+
     def thread_transaction(
         self, agent_id: str, thread_id: str
-    ) -> AbstractAsyncContextManager[ThreadProjections]:
+    ) -> AbstractAsyncContextManager[LockedThread]:
         """Serialize this thread's writers and commit their projections together.
 
         The thread exists when the block starts. Use only the yielded stores

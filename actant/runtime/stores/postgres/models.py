@@ -9,9 +9,11 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Dialect,
+    Double,
     ForeignKey,
     Index,
     Integer,
@@ -32,6 +34,27 @@ from actant.infra.sandbox.postgres import SANDBOX_METADATA
 
 class ActantRuntimeBase(DeclarativeBase):
     pass
+
+
+class ActantReceiptModel(ActantRuntimeBase):
+    """Thread-owned work and decisions that can outlive a run or workflow."""
+
+    __tablename__ = "actant_receipts"
+
+    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    thread_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    kind: Mapped[str] = mapped_column(Text, primary_key=True)
+    key: Mapped[str] = mapped_column(Text, primary_key=True)
+    position: Mapped[int] = mapped_column(BigInteger)
+    state: Mapped[str] = mapped_column(Text)
+    data: Mapped[dict[str, object]] = mapped_column(JSONB)
+    scope: Mapped[str] = mapped_column(Text)
+    ready_at: Mapped[float | None] = mapped_column(Double)
+
+    __table_args__ = (
+        Index("ix_actant_receipts_order", "agent_id", "thread_id", "kind", "state", "position"),
+        Index("ix_actant_receipts_due", "kind", "scope", "ready_at"),
+    )
 
 
 class BlocksJSONB(TypeDecorator[list[Block]]):
@@ -210,6 +233,7 @@ __all__ = [
     "ACTANT_RUNTIME_METADATA",
     "ActantMessageModel",
     "ActantMessagePartModel",
+    "ActantReceiptModel",
     "ActantRunModel",
     "ActantRuntimeBase",
     "ActantThreadModel",

@@ -1,9 +1,6 @@
 """In-memory stores for tests and local demos.
 
-These back the projection-only ``RuntimeStores`` surface used by the
-Temporal runtime: threads, runs, messages, and tool calls.
-Coordination stores (events, turn_jobs, tool_jobs, mailbox) are gone —
-Temporal owns durable inbox delivery and work scheduling.
+Transaction-scoped overlays keep receipts and projections consistent.
 """
 
 from __future__ import annotations
@@ -21,6 +18,8 @@ from actant.infra.blocks import BLOCKS, Block, CompactionBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
+from actant.runtime.interfaces.receipts import Due, Receipt
+from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.session import tool_result_blocks
 from actant.runtime.types.threads import (
     AgentRun,
@@ -349,6 +348,25 @@ class InMemoryEventPublisher:
 
 
 @dataclass
+class _Receipts:
+    rows: MutableMapping[tuple[str, str], Receipt]
+
+    async def get(self, kind: str, key: str) -> Receipt | None:
+        return deepcopy(self.rows.get((kind, key)))
+
+    async def put(self, receipt: Receipt) -> None:
+        self.rows[receipt.kind, receipt.key] = deepcopy(receipt)
+
+    async def ordered(self, kind: str, *, state: str | None = None) -> list[Receipt]:
+        rows = (
+            deepcopy(r)
+            for r in self.rows.values()
+            if r.kind == kind and (state is None or state == r.state)
+        )
+        return sorted(rows, key=lambda r: (r.position, r.key))
+
+
+@dataclass
 class InMemoryRuntimeStores:
     threads: InMemoryThreadStore = field(default_factory=InMemoryThreadStore)
     runs: InMemoryRunStore = field(default_factory=InMemoryRunStore)
@@ -357,6 +375,21 @@ class InMemoryRuntimeStores:
     publisher: InMemoryEventPublisher = field(default_factory=InMemoryEventPublisher)
     sandboxes: InMemorySandboxStore = field(default_factory=InMemorySandboxStore)
     _locks: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict, init=False)
+    _receipts: dict[tuple[str, str], dict[tuple[str, str], Receipt]] = field(
+        default_factory=dict, init=False
+    )
+
+    async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
+        rows = sorted(
+            (r.ready_at, a, t, r.key)
+            for (a, t), values in self._receipts.items()
+            for r in values.values()
+            if r.kind == kind
+            and r.scope == scope
+            and r.ready_at is not None
+            and r.ready_at <= before
+        )
+        return [Due(a, t, k) for _, a, t, k in rows[: max(0, limit)]]
 
     def __post_init__(self) -> None:
         for writer in (self.threads, self.runs, self.messages, self.tool_calls):
@@ -368,7 +401,7 @@ class InMemoryRuntimeStores:
     @asynccontextmanager
     async def thread_transaction(
         self, agent_id: str, thread_id: str
-    ) -> AsyncIterator[InMemoryRuntimeStores]:
+    ) -> AsyncIterator[LockedThread]:
         key = (agent_id, thread_id)
         async with self._locks.setdefault(key, asyncio.Lock()):
             # Stage writes until a clean exit. Records are replaced on update
@@ -382,7 +415,17 @@ class InMemoryRuntimeStores:
             tx.messages._turns = turns = ChainMap({}, self.messages._turns)
             tx.runs._runs = runs = ChainMap({}, self.runs._runs)
             tx.tool_calls._records = calls = ChainMap({}, self.tool_calls._records)
-            yield tx
+            receipts = ChainMap({}, self._receipts.get(key, {}))
+            yield LockedThread(
+                agent_id,
+                thread_id,
+                tx.threads,
+                tx.runs,
+                tx.messages,
+                tx.tool_calls,
+                _Receipts(receipts),
+            )
+            self._receipts.setdefault(key, {}).update(receipts.maps[0])
             self.threads._threads[key] = tx.threads._threads[key]
             self.messages._messages[key] = tx.messages._messages[key]
             self.messages._turns.update(turns.maps[0])

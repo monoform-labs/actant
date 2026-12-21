@@ -40,8 +40,14 @@ def test_applied_revisions_match_the_models() -> None:
             with Operations.context(context):
                 for revision in reversed(list(script.walk_revisions("base", "heads"))):
                     revision.module.upgrade()
-            diff = compare_metadata(context, ACTANT_RUNTIME_METADATA)
-            assert diff == []
+                assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
+                receipts = script.get_revision("69db1792b415")
+                assert receipts is not None
+                receipts.module.downgrade()
+                assert connection.scalar(text("SELECT to_regclass('actant_receipts')")) is None
+                assert connection.scalar(text("SELECT to_regclass('actant_threads')")) is not None
+                receipts.module.upgrade()
+                assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
     finally:
         with engine.begin() as connection:
             connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))

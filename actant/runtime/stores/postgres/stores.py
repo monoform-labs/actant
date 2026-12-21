@@ -17,6 +17,8 @@ from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
 from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
+from actant.runtime.interfaces.receipts import Due, Receipt
+from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.session import message_to_parts, tool_result_content
 from actant.runtime.stores.postgres.conversion import (
     message_from_header,
@@ -30,6 +32,7 @@ from actant.runtime.stores.postgres.conversion import (
 from actant.runtime.stores.postgres.models import (
     ActantMessageModel,
     ActantMessagePartModel,
+    ActantReceiptModel,
     ActantRunModel,
     ActantThreadModel,
     ActantToolCallModel,
@@ -535,6 +538,63 @@ class SQLAlchemyToolCallStore:
             return [tool_call_from_row(row) for row in rows]
 
 
+class _Receipts:
+    def __init__(self, session: AsyncSession, agent_id: str, thread_id: str) -> None:
+        self.session = session
+        self.agent_id = agent_id
+        self.thread_id = thread_id
+
+    def _check(self) -> None:
+        if not self.session.in_transaction():
+            raise RuntimeError("Receipt access requires the original transaction")
+
+    async def get(self, kind: str, key: str) -> Receipt | None:
+        self._check()
+        row = await self.session.get(
+            ActantReceiptModel, (self.agent_id, self.thread_id, kind, key), populate_existing=True
+        )
+        return _read_receipt(row) if row is not None else None
+
+    async def put(self, receipt: Receipt) -> None:
+        self._check()
+        fields = dict(
+            position=receipt.position,
+            state=receipt.state,
+            data=receipt.data,
+            scope=receipt.scope,
+            ready_at=receipt.ready_at,
+        )
+        statement = insert(ActantReceiptModel).values(
+            agent_id=self.agent_id,
+            thread_id=self.thread_id,
+            kind=receipt.kind,
+            key=receipt.key,
+            **fields,
+        )
+        await self.session.execute(
+            statement.on_conflict_do_update(
+                index_elements=["agent_id", "thread_id", "kind", "key"], set_=fields
+            )
+        )
+
+    async def ordered(self, kind: str, *, state: str | None = None) -> list[Receipt]:
+        self._check()
+        m = ActantReceiptModel
+        statement = select(m).where(
+            m.agent_id == self.agent_id, m.thread_id == self.thread_id, m.kind == kind
+        )
+        if state is not None:
+            statement = statement.where(m.state == state)
+        rows = await self.session.scalars(
+            statement.order_by(m.position, m.key).execution_options(populate_existing=True)
+        )
+        return [_read_receipt(row) for row in rows]
+
+
+def _read_receipt(row: ActantReceiptModel) -> Receipt:
+    return Receipt(row.kind, row.key, row.data, row.state, row.position, row.scope, row.ready_at)
+
+
 class SQLAlchemyRuntimeStores:
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         self.sandboxes = SQLAlchemySandboxStore(session_factory)
@@ -543,21 +603,41 @@ class SQLAlchemyRuntimeStores:
         self.messages = SQLAlchemyMessageStore(session_factory)
         self.tool_calls = SQLAlchemyToolCallStore(session_factory)
 
+    async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
+        m = ActantReceiptModel
+        async with self.threads.session_factory() as session:
+            rows = await session.execute(
+                select(m.agent_id, m.thread_id, m.key)
+                .where(m.kind == kind, m.scope == scope, m.ready_at <= before)
+                .order_by(m.ready_at, m.agent_id, m.thread_id, m.key)
+                .limit(max(limit, 0))
+            )
+            return [Due(a, t, key) for a, t, key in rows]
+
     @asynccontextmanager
     async def thread_transaction(
         self, agent_id: str, thread_id: str
-    ) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+    ) -> AsyncIterator[LockedThread]:
         async with self.threads.session_factory.begin() as session:
             await _lock_thread(session, agent_id, thread_id)
             # Store methods open their own sessions. Bound to this connection
             # their commits flush writes but only the outer transaction commits.
-            yield SQLAlchemyRuntimeStores(
+            tx = SQLAlchemyRuntimeStores(
                 async_sessionmaker(
                     await session.connection(),
                     expire_on_commit=False,
                     join_transaction_mode="rollback_only",
                     info={"actant_locked_thread": (agent_id, thread_id)},
                 )
+            )
+            yield LockedThread(
+                agent_id,
+                thread_id,
+                tx.threads,
+                tx.runs,
+                tx.messages,
+                tx.tool_calls,
+                _Receipts(session, agent_id, thread_id),
             )
 
 
