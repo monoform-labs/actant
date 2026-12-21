@@ -1,14 +1,17 @@
 """Publish terminal deliverables one at a time under the invoking worker's claim."""
 
+from dataclasses import replace
 from hashlib import sha256
 import mimetypes
 
 from actant.agents import AgentDefinition
 from actant.infra.sandbox.base import ArtifactRef
+from actant.infra.sandbox.store import snapshot as snapshot_spec
+from actant.runtime.tool_grants import fingerprint, workspace_configuration
 from actant.runtime import effects
-from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.temporal.activities.context import ActivityContext, PreparedCall
 from actant.runtime.tool_results import snapshot
-from actant.tools.base import CallContext, MetadataKey, ToolResult
+from actant.tools.base import MetadataKey, ToolResult
 from actant.tools.calls import ToolCallRecord
 from actant.tools.finish import deliverable_paths
 
@@ -43,7 +46,7 @@ async def publish(
     context: ActivityContext,
     agent: AgentDefinition,
     record: ToolCallRecord,
-    ctx: CallContext,
+    ctx: PreparedCall,
     result: ToolResult,
     effect: effects.ToolEffect,
 ) -> ToolResult:
@@ -66,7 +69,12 @@ async def publish(
         if not await effects.owns_invocation(context.stores, record, effect):
             return ToolResult.fail("Tool invocation superseded")
         thread = await context.stores.threads.get(record.agent_id, record.thread_id)
+        if fingerprint(workspace_configuration(agent)) != ctx.configuration:
+            return _failure(result, "Workspace settings changed before publication")
+        if agent.sandbox is not None:
+            agent = replace(agent, sandbox=snapshot_spec(agent.sandbox))
         sandbox = await context.sandbox_for(agent, thread, run_id=record.run_id)
+        ctx = replace(ctx, sandbox=sandbox, workspace=context.binding(thread, sandbox))
 
     refs: list[dict[str, object]] = []
     seen: set[str] = set()
@@ -74,7 +82,9 @@ async def publish(
         if not await effects.owns_invocation(context.stores, record, effect):
             return ToolResult.fail("Tool invocation superseded")
         try:
+            await ctx.check_workspace(context)
             data = await sandbox.read(path)
+            await ctx.check_workspace(context)
             if not isinstance(data, bytes):
                 raise TypeError("expected file bytes")
         except Exception:  # noqa: BLE001 -- provider messages may contain local paths or credentials

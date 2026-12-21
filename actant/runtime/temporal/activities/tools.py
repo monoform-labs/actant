@@ -16,8 +16,15 @@ from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
 from actant.runtime.temporal.activities import deliverables, tool_groups
-from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.tool_grants import Grant, contract, offered, remember_admission
+from actant.runtime.temporal.activities.context import ActivityContext, PreparedCall
+from actant.runtime.tool_grants import (
+    Grant,
+    contract,
+    offered,
+    remember_admission,
+    fingerprint,
+    workspace_configuration,
+)
 from actant.runtime.temporal.binding import attempt, bound_activity, retried_host
 from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.temporal.types import (
@@ -41,7 +48,7 @@ from actant.tools.admission import (
     ToolResolution,
     ToolResolve,
 )
-from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
+from actant.tools.base import MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 from actant.tools.function import FunctionTool, FunctionToolInvocation
 
@@ -104,11 +111,10 @@ class ToolActivities:
                 return AdmitOutcome(record.id, AdmitDecision.DENY)
             return _admission_from_record(record)
         permitted = await self._offered(record)
-        policy = ""
-        arguments = None
+        grant = None
         try:
             agent, tool, policy = await self._resolve(record, permitted)
-            outcome, arguments = await self._classify(payload, record, agent, tool)
+            outcome, grant = await self._classify(payload, record, agent, tool, policy)
             self._check_policy(agent, tool, policy)
         except _Refusal as error:
             outcome = AdmitOutcome(record.id, AdmitDecision.DENY, str(error))
@@ -142,7 +148,9 @@ class ToolActivities:
             ):
                 return _admission_from_record(await tx.tool_calls.get(record.id))
             if status in (ToolCallStatus.RUNNING, ToolCallStatus.WAITING):
-                await remember_admission(tx, record.id, policy, arguments)
+                if grant is None:
+                    raise ValueError("tool admission missing its grant")
+                await remember_admission(tx, record.id, grant)
             thread = await tx.threads.get(record.agent_id, record.thread_id)
 
         events = self.context.events(
@@ -164,7 +172,7 @@ class ToolActivities:
 
     @staticmethod
     def _check_policy(agent: AgentDefinition, tool: Tool, expected: str | None) -> str:
-        observed = contract(tool)
+        observed = contract(tool, agent=agent)
         if (expected is not None and expected != observed) or agent.allowed_tool(
             tool.name
         ) is not tool:
@@ -185,8 +193,13 @@ class ToolActivities:
         return agent, tool, self._check_policy(agent, tool, permitted.contract)
 
     async def _classify(
-        self, payload: AdmitInput, record: ToolCallRecord, agent: AgentDefinition, tool: Tool
-    ) -> tuple[AdmitOutcome, str | None]:
+        self,
+        payload: AdmitInput,
+        record: ToolCallRecord,
+        agent: AgentDefinition,
+        tool: Tool,
+        policy: str,
+    ) -> tuple[AdmitOutcome, Grant | None]:
         try:
             ctx = await self._call_context(agent, tool, record)
             if ctx is None:
@@ -218,13 +231,15 @@ class ToolActivities:
             turn_id=record.turn_id,
             turn_index=record.turn_index,
         )
+        await ctx.check_workspace(self.context)
         if await self._preparing(record) is None:
             return AdmitOutcome(record.id, AdmitDecision.DENY), None
         decision = ToolDecision.checked(await _tool_decision(tool, record, invocation, context))
         if isinstance(invocation, FunctionToolInvocation) and invocation.argument_key() != key:
             raise ValueError("admission changed the function arguments")
+        grant = Grant(policy, key, ctx.workspace.key if ctx.workspace else None)
         if decision.kind == ToolDecisionKind.EXECUTE:
-            return AdmitOutcome(record.id, AdmitDecision.EXECUTE), key
+            return AdmitOutcome(record.id, AdmitDecision.EXECUTE), grant
         if decision.kind == ToolDecisionKind.AWAIT_HUMAN:
             if not payload.allow_wait:
                 return AdmitOutcome(
@@ -236,7 +251,7 @@ class ToolActivities:
                 AdmitDecision.AWAIT_HUMAN,
                 decision.reason,
                 request.to_dict() if request is not None else None,
-            ), key
+            ), grant
         return AdmitOutcome(
             record.id, AdmitDecision.DENY, decision.reason or "Tool call denied"
         ), None
@@ -292,7 +307,7 @@ class ToolActivities:
                     ),
                 )
 
-            invoking = await self._begin(agent, tool, policy, record, setup)
+            invoking = await self._begin(agent, tool, policy, record, setup, ctx)
             if isinstance(invoking, ExecuteOutcome):
                 return invoking
             try:
@@ -313,13 +328,27 @@ class ToolActivities:
         policy: str,
         record: ToolCallRecord,
         setup: effects.ToolEffect,
+        ctx: PreparedCall | None,
     ) -> effects.ToolEffect | ExecuteOutcome:
         """Return directly to the invocation with no await after the last policy check."""
+        try:
+            if ctx is not None:
+                await ctx.check_workspace(self.context)
+        except Exception:  # noqa: BLE001 -- a failed check cannot authorize execution
+            return await self._settle(
+                record, setup, ToolResult.fail("Workspace unavailable after setup")
+            )
         invoking = await effects.begin(self.context.stores, record, setup)
         if not invoking:
             return await self._observed(record)
         try:
             self._check_policy(agent, tool, policy)
+            if (
+                ctx
+                and ctx.workspace
+                and (not ctx.sandbox or ctx.sandbox.id != ctx.workspace.provider_id)
+            ):
+                raise ValueError("workspace handle changed")
         except Exception:  # noqa: BLE001 -- a dynamic tool schema can fail
             return await self._settle(
                 record, invoking, ToolResult.fail("Tool definition changed during setup")
@@ -448,19 +477,28 @@ class ToolActivities:
         *,
         invocation_token: str | None = None,
         grant: Grant | None = None,
-    ) -> CallContext | None:
+    ) -> PreparedCall | None:
         """What the tool is being built for. The sandbox is opened only for tools
         that declared they need it, so a plain tool never waits on one."""
         thread = await self._preparing(record, invocation_token)
         if thread is None:
             return None
         sandbox = None
+        workspace = None
         if getattr(tool, "needs_sandbox", False):
-            sandbox = await self.context.sandbox_for(agent, thread, run_id=record.run_id)
+            expected = grant.workspace if grant else None
+            sandbox = await self.context.sandbox_for(
+                agent, thread, run_id=record.run_id, workspace=expected
+            )
+            workspace = self.context.binding(thread, sandbox)
+            if expected is not None and (not workspace or workspace.key != expected):
+                raise RuntimeError("admitted workspace changed")
             thread = await self._preparing(record, invocation_token)
             if thread is None:
                 return None
-        return CallContext(
+        return PreparedCall(
+            configuration=fingerprint(workspace_configuration(agent)),
+            workspace=workspace,
             agent_id=record.agent_id,
             thread_id=record.thread_id,
             run_id=record.run_id,
@@ -530,7 +568,7 @@ class ToolActivities:
             reason = str(exc) if isinstance(exc, _Refusal) else "on_resolve failed during setup."
             return await self._settle(record, setup, ToolResult.fail(reason))
 
-        invoking = await self._begin(agent, tool, policy, record, setup)
+        invoking = await self._begin(agent, tool, policy, record, setup, ctx)
         if isinstance(invoking, ExecuteOutcome):
             return invoking
         try:

@@ -1,7 +1,10 @@
 """Concurrent tool-result publication and repair of missing pairs."""
 
 import asyncio
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, create_autospec
+
+from actant.infra.sandbox.base import SandboxProvider, SandboxSpec
+from actant.infra.sandbox.registry import SandboxRegistry
 
 import pytest
 
@@ -166,8 +169,11 @@ async def test_cancel_while_reading_deliverable_skips_publication(runtime_stores
         return b"report"
 
     sandbox.read.side_effect = read
-    sandboxes = AsyncMock()
-    sandboxes.attach.return_value = sandbox
+    sandbox.id = "provider-id"
+    provider = create_autospec(SandboxProvider, instance=True)
+    provider.open.return_value = provider.attach.return_value = sandbox
+    sandboxes = SandboxRegistry({"test": provider}, stores.sandboxes)
+    await sandboxes.open("box", SandboxSpec(backend="test"))
     ctx = ActivityContext(
         stores=stores,
         resolve_agent=static_agents({agent.id: agent}),

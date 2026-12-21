@@ -327,7 +327,8 @@ async def _context_access(
     owner = (await stores.threads.get("author", thread_id)).active_run_id
     assert owner is not None
 
-    async def sandbox_for(*_: object, run_id: str) -> LocalSandbox:
+    async def sandbox_for(*_: object, run_id: str, workspace: str | None = None) -> LocalSandbox:
+        assert workspace is None
         assert run_id == owner
         return LocalSandbox(Path("/tmp"))
 

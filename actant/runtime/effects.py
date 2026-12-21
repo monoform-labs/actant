@@ -305,7 +305,7 @@ async def writable(
         thread.status != ThreadStatus.ACTIVE
         or thread.active_run_id != record.run_id
         or await latest_run_id(tx, thread) != record.run_id
-        or not await worker_owns_run(tx, record.run_id)
+        or not await worker_owns_run(tx, record.run_id, sandbox_for=None if settling else thread)
         or (not settling and await tx.receipts.get("closing", record.run_id) is not None)
     ):
         return False

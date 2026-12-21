@@ -1,11 +1,13 @@
 """The winning turn and admission are independent of the mutable call projection."""
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 import json
 
 from pydantic import TypeAdapter
 
+from actant.agents import AgentDefinition
+from actant.infra.sandbox.store import spec_to_json
 from actant.llm.arguments import parse_arguments
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
@@ -31,7 +33,17 @@ def _handler(handler: object) -> tuple[str, str] | None:
     )
 
 
-def contract(tool: Tool, schema: ToolSchema | None = None) -> str:
+def workspace_configuration(agent: AgentDefinition) -> dict[str, object]:
+    """Even a plain tool can return deliverables to be read from a lazy sandbox."""
+    configuration: dict[str, object] = {}
+    if agent.sandbox is not None:
+        configuration["workspace"] = spec_to_json(agent.sandbox)
+    if agent.sandbox_access is not None:
+        configuration["access"] = asdict(agent.sandbox_access)
+    return configuration
+
+
+def contract(tool: Tool, schema: ToolSchema | None = None, *, agent: AgentDefinition) -> str:
     """Observable contract only. Deployments changing handler logic must drain old calls."""
     policy: dict[str, object] = {
         "class": _handler(type(tool)),
@@ -42,6 +54,7 @@ def contract(tool: Tool, schema: ToolSchema | None = None) -> str:
         "admission": _handler(getattr(tool, "can_execute", None)),
         "resolution": _handler(getattr(tool, "on_resolve", None)),
     }
+    policy.update(workspace_configuration(agent))
     if isinstance(tool, FunctionTool):
         policy.update(
             function=_handler(tool.function),
@@ -58,16 +71,18 @@ def contract(tool: Tool, schema: ToolSchema | None = None) -> str:
 class Grant:
     contract: str | None = None
     arguments: str | None = None
+    workspace: str | None = None
 
 
-def _record_key(record: ToolCallRecord, arguments: str | None) -> str:
+def _record_key(record: ToolCallRecord, grant: Grant) -> str:
     saved = asdict(record)
+    arguments = grant.arguments
+    if grant.workspace is not None:
+        return fingerprint([saved, arguments, grant.workspace])
     return fingerprint(saved if arguments is None else [saved, arguments])
 
 
-async def remember_admission(
-    tx: LockedThread, call_id: str, policy: str, arguments: str | None
-) -> None:
+async def remember_admission(tx: LockedThread, call_id: str, grant: Grant) -> None:
     """Read the exact persisted prompt after the store normalizes JSON numbers."""
     saved = await tx.tool_calls.get(call_id)
     if (saved.agent_id, saved.thread_id, saved.id) != (tx.agent_id, tx.thread_id, call_id):
@@ -80,9 +95,8 @@ async def remember_admission(
             call_id,
             {
                 "turn_id": saved.turn_id,
-                "record": _record_key(saved, arguments),
-                "contract": policy,
-                "arguments": arguments,
+                "record": _record_key(saved, grant),
+                **asdict(grant),
             },
             state=saved.status,
         )
@@ -104,16 +118,19 @@ async def _admission(
         return Grant() if turn is None or "require_admission" not in turn.data else None
     policy = admission.data.get("contract")
     arguments = admission.data.get("arguments")
-    if arguments is not None and not isinstance(arguments, str):
+    workspace = admission.data.get("workspace")
+    if workspace is not None and not isinstance(workspace, str):
         return None
+    if not isinstance(policy, str) or (arguments is not None and not isinstance(arguments, str)):
+        return None
+    grant = Grant(policy, arguments, workspace)
     if (
         admission.state != record.status
         or admission.data.get("turn_id") != record.turn_id
-        or admission.data.get("record") != _record_key(record, arguments)
-        or not isinstance(policy, str)
+        or admission.data.get("record") != _record_key(record, grant)
     ):
         return None
-    return Grant(policy, arguments)
+    return grant
 
 
 async def offered(tx: LockedThread, record: ToolCallRecord) -> Grant | None:
@@ -150,7 +167,7 @@ async def offered(tx: LockedThread, record: ToolCallRecord) -> Grant | None:
             grant.contract is not None and grant.contract != policy
         ):
             return None
-        grant = Grant(policy, grant.arguments)
+        grant = replace(grant, contract=policy)
     result = _RESULT.validate_python(row.data["result"])
     # Older receipts refer to the stored assistant without its argument keys.
     keys = (

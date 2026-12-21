@@ -34,19 +34,13 @@ async def eligible(
         run = await tx.runs.get(run_id)
     except KeyError:
         return False
-    original = await generations.generation(tx, run_id)
     return (
-        (
-            not original
-            or original.sandbox is None
-            or original.sandbox == generations.SandboxGrant.of(thread)
-        )
-        and thread.status == ThreadStatus.ACTIVE
+        thread.status == ThreadStatus.ACTIVE
         and thread.active_run_id == run_id
         and (thread.sandbox_id, thread.sandbox_access) == (sandbox_id, access)
         and (run.agent_id, run.thread_id, run.id) == (tx.agent_id, tx.thread_id, run_id)
         and run.status == RunStatus.ACTIVE
-        and await worker_owns_run(tx, run_id)
+        and await worker_owns_run(tx, run_id, sandbox_for=thread)
         and await tx.receipts.get("closing", run_id) is None
         and await tx.receipts.get("retirement", run_id) is None
     )

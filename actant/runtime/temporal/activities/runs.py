@@ -584,7 +584,7 @@ class RunActivities:
         offers: dict[str, str] = {}
 
         def observe(tool: Tool, schema: ToolSchema) -> None:
-            offers[tool.name] = contract(tool, schema)
+            offers[tool.name] = contract(tool, schema, agent=agent)
 
         assistant = await agent.complete(
             context.messages,

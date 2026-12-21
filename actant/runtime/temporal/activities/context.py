@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 from collections.abc import Awaitable, Callable, Mapping
 
 from temporalio.exceptions import ApplicationError
@@ -20,11 +21,26 @@ import actant.runtime.resources as resources
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread
 from actant.infra.sandbox.base import ArtifactSink, Sandbox
-from actant.infra.sandbox.registry import SandboxRegistry
+from actant.infra.sandbox.registry import SandboxBinding, SandboxRegistry
+from actant.tools.base import CallContext
 
 AgentResolver = Callable[[str, str], Awaitable[AgentDefinition]]
 
 MessagePreprocessor = Callable[[list[Message]], Awaitable[list[Message]]]
+
+
+@dataclass(frozen=True, kw_only=True)
+class PreparedCall(CallContext):
+    """The settings at setup and the lease, when the tool requested a live handle."""
+
+    configuration: str = field(repr=False)
+    workspace: SandboxBinding | None = field(default=None, repr=False)
+
+    async def check_workspace(self, context: ActivityContext) -> None:
+        if self.workspace is not None:
+            if context.sandboxes is None or self.sandbox is None:
+                raise RuntimeError("workspace unavailable")
+            await context.sandboxes.check_binding(self.workspace, self.sandbox)
 
 
 class ActivityContext:
@@ -79,8 +95,19 @@ class ActivityContext:
             raise ApplicationError("resolver returned a different agent id", non_retryable=True)
         return agent
 
+    def binding(self, thread: AgentThread, handle: Sandbox) -> SandboxBinding | None:
+        if not self.sandboxes:
+            return None
+        key = thread.sandbox_id if thread.sandbox_id is not None else thread.id
+        return self.sandboxes.binding(key, handle)
+
     async def sandbox_for(
-        self, agent: AgentDefinition, thread: AgentThread, *, run_id: str | None = None
+        self,
+        agent: AgentDefinition,
+        thread: AgentThread,
+        *,
+        run_id: str | None = None,
+        workspace: str | None = None,
     ) -> Sandbox:
         """The sandbox the thread names (``AgentThread.sandbox_id``), attached; else its
         own, keyed by its thread id and opened on first use. Refused, not retried, when
@@ -94,16 +121,21 @@ class ActivityContext:
         expected = run_id or thread.active_run_id
         if not expected or expected != thread.active_run_id or agent.id != thread.agent_id:
             raise resources.SandboxUnavailable("sandbox request belongs to another run")
-        if thread.sandbox_id is not None:
+        if workspace is not None or thread.sandbox_id is not None:
             sandbox_id, access = thread.sandbox_id, thread.sandbox_access
 
             async def check() -> None:
                 async with self.stores.thread_transaction(thread.agent_id, thread.id) as tx:
                     if not await resources.eligible(tx, expected, sandbox_id, access):
-                        raise resources.SandboxUnavailable("external sandbox changed owners")
+                        raise resources.SandboxUnavailable("sandbox changed owners")
 
             await check()
-            live = await self.sandboxes.attach(sandbox_id)
+            if workspace is not None:
+                key = sandbox_id if sandbox_id is not None else thread.id
+                live = await self.sandboxes.resume(key, workspace)
+            else:
+                assert sandbox_id is not None
+                live = await self.sandboxes.attach(sandbox_id)
             await check()
             return live
         if agent.sandbox is None:

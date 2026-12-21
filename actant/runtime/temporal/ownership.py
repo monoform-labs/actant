@@ -10,9 +10,10 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from actant.runtime.addresses import delivery_scope
 from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.temporal.generations import Generation, current, generation
+from actant.runtime.temporal.generations import Generation, SandboxGrant, current, generation
 from actant.runtime.temporal.binding import bound_activity
 from actant.runtime.temporal.types import ActivityName
+from actant.runtime.types.threads import AgentThread
 
 _WORKER_ACTIVITIES = frozenset(ActivityName)
 
@@ -76,7 +77,9 @@ def owns_execution(owner: Generation) -> bool:
     )
 
 
-async def worker_owns_run(tx: LockedThread, run_id: str) -> bool:
+async def worker_owns_run(
+    tx: LockedThread, run_id: str, *, sandbox_for: AgentThread | None = None
+) -> bool:
     """Check the immutable start and the current owner alongside the caller's projection."""
     owner = await current(tx)
     original = await generation(tx, run_id)
@@ -84,6 +87,8 @@ async def worker_owns_run(tx: LockedThread, run_id: str) -> bool:
         # A pre-generation workflow has only the active projection to check.
         return original is None
     if owner != original or owner.run_id != run_id:
+        return False
+    if sandbox_for is not None and owner.sandbox and owner.sandbox != SandboxGrant.of(sandbox_for):
         return False
     if owns_execution(owner):
         return True

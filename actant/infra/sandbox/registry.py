@@ -16,6 +16,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from hashlib import sha256
+import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -41,6 +43,30 @@ class _Verified:
     sandbox: Sandbox
     at: float
     record: SandboxRecord
+
+
+@dataclass(frozen=True)
+class SandboxBinding:
+    """Opaque identity of one ready allocation. Safe to retain across a slow tool build."""
+
+    sandbox_id: str
+    provider_id: str
+    key: str
+
+    @classmethod
+    def of(cls, record: SandboxRecord) -> SandboxBinding:
+        if record.transition is not None or not record.provider_id:
+            raise RuntimeError("sandbox is not ready")
+        data = json.dumps(
+            [
+                record.sandbox_id,
+                record.provider_id,
+                record.owner_id,
+                record.lease_id,
+                spec_key(record.spec),
+            ]
+        ).encode()
+        return cls(record.sandbox_id, record.provider_id, sha256(data).hexdigest())
 
 
 @runtime_checkable
@@ -123,6 +149,27 @@ class SandboxRegistry:
             self.discard(verified.record)
         return None
 
+    def binding(self, sandbox_id: str, handle: Sandbox) -> SandboxBinding:
+        """Capture the actual handle returned by this registry before starting setup."""
+        verified = self._live.get(sandbox_id)
+        if (
+            not verified
+            or verified.sandbox is not handle
+            or handle.id != verified.record.provider_id
+        ):
+            raise RuntimeError("sandbox handle changed before use")
+        return SandboxBinding.of(verified.record)
+
+    async def check_binding(self, binding: SandboxBinding, handle: Sandbox) -> None:
+        """An independent worker may have retired or replaced the same provider ID."""
+        current = await self._store.get(binding.sandbox_id)
+        if (
+            current is None
+            or binding != SandboxBinding.of(current)
+            or handle.id != binding.provider_id
+        ):
+            raise RuntimeError("sandbox lease changed during setup")
+
     def discard(self, record: SandboxRecord) -> None:
         """Evict only a handle belonging to this lease."""
         live = self._live.get(record.sandbox_id)
@@ -134,6 +181,19 @@ class SandboxRegistry:
         """Use one recorded allocation. Only positive absence permits a new allocation."""
         if not record.owner_id or not record.lease_id or record.transition:
             raise ValueError("expected an owned, ready sandbox")
+        return await self._use(record)
+
+    async def resume(self, sandbox_id: str, key: str) -> Sandbox:
+        """Resume an admitted call only on the exact allocation it observed. Never reopen."""
+        current = await self._store.get(sandbox_id)
+        if current is None or SandboxBinding.of(current).key != key:
+            raise RuntimeError("admitted workspace was replaced")
+        handle = await self._use(current)
+        if handle is None:
+            raise RuntimeError("admitted workspace was reclaimed")
+        return handle
+
+    async def _use(self, record: SandboxRecord) -> Sandbox | None:
         verified = self._live.get(record.sandbox_id)
         warm = (
             verified
