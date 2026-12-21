@@ -7,12 +7,14 @@ from dataclasses import replace
 from uuid import uuid4
 
 from temporalio.client import Client, WorkflowExecutionStatus
+from temporalio.common import WorkflowIDReusePolicy
+from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
-from actant.runtime.admission import MessageReceipt, SubmissionState, decode, encode
+from actant.runtime.admission import Envelope, MessageReceipt, SubmissionState, decode, encode
 from actant.runtime.interfaces.receipts import Due
 from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime.temporal.types import SignalName
+from actant.runtime.temporal.types import SignalName, ThreadInput
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 
 RETRY_AFTER = 30.0
@@ -37,6 +39,34 @@ async def _running(client: Client, receipt: MessageReceipt) -> bool:
             return False
         raise
     return description.status == WorkflowExecutionStatus.RUNNING
+
+
+async def _spawn(client: Client, item: Envelope, queue: str) -> str | None:
+    """Retain server-side duplicate rejection even if earlier store rows are gone."""
+    try:
+        handle = await client.start_workflow(
+            AgentThreadWorkflow.run,
+            replace(item.settings, carry_inbox=[item.message]),
+            id=item.receipt.workflow_id,
+            task_queue=queue,
+            id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
+        )
+    except WorkflowAlreadyStartedError as error:
+        if not error.run_id:
+            raise
+        # A retry can be seeing its own lost acknowledgement. Verify the
+        # original input before deciding that an unrelated start won.
+        existing = client.get_workflow_handle(item.receipt.workflow_id, run_id=error.run_id)
+        event = await anext(existing.fetch_history_events(page_size=1))
+        start = event.workflow_execution_started_event_attributes
+        if start.workflow_type.name != AgentThreadWorkflow.__name__:
+            return None
+        [settings] = await client.data_converter.decode(start.input.payloads, [ThreadInput])
+        return error.run_id if item.message in settings.carry_inbox else None
+    execution = handle.result_run_id or handle.run_id
+    if not execution:
+        raise RuntimeError("no execution ID in spawn acknowledgement")
+    return execution
 
 
 async def wake(
@@ -65,13 +95,19 @@ async def wake(
         elif row.ready_at is None or row.ready_at > due_by:
             return receipt
         token = uuid4().hex
+        first = await tx.receipts.get("spawn", "first") if receipt.position == 1 else None
+        spawn = first is not None and first.data.get("request_id") == receipt.request_id
         await tx.receipts.put(
             replace(row, data={**row.data, "sending": token}, ready_at=time.time() + RETRY_AFTER)
         )
 
     execution = receipt.execution_id
     try:
-        if not await _running(client, receipt):
+        if spawn and not execution:
+            execution = await _spawn(client, item, queue)
+            if execution is None:
+                return await _settle(stores, target, token, None, duplicate=True)
+        elif not await _running(client, receipt):
             handle = await client.start_workflow(
                 AgentThreadWorkflow.run,
                 item.settings,
@@ -99,6 +135,7 @@ async def _settle(
     execution_id: str | None,
     *,
     failed: bool = False,
+    duplicate: bool = False,
 ) -> MessageReceipt:
     async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
         row = await tx.receipts.get("inbox", target.key)
@@ -107,6 +144,12 @@ async def _settle(
         item = decode(row)
         if row.data.get("sending") != token or row.state != SubmissionState.ACCEPTED:
             return item.receipt
+        if duplicate:
+            receipt = replace(
+                item.receipt, state=SubmissionState.FAILED, reason="thread already started"
+            )
+            await tx.receipts.put(encode(replace(item, receipt=receipt), scope=row.scope))
+            return receipt
         if not failed:
             item = replace(item, receipt=replace(item.receipt, execution_id=execution_id))
         await tx.receipts.put(encode(item, scope=row.scope, ready_at=time.time() + RETRY_AFTER))

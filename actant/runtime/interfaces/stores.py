@@ -7,7 +7,7 @@ delivery obligations together with their application-facing projections.
 from __future__ import annotations
 
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from actant.infra.blocks import Block, CompactionBlock
@@ -33,7 +33,11 @@ class ThreadStore(Protocol):
     async def update(self, thread: AgentThread) -> None: ...
 
     async def list_children(self, thread_id: str) -> list[AgentThread]:
-        """Direct children across agents; parent thread IDs identify the lineage."""
+        """Candidate children across agents. Check the parent identity before acting."""
+        ...
+
+    async def list_named(self, thread_id: str) -> list[AgentThread]:
+        """Every matching agent projection for this thread name."""
         ...
 
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]: ...
@@ -201,9 +205,16 @@ class LockedThread:
     messages: MessageStore
     tool_calls: ToolCallStore
     receipts: ReceiptStore
+    group: object = field(default_factory=object, repr=False, compare=False)
 
 
 class RuntimeStores(ThreadProjections, Protocol):
+    def thread_transactions(
+        self, identities: Sequence[tuple[str, str]]
+    ) -> AbstractAsyncContextManager[dict[tuple[str, str], LockedThread]]:
+        """Lock related identities in a canonical order and publish their writes together."""
+        ...
+
     async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
         """Find work to recheck within a thread transaction, oldest due first."""
         ...

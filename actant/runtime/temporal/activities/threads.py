@@ -85,12 +85,16 @@ class ThreadActivities:
             expected_run_id=payload.run_id,
         ):
             return
-        if self.context.cancel_children is not None:
+        complete = None
+        if self.context.cancel_descendants is not None:
+            complete = await self.context.cancel_descendants(payload)
+        elif self.context.cancel_children is not None:
             await self.context.cancel_children(payload.thread_id)
-        await self.release_resources(payload, descendants=self.context.cancel_children is not None)
+            complete = True
+        await self.release_resources(payload, descendants=complete)
 
     async def release_resources(
-        self, payload: ApplyThreadCancellationInput, *, descendants: bool
+        self, payload: ApplyThreadCancellationInput, *, descendants: bool | None
     ) -> None:
         """Finish the resource obligation for a verified, closed owner."""
         stores = self.context.stores

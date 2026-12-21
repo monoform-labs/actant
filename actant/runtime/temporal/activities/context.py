@@ -16,6 +16,7 @@ from actant.llm.messages import Message
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.gate import TurnGate
 from actant.runtime.interfaces.stores import RuntimeStores
+from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread
 from actant.infra.sandbox.base import ArtifactSink, Sandbox
 from actant.infra.sandbox.registry import SandboxRegistry
@@ -44,8 +45,11 @@ class ActivityContext:
         compaction_instructions: str = "",
         summarizers: Mapping[str, LLMClient] | None = None,
         cancel_children: Callable[[str], Awaitable[None]] | None = None,
+        cancel_descendants: Callable[[ApplyThreadCancellationInput], Awaitable[bool]]
+        | None = None,
     ) -> None:
         self.cancel_children = cancel_children
+        self.cancel_descendants = cancel_descendants
         self.stores = stores
         self.resolve_agent = resolve_agent
         self.assets = assets

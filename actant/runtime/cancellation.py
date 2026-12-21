@@ -107,6 +107,8 @@ async def record_cancelled(
             records = list(pending.values())
 
         await repair_calls(tx, thread, records, cancelled=True)
+        if observed is not None:
+            await tx.receipts.put(Receipt("closing", observed, {}))
         if run_id is not None:
             try:
                 terminal = await tx.runs.get(run_id)

@@ -6,20 +6,17 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping
-from contextlib import suppress
 from datetime import timedelta
 from uuid import UUID, uuid4
 import temporalio.client
 import temporalio.worker
 import temporalio.service
-from temporalio.common import WorkflowIDReusePolicy
-from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
 from actant.runtime import stops
-from actant.runtime.stops import CancellationReceipt, CancellationState
+from actant.runtime.stops import CancellationReceipt
 from actant.runtime.temporal.stop_delivery import deliver
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.events.publisher import EventSink, EventSource
@@ -29,10 +26,10 @@ from actant.runtime.exceptions import (
     ToolCallNotFoundError,
     ToolCallNotWaitingError,
 )
-from actant.runtime import admission
+from actant.runtime import admission, descendants, lineage
 from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import wake
-from actant.runtime.interfaces.receipts import Due
+from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import delivery_scope
 from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
@@ -106,7 +103,7 @@ class AgentRuntime:
             message_preprocessor=message_preprocessor,
             compaction_instructions=compaction_instructions,
             summarizers=summarizers,
-            cancel_children=self._cancel_children,
+            cancel_descendants=self._cancel_descendants,
         )
         self._running = False
         self._worker: temporalio.worker.Worker | None = None
@@ -249,6 +246,10 @@ class AgentRuntime:
         content: str | list[Block],
         *,
         parent_thread_id: str | None = None,
+        parent_agent_id: str | None = None,
+        parent_run_id: str | None = None,
+        parent_turn_id: str | None = None,
+        parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
         sandbox_id: str | None = None,
@@ -265,6 +266,10 @@ class AgentRuntime:
             thread_id,
             content,
             parent_thread_id=parent_thread_id,
+            parent_agent_id=parent_agent_id,
+            parent_run_id=parent_run_id,
+            parent_turn_id=parent_turn_id,
+            parent_tool_call_id=parent_tool_call_id,
             tag=tag,
             key=key,
             sandbox_id=sandbox_id,
@@ -279,16 +284,30 @@ class AgentRuntime:
         content: str | list[Block],
         *,
         parent_thread_id: str | None = None,
+        parent_agent_id: str | None = None,
+        parent_run_id: str | None = None,
+        parent_turn_id: str | None = None,
+        parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> MessageReceipt:
         """Persist input before contacting Temporal. Reuse a key only for identical requests."""
-        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+        parent = await lineage.identify(
+            self.stores, thread_id=parent_thread_id, agent_id=parent_agent_id
+        )
+        child = agent_id, thread_id
+        async with self.stores.thread_transactions(
+            [child, parent] if parent else [child]
+        ) as locked:
             receipt = await self.admit_message(
-                tx,
+                locked[child],
                 content,
+                parent=locked[parent] if parent else None,
+                parent_run_id=parent_run_id,
+                parent_turn_id=parent_turn_id,
+                parent_tool_call_id=parent_tool_call_id,
                 parent_thread_id=parent_thread_id,
                 tag=tag,
                 key=key,
@@ -303,6 +322,10 @@ class AgentRuntime:
         content: str | list[Block],
         *,
         parent_thread_id: str | None = None,
+        parent: LockedThread | None = None,
+        parent_run_id: str | None = None,
+        parent_turn_id: str | None = None,
+        parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
         sandbox_id: str | None = None,
@@ -312,12 +335,22 @@ class AgentRuntime:
         settings = self._thread_input(
             tx.agent_id, tx.thread_id, parent_thread_id, sandbox_id, sandbox_access
         )
-        receipt, _ = await admission.accept(
+        receipt, created = await admission.accept(
             tx,
             settings,
             _inbound(content, tag, key),
             scope=self._scope,
             workflow_id=self._workflow_id(tx.agent_id, tx.thread_id),
+        )
+        await lineage.attach(
+            tx,
+            receipt,
+            created=created,
+            thread_id=parent_thread_id,
+            parent=parent,
+            run_id=parent_run_id,
+            turn_id=parent_turn_id,
+            tool_call_id=parent_tool_call_id,
         )
         return receipt
 
@@ -359,33 +392,54 @@ class AgentRuntime:
         content: str | list[Block],
         *,
         parent_thread_id: str | None = None,
+        parent_agent_id: str | None = None,
+        parent_run_id: str | None = None,
+        parent_turn_id: str | None = None,
+        parent_tool_call_id: str | None = None,
         tag: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> None:
-        """Start a thread with its first message. Spawning the same thread again does nothing.
-
-        Temporal refuses a second execution under the thread's workflow id, so a caller that
-        runs again (a worker restart, a replayed activity) cannot deliver the brief twice.
-        Later messages to the thread go through ``send_message``. ``sandbox_id`` and
-        ``sandbox_access`` are as for ``send_message``.
-        """
-        inbox = [_inbound(content, tag)]
-        with suppress(WorkflowAlreadyStartedError):
-            await self.client.start_workflow(
-                AgentThreadWorkflow.run,
-                self._thread_input(
-                    agent_id,
-                    thread_id,
-                    parent_thread_id,
-                    sandbox_id,
-                    sandbox_access,
-                    inbox=inbox,
-                ),
-                id=self._workflow_id(agent_id, thread_id),
-                task_queue=self.config.task_queue,
-                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-            )
+        """Start a child once. Retries only dispatch the original brief, even after close."""
+        parent = await lineage.identify(
+            self.stores, thread_id=parent_thread_id, agent_id=parent_agent_id
+        )
+        child = agent_id, thread_id
+        async with self.stores.thread_transactions(
+            [child, parent] if parent else [child]
+        ) as locked:
+            tx = locked[child]
+            marker = await tx.receipts.get("spawn", "first")
+            if marker is not None:
+                request_id = str(marker.data["request_id"])
+                receipt = await admission.lookup(tx, request_id)
+                if receipt is None:
+                    raise ValueError("missing spawn receipt")
+            else:
+                thread = await tx.threads.get(*child)
+                if (
+                    thread.active_run_id is not None
+                    or await tx.receipts.get("owner", "current")
+                    or await tx.receipts.get("sequence", "inbox")
+                    or await tx.runs.latest_id(*child) is not None
+                ):
+                    return
+                receipt = await self.admit_message(
+                    tx,
+                    content,
+                    parent=locked[parent] if parent else None,
+                    parent_thread_id=parent_thread_id,
+                    parent_run_id=parent_run_id,
+                    parent_turn_id=parent_turn_id,
+                    parent_tool_call_id=parent_tool_call_id,
+                    tag=tag,
+                    sandbox_id=sandbox_id,
+                    sandbox_access=sandbox_access,
+                )
+                await tx.receipts.put(
+                    Receipt("spawn", "first", {"request_id": receipt.request_id})
+                )
+        await self.dispatch_message(receipt)
 
     def _thread_input(
         self,
@@ -394,8 +448,6 @@ class AgentRuntime:
         parent_thread_id: str | None,
         sandbox_id: str | None,
         sandbox_access: SandboxAccess | None,
-        *,
-        inbox: list[InboundMessage] | None = None,
     ) -> ThreadInput:
         return ThreadInput(
             agent_id=agent_id,
@@ -409,7 +461,6 @@ class AgentRuntime:
             interleave_inbox=self.config.interleave_inbox,
             context_compaction=self.config.context_compaction,
             activity_timeouts=self.config.activity_timeouts,
-            carry_inbox=inbox or [],
         )
 
     async def resolve_tool_call(
@@ -492,28 +543,50 @@ class AgentRuntime:
     async def _finish_stop(self, target: CancellationReceipt) -> CancellationReceipt:
         agent_id, thread_id = target.agent_id, target.thread_id
         result, closed = await deliver(self.stores, self.client, target)
-        if result.state == CancellationState.ACCEPTED:
+        if result.acknowledged and not result.terminal:
             async with self.stores.thread_transaction(agent_id, thread_id) as tx:
                 matched = await stops.owns(tx, result)
             if matched:
-                await self._cancel_children(thread_id)
+                owner = ApplyThreadCancellationInput(agent_id, thread_id, result.run_id)
+                complete = await self._cancel_descendants(owner)
                 if closed:
                     await ThreadActivities(self._context).release_resources(
-                        ApplyThreadCancellationInput(agent_id, thread_id, result.run_id),
-                        descendants=True,
+                        owner,
+                        descendants=complete,
                     )
                 async with self.stores.thread_transaction(agent_id, thread_id) as tx:
-                    await stops.acknowledge(tx, result.run_id, descendants=True)
+                    await stops.acknowledge(tx, result.run_id, descendants=complete)
                     return await stops.lookup(tx, result.operation_id) or result
         return result
 
+    async def _cancel_descendants(self, owner: ApplyThreadCancellationInput) -> bool:
+        return await descendants.walk(
+            self.stores,
+            owner,
+            scope=self._scope,
+            workflow_id=self._workflow_id,
+            cancel=self._stop_child,
+        )
+
+    async def _stop_child(self, target: CancellationReceipt) -> None:
+        result, closed = await deliver(self.stores, self.client, target)
+        if closed and result.acknowledged and not result.terminal:
+            await ThreadActivities(self._context).release_resources(
+                ApplyThreadCancellationInput(result.agent_id, result.thread_id, result.run_id),
+                descendants=None,
+            )
+
     async def _cancel_children(self, thread_id: str) -> None:
-        for child in await self.stores.threads.list_children(thread_id):
-            if child.status == ThreadStatus.ACTIVE:
-                await self.cancel_thread(child.agent_id, child.id)
-            else:
-                # Finished children may themselves have running delegated work.
-                await self._cancel_children(child.id)
+        """Adapter for older activity contexts that supply only the thread name."""
+        candidates = await self.stores.threads.list_named(thread_id)
+        if len(candidates) != 1:
+            raise lineage.LineageConflict("ambiguous parent for legacy cleanup")
+        [parent] = candidates
+        async with self.stores.thread_transaction(parent.agent_id, thread_id) as tx:
+            owner = await descendants.observe(tx, await tx.threads.get(parent.agent_id, thread_id))
+        await self._cancel_descendants(
+            ApplyThreadCancellationInput(parent.agent_id, thread_id, owner.run_id)
+        )
 
     async def get_state(self, agent_id: str, thread_id: str) -> ThreadStateView:
         """What the stores say about this thread.

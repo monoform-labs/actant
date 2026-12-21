@@ -87,6 +87,13 @@ class SQLAlchemyThreadStore:
             )
             return [thread_from_row(row) for row in rows]
 
+    async def list_named(self, thread_id: str) -> list[AgentThread]:
+        async with self.session_factory() as session:
+            rows = await session.scalars(
+                select(ActantThreadModel).where(ActantThreadModel.thread_id == thread_id)
+            )
+            return [thread_from_row(row) for row in rows]
+
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]:
         async with self.session_factory() as session:
             rows = await session.execute(
@@ -634,27 +641,39 @@ class SQLAlchemyRuntimeStores:
     async def thread_transaction(
         self, agent_id: str, thread_id: str
     ) -> AsyncIterator[LockedThread]:
+        key = (agent_id, thread_id)
+        async with self.thread_transactions([key]) as locked:
+            yield locked[key]
+
+    @asynccontextmanager
+    async def thread_transactions(
+        self, identities: Sequence[tuple[str, str]]
+    ) -> AsyncIterator[dict[tuple[str, str], LockedThread]]:
         async with self.threads.session_factory.begin() as session:
-            await _lock_thread(session, agent_id, thread_id)
-            # Store methods open their own sessions. Bound to this connection
-            # their commits flush writes but only the outer transaction commits.
-            tx = SQLAlchemyRuntimeStores(
-                async_sessionmaker(
-                    await session.connection(),
-                    expire_on_commit=False,
-                    join_transaction_mode="rollback_only",
-                    info={"actant_locked_thread": (agent_id, thread_id)},
+            group = object()
+            locked = {}
+            for agent_id, thread_id in sorted(set(identities)):
+                await _lock_thread(session, agent_id, thread_id)
+                # Each view authorizes its own writes. Only the outer session commits.
+                tx = SQLAlchemyRuntimeStores(
+                    async_sessionmaker(
+                        await session.connection(),
+                        expire_on_commit=False,
+                        join_transaction_mode="rollback_only",
+                        info={"actant_locked_thread": (agent_id, thread_id)},
+                    )
                 )
-            )
-            yield LockedThread(
-                agent_id,
-                thread_id,
-                tx.threads,
-                tx.runs,
-                tx.messages,
-                tx.tool_calls,
-                _Receipts(session, agent_id, thread_id),
-            )
+                locked[agent_id, thread_id] = LockedThread(
+                    agent_id,
+                    thread_id,
+                    tx.threads,
+                    tx.runs,
+                    tx.messages,
+                    tx.tool_calls,
+                    _Receipts(session, agent_id, thread_id),
+                    group,
+                )
+            yield locked
 
 
 def _require_transaction(connection: Connection) -> None:

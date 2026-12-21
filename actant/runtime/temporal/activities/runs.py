@@ -21,7 +21,7 @@ from actant.llm.base import LLMClient
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall as LLMToolCall
 from actant.runtime.cancellation import repair_calls
-from actant.runtime import admission
+from actant.runtime import admission, lineage
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     ModelView,
@@ -260,6 +260,7 @@ class RunActivities:
             scope=delivery_scope(info.namespace, info.task_queue) if info else "",
             notify=self.context.run_completion_handler is not None,
         )
+        await lineage.assign(tx, owner, batch)
         await admission.claim(
             tx,
             batch,

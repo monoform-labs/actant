@@ -1,0 +1,220 @@
+"""Acquire each cancellation edge under the root, parent and child locks."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, replace
+from collections.abc import Awaitable, Callable
+
+from actant.runtime import admission, lineage, stops
+from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
+from actant.runtime.temporal import generations
+from actant.runtime.temporal.types import ApplyThreadCancellationInput
+from actant.runtime.types.threads import AgentThread, ThreadStatus
+
+
+@dataclass(frozen=True)
+class Owner:
+    agent_id: str
+    thread_id: str
+    run_id: str | None
+    generation: int | None
+    status: ThreadStatus
+
+    @property
+    def key(self) -> tuple[str, str]:
+        return self.agent_id, self.thread_id
+
+
+@dataclass(frozen=True)
+class Selection:
+    owner: Owner | None = None
+    stop: stops.CancellationReceipt | None = None
+    claimed: bool = False
+    complete: bool = True
+
+
+async def observe(tx: LockedThread, thread: AgentThread) -> Owner:
+    head = await generations.current(tx)
+    return Owner(
+        thread.agent_id,
+        thread.id,
+        await generations.latest_run_id(tx, thread),
+        head.number if head else None,
+        thread.status,
+    )
+
+
+async def matches(tx: LockedThread, owner: Owner) -> bool:
+    thread = await tx.threads.get(*owner.key)
+    return thread.active_run_id is None and await observe(tx, thread) == owner
+
+
+def _belongs(link: lineage.Parent, parent: Owner) -> bool:
+    return (
+        link.thread_id == parent.thread_id
+        and link.agent_id == parent.agent_id
+        and link.run_id == parent.run_id
+        and link.generation == parent.generation
+    )
+
+
+def _same_link(before: AgentThread, after: AgentThread) -> bool:
+    return (
+        before.parent_thread_id == after.parent_thread_id
+        and before.parent_turn_id == after.parent_turn_id
+        and before.parent_tool_call_id == after.parent_tool_call_id
+    )
+
+
+async def _withdraw(tx: LockedThread, thread: AgentThread, parent: Owner) -> bool:
+    """Disarm only admissions delegated by this parent, including unpolled children."""
+    pending = await tx.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
+    withdrawn = 0
+    complete = True
+    for row in pending:
+        link = await lineage.read(tx, "parent", row.key)
+        if link is None or (link.thread_id is not None and not link.agent_id):
+            complete = False
+        elif _belongs(link, parent):
+            if not link.matches(thread):
+                complete = False
+                continue
+            await admission.cancel_pending(tx, row.key)
+            withdrawn += 1
+    if withdrawn and withdrawn == len(pending) and thread.active_run_id is None:
+        thread.status = ThreadStatus.CANCELLED
+        await tx.threads.update(thread)
+    return complete
+
+
+async def select_child(
+    stores: RuntimeStores,
+    root: Owner,
+    parent: Owner,
+    selected: AgentThread,
+    *,
+    scope: str,
+    workflow_id: str,
+    unique_parent: bool,
+) -> Selection:
+    """A naturally completed child can still own active descendants."""
+    key = (selected.agent_id, selected.id)
+    async with stores.thread_transactions([root.key, parent.key, key]) as group:
+        if not await matches(group[root.key], root) or not await matches(
+            group[parent.key], parent
+        ):
+            return Selection(complete=False)
+        tx = group[key]
+        thread = await tx.threads.get(*key)
+        if not _same_link(selected, thread) or thread.parent_thread_id != parent.thread_id:
+            return Selection(complete=False)
+        complete = await _withdraw(tx, thread, parent)
+        child = await observe(tx, thread)
+        if child.run_id is None and await tx.receipts.get("sequence", "inbox"):
+            return Selection(complete=complete)
+        if selected.active_run_id is not None and selected.active_run_id != child.run_id:
+            return Selection(complete=False)
+        if thread.active_run_id not in (None, child.run_id):
+            return Selection(complete=False)
+        link = await lineage.read(tx, "lineage", child.run_id) if child.run_id else None
+        if link is not None:
+            if link.thread_id is None:
+                return Selection(complete=complete)  # a separate direct request
+            if link.agent_id is None or not link.matches(thread):
+                return Selection(complete=False)
+            if not _belongs(link, parent):
+                return Selection(complete=complete)
+        elif (
+            not unique_parent
+            or child.generation is not None
+            or thread.active_run_id != selected.active_run_id
+            or parent.generation not in (None, 1)
+        ):
+            # No recorded edge. Never infer a later generation from the newest run row.
+            return Selection(complete=False)
+        if thread.active_run_id is None:
+            if thread.status == ThreadStatus.ACTIVE:
+                return Selection(complete=False)
+            if child.run_id:
+                await tx.receipts.put(Receipt("closing", child.run_id, {}))
+            return Selection(child, complete=complete)
+        assert child.run_id
+        head = await generations.current(tx)
+        if head and (head.scope != scope or head.workflow_id != workflow_id):
+            return Selection(complete=False)
+        operation = "descendant-" + admission.operation_id(*key, child.run_id)
+        target = await stops.select(
+            tx, operation_id=operation, request_id=None, workflow_id=workflow_id, scope=scope
+        )
+        target, claimed = await stops.claim(tx, target.operation_id, scope=scope)
+        return Selection(replace(child, status=ThreadStatus.CANCELLED), target, claimed, complete)
+
+
+async def walk(
+    stores: RuntimeStores,
+    target: ApplyThreadCancellationInput,
+    *,
+    scope: str,
+    workflow_id: Callable[[str, str], str],
+    cancel: Callable[[stops.CancellationReceipt], Awaitable[None]],
+) -> bool:
+    """Visit each identity once. Confirm from the leaves up, including naturally idle parents."""
+    async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
+        thread = await tx.threads.get(target.agent_id, target.thread_id)
+        root = await observe(tx, thread)
+        if root.status != ThreadStatus.CANCELLED or root.run_id != target.run_id:
+            return False
+    seen = {root.key}
+    parents = [root]
+    children: dict[Owner, list[Owner]] = {}
+    complete: dict[Owner, bool] = {root: True}
+    # Appending to this work list gives breadth-first traversal without recursive RPCs.
+    for parent in parents:
+        children[parent] = []
+        candidates = await stores.threads.list_children(parent.thread_id)
+        if not candidates:
+            continue
+        unique = len(await stores.threads.list_named(parent.thread_id)) == 1
+        for snapshot in candidates:
+            key = (snapshot.agent_id, snapshot.id)
+            if key in seen:
+                continue
+            selected = await select_child(
+                stores,
+                root,
+                parent,
+                snapshot,
+                scope=scope,
+                workflow_id=workflow_id(*key),
+                unique_parent=unique,
+            )
+            if not selected.complete:
+                complete[parent] = False
+            child = selected.owner
+            if child is None:
+                continue
+            if selected.stop and selected.claimed:
+                await cancel(selected.stop)
+            async with stores.thread_transaction(*key) as tx:
+                if not await matches(tx, child):
+                    complete[parent] = False
+                    continue
+            seen.add(key)
+            complete[child] = True
+            parents.append(child)
+            children[parent].append(child)
+
+    for node in reversed(parents):
+        done = complete[node] and all(complete[c] for c in children[node])
+        async with stores.thread_transaction(*node.key) as tx:
+            if not await matches(tx, node):
+                done = False
+            elif node != root and node.status == ThreadStatus.CANCELLED and node.run_id:
+                await stops.acknowledge(tx, node.run_id, descendants=done)
+                key = "descendant-" + admission.operation_id(*node.key, node.run_id)
+                stop = await stops.lookup(tx, key)
+                if stop is not None and not stop.terminal:
+                    done = False
+        complete[node] = done
+    return complete[root]

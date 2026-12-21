@@ -9,7 +9,7 @@ import asyncio
 import json
 from collections import ChainMap
 from collections.abc import AsyncIterator, MutableMapping, Sequence
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from itertools import count
@@ -76,6 +76,9 @@ class InMemoryThreadStore(_Writer):
 
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]:
         return [replace(t) for (a, _id), t in self._threads.items() if a == agent_id]
+
+    async def list_named(self, thread_id: str) -> list[AgentThread]:
+        return [replace(t) for t in self._threads.values() if t.id == thread_id]
 
 
 class InMemoryRunStore(_Writer):
@@ -405,6 +408,19 @@ class InMemoryRuntimeStores:
         # Lets the message store fan tool-call writes into the
         # tool-call store inside ``append_assistant_with_tool_calls``.
         self.messages._tool_call_store = self.tool_calls
+
+    @asynccontextmanager
+    async def thread_transactions(
+        self, identities: Sequence[tuple[str, str]]
+    ) -> AsyncIterator[dict[tuple[str, str], LockedThread]]:
+        group = object()
+        async with AsyncExitStack() as stack:
+            locked = {}
+            for key in sorted(set(identities)):
+                tx = await stack.enter_async_context(self.thread_transaction(*key))
+                locked[key] = replace(tx, group=group)
+            # The overlays below are published synchronously, with no suspension point.
+            yield locked
 
     @asynccontextmanager
     async def thread_transaction(

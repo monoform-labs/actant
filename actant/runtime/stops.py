@@ -42,6 +42,7 @@ class CancellationReceipt:
     active: bool = False
     state: CancellationState = CancellationState.REQUESTED
     reason: str | None = None
+    acknowledged: bool = False
     cleanup_complete: bool = False
     descendants_complete: bool = False
 
@@ -197,11 +198,14 @@ async def advance(
     current = await lookup(tx, stop.operation_id)
     if current is None:
         raise KeyError(stop.operation_id)
-    if current.terminal or (
-        current.state == CancellationState.ACCEPTED and state == CancellationState.UNRESOLVED
-    ):
+    if current.terminal or current.acknowledged:
         return current
-    return await save(tx, replace(current, state=state, reason=reason))
+    return await save(
+        tx,
+        replace(
+            current, state=state, reason=reason, acknowledged=state == CancellationState.ACCEPTED
+        ),
+    )
 
 
 async def claim(
@@ -234,7 +238,11 @@ async def claim(
 
 
 async def acknowledge(
-    tx: LockedThread, run_id: str | None, *, cleanup: bool = False, descendants: bool = False
+    tx: LockedThread,
+    run_id: str | None,
+    *,
+    cleanup: bool | None = None,
+    descendants: bool | None = None,
 ) -> None:
     """Join independent acknowledgements only for this generation's cancellation."""
     if run_id is None:
@@ -242,30 +250,46 @@ async def acknowledge(
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
     if thread.active_run_id is not None or thread.status != ThreadStatus.CANCELLED:
         return
-    event = await tx.receipts.get("completion", run_id)
+    candidates = []
     for state in (
         CancellationState.REQUESTED,
         CancellationState.UNRESOLVED,
         CancellationState.ACCEPTED,
     ):
-        for row in await tx.receipts.ordered("stop", state=state):
-            target = decode(row)
-            if target.run_id != run_id or not await owns(tx, target):
-                continue
-            resolved = replace(
-                target,
-                cleanup_complete=target.cleanup_complete or cleanup,
-                descendants_complete=target.descendants_complete or descendants,
-            )
-            status = CancellationState.ACCEPTED
-            reason = None
-            if resolved.cleanup_complete and resolved.descendants_complete:
-                if event is None:
-                    status = CancellationState.UNRESOLVED
-                    reason = "missing completion evidence"
-                elif read_completion(event).outcome == "cancelled":
-                    status = CancellationState.CONFIRMED
-                else:
-                    status = CancellationState.ALREADY_FINISHED
-                    reason = read_completion(event).outcome
-            await save(tx, replace(resolved, state=status, reason=reason))
+        candidates.extend(await tx.receipts.ordered("stop", state=state))
+    if not candidates:
+        return
+    event = await tx.receipts.get("completion", run_id)
+    outcome = read_completion(event).outcome if event else None
+    for row in candidates:
+        target = decode(row)
+        if target.run_id != run_id or not await owns(tx, target):
+            continue
+        resolved = replace(
+            target,
+            acknowledged=True,
+            cleanup_complete=target.cleanup_complete or cleanup is True,
+            descendants_complete=target.descendants_complete or descendants is True,
+        )
+        status = CancellationState.ACCEPTED
+        reason = None
+        if resolved.cleanup_complete and resolved.descendants_complete:
+            if outcome is None:
+                status = CancellationState.UNRESOLVED
+                reason = "missing completion evidence"
+            elif outcome == "cancelled":
+                status = CancellationState.CONFIRMED
+            else:
+                status = CancellationState.ALREADY_FINISHED
+                reason = outcome
+        elif not resolved.descendants_complete and (
+            descendants is False or target.reason == "descendant cleanup incomplete"
+        ):
+            status = CancellationState.UNRESOLVED
+            reason = "descendant cleanup incomplete"
+        elif not resolved.cleanup_complete and (
+            cleanup is False or target.reason == "resource cleanup incomplete"
+        ):
+            status = CancellationState.UNRESOLVED
+            reason = "resource cleanup incomplete"
+        await save(tx, replace(resolved, state=status, reason=reason))

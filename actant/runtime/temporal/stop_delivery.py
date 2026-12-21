@@ -108,7 +108,7 @@ async def deliver(
         if stop.terminal:
             return stop, False
         handle = client.get_workflow_handle(stop.workflow_id, run_id=stop.execution_id)
-        if stop.state == CancellationState.ACCEPTED:
+        if stop.acknowledged:
             return stop, await _closed(handle)
         closed = await _send(handle, stop)
     except (_Unverified, RPCError, TimeoutError) as error:

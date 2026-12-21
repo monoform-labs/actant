@@ -9,10 +9,10 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import InMemoryRuntimeStores, RuntimeStores
 from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
-from actant.runtime.types.threads import ThreadStatus
+from actant.runtime.types.threads import RunStatus, ThreadStatus
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 
@@ -101,3 +101,79 @@ async def test_cancelling_a_closed_thread_records_it_cancelled_with_its_calls_cl
     assert (await stores.tool_calls.get("c")).status is ToolCallStatus.COMPLETED
     messages = await stores.messages.list_for_thread("a", "t")
     assert [m.tool_call_id for m in messages if m.role == "tool"] == ["c"]
+
+
+@pytest.mark.parametrize("change", ["parent", "new_run", "reparent", "opening"])
+@pytest.mark.parametrize("worker", [False, True])
+async def test_generation_or_lineage_change_after_child_selection_skips_the_rpc(
+    runtime_stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch, change: str, worker: bool
+) -> None:
+    stores = runtime_stores
+    for agent, name in [("a", "parent"), ("b", "child")]:
+        await stores.runs.create(agent, name, run_id=name, max_turns=3)
+        thread = await stores.threads.get_or_create(agent, name)
+        thread.status = ThreadStatus.ACTIVE
+        thread.active_run_id = name
+        if name == "child":
+            thread.parent_thread_id = "parent"
+            thread.parent_tool_call_id = "opening"
+        await stores.threads.update(thread)
+
+    original = stores.threads.list_children
+    switched = False
+
+    async def selected(thread_id: str):
+        nonlocal switched
+        snapshot = await original(thread_id)
+        if thread_id == "parent" and not switched:
+            switched = True
+            if change == "parent":
+                await stores.runs.create("a", "parent", run_id="next", max_turns=3)
+                await stores.runs.finish("next", RunStatus.IDLE)
+                new = await stores.threads.get("a", "parent")
+                new.status = ThreadStatus.IDLE
+            else:
+                new = await stores.threads.get("b", "child")
+                if change == "new_run":
+                    new.active_run_id = "replacement"
+                elif change == "opening":
+                    new.parent_tool_call_id = "other-opening"
+                else:
+                    new.parent_thread_id = "unrelated"
+            await stores.threads.update(new)
+        return snapshot
+
+    monkeypatch.setattr(stores.threads, "list_children", selected)
+    client = Mock()
+    handle = client.get_workflow_handle.return_value
+    handle.describe = AsyncMock(return_value=Mock(run_id="old"))
+    handle.execute_update = AsyncMock(return_value=True)
+    handle.cancel = AsyncMock()
+    runtime = AgentRuntime(client=client, stores=stores)
+    if worker:
+        await ThreadActivities(runtime._context).apply_thread_cancellation(
+            ApplyThreadCancellationInput("a", "parent", "parent")
+        )
+    else:
+        await runtime.cancel_thread("a", "parent")
+    assert switched
+    assert handle.cancel.await_count == (0 if worker else 1)
+    assert (await stores.threads.get("b", "child")).status == ThreadStatus.ACTIVE
+    assert (await stores.runs.get("child")).status == RunStatus.ACTIVE
+
+
+async def test_cycle_in_persisted_lineage_does_not_cancel_the_root_twice():
+    stores = InMemoryRuntimeStores()
+    for name, parent in (("first", "second"), ("second", "first")):
+        thread = await stores.threads.get_or_create("agent", name)
+        thread.status = ThreadStatus.ACTIVE
+        thread.active_run_id = name
+        thread.parent_thread_id = parent
+        await stores.threads.update(thread)
+    client = Mock()
+    handle = client.get_workflow_handle.return_value
+    handle.describe = AsyncMock(return_value=Mock(run_id="execution"))
+    handle.execute_update = AsyncMock(return_value=True)
+    handle.cancel = AsyncMock()
+    await AgentRuntime(client=client, stores=stores).cancel_thread("agent", "first")
+    assert handle.cancel.await_count == 2

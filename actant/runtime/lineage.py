@@ -1,0 +1,179 @@
+"""Parent identity belongs to an admission, then to the generation that claimed it."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from pydantic import TypeAdapter
+
+from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState
+from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
+from actant.runtime.temporal import generations
+from actant.runtime.temporal.types import InboundMessage
+from actant.runtime.types.threads import AgentThread, ThreadStatus
+
+
+@dataclass(frozen=True)
+class Parent:
+    thread_id: str | None
+    agent_id: str | None = None
+    run_id: str | None = None
+    generation: int | None = None
+    turn_id: str | None = None
+    tool_call_id: str | None = None
+
+    def matches(self, thread: AgentThread) -> bool:
+        return (
+            thread.parent_thread_id == self.thread_id
+            and thread.parent_turn_id == self.turn_id
+            and thread.parent_tool_call_id == self.tool_call_id
+        )
+
+
+_PARENT = TypeAdapter(Parent)
+
+
+class LineageConflict(ValueError):
+    """An admission cannot prove its parent or would change an existing link."""
+
+
+async def identify(
+    stores: RuntimeStores,
+    *,
+    thread_id: str | None,
+    agent_id: str | None,
+) -> tuple[str, str] | None:
+    """A name with no projection may describe an external, unmanaged parent."""
+    if thread_id is None:
+        if agent_id is not None:
+            raise LineageConflict("parent agent requires a parent thread")
+        return None
+    if agent_id is not None:
+        await stores.threads.get(agent_id, thread_id)
+        return agent_id, thread_id
+    matches = await stores.threads.list_named(thread_id)
+    if len(matches) > 1:
+        raise LineageConflict("ambiguous parent thread, supply parent_agent_id")
+    return (matches[0].agent_id, thread_id) if matches else None
+
+
+async def read(tx: LockedThread, kind: str, key: str) -> Parent | None:
+    row = await tx.receipts.get(kind, key)
+    return _PARENT.validate_python(row.data) if row else None
+
+
+async def _resolve(
+    tx: LockedThread, parent: LockedThread | None, thread_id: str | None, run_id: str | None
+) -> Parent:
+    if parent is None:
+        if run_id is not None:
+            raise LineageConflict("missing parent for selected run")
+        return Parent(thread_id)
+    if parent.group is not tx.group or parent.thread_id != thread_id:
+        raise LineageConflict("parent must be locked with its child")
+    if (parent.agent_id, thread_id) == (tx.agent_id, tx.thread_id):
+        raise LineageConflict("a thread cannot be its own parent")
+    thread = await parent.threads.get(parent.agent_id, parent.thread_id)
+    owner = await generations.current(parent)
+    current = await generations.latest_run_id(parent, thread)
+    if current is None and await parent.receipts.get("sequence", "inbox"):
+        raise LineageConflict("a queued parent has no owning run yet")
+    if run_id is not None and current != run_id:
+        raise LineageConflict("the parent run changed")
+    if thread.active_run_id not in (None, current):
+        raise LineageConflict("the parent owner is inconsistent")
+    if thread.status == ThreadStatus.CANCELLED or (
+        current and await parent.receipts.get("closing", current)
+    ):
+        raise LineageConflict("the parent has stopped accepting children")
+    return Parent(thread_id, parent.agent_id, current, owner.number if owner else None)
+
+
+async def attach(
+    tx: LockedThread,
+    receipt: MessageReceipt,
+    *,
+    created: bool,
+    thread_id: str | None,
+    parent: LockedThread | None,
+    run_id: str | None,
+    turn_id: str | None,
+    tool_call_id: str | None,
+) -> None:
+    """Attach the opening while both writers are locked. Never rebind a retry."""
+    if not created:
+        saved = await read(tx, "parent", receipt.request_id)
+        if saved and (
+            (parent is not None and saved.agent_id != parent.agent_id)
+            or (run_id is not None and run_id != saved.run_id)
+            or (turn_id is not None and turn_id != saved.turn_id)
+            or (tool_call_id is not None and tool_call_id != saved.tool_call_id)
+        ):
+            raise MessageConflict(receipt)
+        return
+
+    related = await _resolve(tx, parent, thread_id, run_id)
+    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+    if tool_call_id is not None:
+        if parent is None:
+            raise LineageConflict("a parent call requires its owning thread")
+        call = await parent.tool_calls.get(tool_call_id)
+        if (call.agent_id, call.thread_id, call.run_id) != (
+            related.agent_id,
+            related.thread_id,
+            related.run_id,
+        ) or (turn_id is not None and turn_id != call.turn_id):
+            raise LineageConflict("call belongs to another parent turn")
+        turn_id = call.turn_id
+    if thread_id is not None:
+        if thread.parent_thread_id not in (None, thread_id):
+            raise LineageConflict("a different parent already owns this thread")
+        if turn_id is None and tool_call_id is None:
+            turn_id, tool_call_id = thread.parent_turn_id, thread.parent_tool_call_id
+        related = Parent(
+            thread_id, related.agent_id, related.run_id, related.generation, turn_id, tool_call_id
+        )
+        if thread.active_run_id is not None:
+            active = await read(tx, "lineage", thread.active_run_id)
+            if active != related:
+                raise LineageConflict("a different parent owns the active run")
+        if not related.matches(thread):
+            thread.parent_thread_id = thread_id
+            thread.parent_turn_id = turn_id
+            thread.parent_tool_call_id = tool_call_id
+            await tx.threads.update(thread)
+
+    pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+    for row in pending:
+        if row.key != receipt.request_id:
+            other = await read(tx, "parent", row.key)
+            if other is not None and other != related:
+                raise LineageConflict("queued work belongs to a different parent")
+    await tx.receipts.put(
+        Receipt(
+            "parent",
+            receipt.request_id,
+            _PARENT.dump_python(related, mode="json"),
+            position=receipt.position,
+        )
+    )
+
+
+async def assign(
+    tx: LockedThread, owner: generations.Generation, opening: list[InboundMessage]
+) -> None:
+    """Bind the child generation to its exact opening, even across a workflow restart."""
+    for message in opening:
+        if message.request_id is not None:
+            link = await read(tx, "parent", message.request_id)
+            if link is not None:
+                await tx.receipts.put(
+                    Receipt(
+                        "lineage",
+                        owner.run_id,
+                        _PARENT.dump_python(link, mode="json"),
+                        position=owner.number,
+                    )
+                )
+                return
