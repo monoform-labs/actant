@@ -92,13 +92,14 @@ async def _claim(
     target: Due,
     scope: str,
     due_by: float | None,
+    workflow_id: str,
 ) -> MessageReceipt | _Lease:
     """A scan does not establish ownership. Only the locked recheck can grant a send."""
     async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
         row = await tx.receipts.get("inbox", target.key)
         if row is None or row.scope != scope:
             raise KeyError(target.key)
-        item = decode(row)
+        item = decode(tx, row)
         receipt = item.receipt
         if receipt.state != SubmissionState.ACCEPTED:
             return receipt
@@ -109,6 +110,20 @@ async def _claim(
                 return receipt
         elif row.ready_at is None or row.ready_at > due_by:
             return receipt
+        head = await tx.receipts.get("sequence", "inbox")
+        if not head or head.position < receipt.position:
+            raise ValueError("missing inbox route")
+        # Older cursors had only a position. Require the runtime's calculated
+        # address there. Scanners sharing a queue can deliver another prefix
+        # when the persisted cursor independently confirms its exact route.
+        legacy = not head.data and not head.scope
+        if (
+            (legacy or due_by is None)
+            and receipt.workflow_id != workflow_id
+            or not legacy
+            and (head.scope, head.data.get("workflow")) != (scope, receipt.workflow_id)
+        ):
+            raise ValueError("inconsistent inbox route")
         first = await pending_spawn(tx)
         if first and first.request_id != receipt.request_id:
             # A signal with start could defeat a pending duplicate rejection.
@@ -127,20 +142,27 @@ async def wake(
     *,
     scope: str,
     queue: str,
-    due_by: float | None = None,
+    workflow_id: str,
 ) -> MessageReceipt:
     """A lost reply can be retried with the same ID, even on a new execution."""
-    lease = await _claim(stores, target, scope, due_by)
+    lease = await _claim(stores, target, scope, None, workflow_id)
     if isinstance(lease, MessageReceipt):
         return lease
     return await _send(stores, client, target, queue, lease)
 
 
 async def recover_wake(
-    stores: RuntimeStores, client: Client, target: Due, *, scope: str, queue: str, due_by: float
+    stores: RuntimeStores,
+    client: Client,
+    target: Due,
+    *,
+    scope: str,
+    queue: str,
+    workflow_id: str,
+    due_by: float,
 ) -> bool:
     """Only count a check or delivery made under this scanner's lease."""
-    lease = await _claim(stores, target, scope, due_by)
+    lease = await _claim(stores, target, scope, due_by, workflow_id)
     if isinstance(lease, MessageReceipt):
         return False
     await _send(stores, client, target, queue, lease)
@@ -194,7 +216,7 @@ async def _settle(
         row = await tx.receipts.get("inbox", target.key)
         if row is None:
             raise KeyError(target.key)
-        item = decode(row)
+        item = decode(tx, row)
         if row.data.get("sending") != token or row.state != SubmissionState.ACCEPTED:
             return item.receipt
         if duplicate:

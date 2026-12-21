@@ -10,7 +10,13 @@ from actant.runtime.cancellation import repair_calls
 from actant.runtime.interfaces.receipts import Due
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import record_completion
-from actant.runtime.temporal.generations import CHECK_INTERVAL, Generation, current, generation
+from actant.runtime.temporal.generations import (
+    CHECK_INTERVAL,
+    Generation,
+    InvalidGeneration,
+    current,
+    generation,
+)
 from actant.runtime.temporal.ownership import closed_execution
 from actant.runtime.temporal.types import RunOutcome
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
@@ -63,12 +69,15 @@ async def check(
 async def retire(tx: LockedThread, thread: AgentThread, owner: Generation) -> bool:
     """Compare the proof's subject to the durable and mutable records before any change."""
     run_id = owner.run_id
+    try:
+        if owner != await current(tx) or owner != await generation(tx, run_id):
+            return False
+    except InvalidGeneration:
+        return False
     if (
         (thread.agent_id, thread.id) != (tx.agent_id, tx.thread_id)
         or thread.active_run_id != run_id
         or thread.status != ThreadStatus.ACTIVE
-        or owner != await current(tx)
-        or owner != await generation(tx, run_id)
         or await tx.receipts.get("completion", run_id)
     ):
         return False

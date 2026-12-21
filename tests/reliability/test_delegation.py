@@ -129,7 +129,7 @@ async def test_explicit_followup_requires_a_verified_previous_opening(stores, se
     async with stores.thread_transaction("a", "child") as tx:
         row = await tx.receipts.get("inbox", original.request_id)
         assert row
-        opening = admission.decode(row).message
+        opening = admission.decode(tx, row).message
     runs = RunActivities(context(stores))
     await runs.start_run(StartRunInput("a", "child", "child-run", 3, opening=[opening]))
     await runs.finalize_run(FinalizeRunInput("a", "child", "child-run", "failed", 0))

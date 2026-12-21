@@ -166,7 +166,7 @@ async def test_wrong_queue_receives_the_wake_but_cannot_consume_the_accepted_mes
             request = await runtime.admit_message(tx, "mine", key="key")
             row = await tx.receipts.get("inbox", request.request_id)
             assert row
-            wake = decode(row).message
+            wake = decode(tx, row).message
         async with Worker(
             env.client,
             task_queue="wrong",

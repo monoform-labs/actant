@@ -26,7 +26,7 @@ async def test_claim_and_completion_schedule_and_disarm_together(stores):
                 row = await tx.receipts.get("owner", "current")
                 assert row and row.data["execution_id"] == handle.run_id
                 [message] = await tx.receipts.ordered("inbox")
-                assert admission.decode(message).receipt.run_id == row.data["run_id"]
+                assert admission.decode(tx, message).receipt.run_id == row.data["run_id"]
         finally:
             model.release_all()
             await asyncio.wait_for(handle.result(), 12)

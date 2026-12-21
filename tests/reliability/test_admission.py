@@ -63,7 +63,7 @@ async def test_signal_order_cannot_skip_input_or_publish_an_unseen_suffix(stores
             )
             row = await tx.receipts.get("inbox", receipt.request_id)
             assert row is not None
-            messages.append(admission.decode(row).message)
+            messages.append(admission.decode(tx, row).message)
         batch = await admission.available(tx, [messages[1], messages[0]])
         assert batch == messages[:2]
         await admission.claim(tx, batch, run_id="r", generation=1, execution_id="exec")

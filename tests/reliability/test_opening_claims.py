@@ -33,7 +33,7 @@ async def test_claim_at_open_and_reordered_delivery_after_close(stores, held):
             )
             row = await tx.receipts.get("inbox", original.request_id)
             assert row is not None
-            messages.append(admission.decode(row).message)
+            messages.append(admission.decode(tx, row).message)
 
     start = StartRunInput("a", "t", "r", 3, opening=[messages[1]])
     started = await runs.start_run(start)
@@ -50,7 +50,7 @@ async def test_claim_at_open_and_reordered_delivery_after_close(stores, held):
     assert (await runs.start_run(StartRunInput("a", "t", "late", 3, opening=messages))).skipped
     assert len(await stores.runs.list_for_thread("a", "t")) == 1
     async with stores.thread_transaction("a", "t") as tx:
-        receipts = [admission.decode(r).receipt for r in await tx.receipts.ordered("inbox")]
+        receipts = [admission.decode(tx, r).receipt for r in await tx.receipts.ordered("inbox")]
         assert len(receipts) == 2
         for result in receipts:
             assert result.terminal and result.run_id == "r" and result.turn_id == "turn"
@@ -75,7 +75,7 @@ async def test_interleaved_claim_recovers_the_same_batch_and_requeues_unseen_suf
         )
         row = await tx.receipts.get("inbox", second.request_id)
         assert row is not None
-        offered = [admission.decode(row).message]
+        offered = [admission.decode(tx, row).message]
     payload = ClaimInboxInput("a", "t", "r", "batch", offered)
     assert await threads.claim_inbox(payload) == offered
     assert await threads.claim_inbox(payload) == offered
@@ -109,7 +109,7 @@ async def test_withdrawal_disarms_an_in_flight_start(stores, delay):
         )
         row = await tx.receipts.get("inbox", receipt.request_id)
         assert row
-        payload = StartRunInput("a", "t", "r", 3, opening=[admission.decode(row).message])
+        payload = StartRunInput("a", "t", "r", 3, opening=[admission.decode(tx, row).message])
     task = asyncio.create_task(runs.start_run(payload)) if delay else None
     try:
         if task:

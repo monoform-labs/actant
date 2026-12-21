@@ -43,7 +43,7 @@ async def test_active_owner_outlives_the_run_row(stores, monkeypatch, how, expec
         )
         row = await tx.receipts.get("inbox", receipt.request_id)
         assert row
-        message = admission.decode(row).message
+        message = admission.decode(tx, row).message
     activities = runs.RunActivities(context(stores))
     await activities.start_run(StartRunInput("a", "t", "old", 3, opening=[message]))
     await prune(stores, "old")

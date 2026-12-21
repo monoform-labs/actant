@@ -16,7 +16,7 @@ from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.notifications import read_completion, verified_completion
 from actant.runtime.snapshot import thread_snapshot
-from actant.runtime.temporal.generations import Generation, current, generation
+from actant.runtime.temporal.generations import Generation, InvalidGeneration, current, generation
 from actant.runtime.types.threads import ThreadStatus
 
 
@@ -98,6 +98,13 @@ async def _recorded(
 
 async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletion) -> ChildReport:
     """Preflight for an expensive harvest. Check again before issuing any wake."""
+    try:
+        return await _inspect(parent, child, event)
+    except InvalidGeneration:
+        return ChildReport(ReportState.UNVERIFIED)
+
+
+async def _inspect(parent: LockedThread, child: LockedThread, event: RunCompletion) -> ChildReport:
     if (
         parent.group is not child.group
         or (event.agent_id, event.thread_id) != (child.agent_id, child.thread_id)

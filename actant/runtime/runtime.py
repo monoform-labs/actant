@@ -245,6 +245,7 @@ class AgentRuntime:
                 item,
                 scope=scope,
                 queue=self.config.task_queue,
+                workflow_id=self._workflow_id(item.agent_id, item.thread_id),
                 due_by=before,
             )
 
@@ -527,12 +528,16 @@ class AgentRuntime:
 
     async def dispatch_message(self, receipt: MessageReceipt) -> MessageReceipt:
         """Wake accepted work. A stale retry cannot create a second run."""
+        workflow_id = self._workflow_id(receipt.agent_id, receipt.thread_id)
+        if receipt.workflow_id != workflow_id:
+            raise ValueError("message belongs to another runtime route")
         return await wake(
             self.stores,
             self.client,
             Due(receipt.agent_id, receipt.thread_id, receipt.request_id),
             scope=self._scope,
             queue=self.config.task_queue,
+            workflow_id=workflow_id,
         )
 
     async def message_receipt(

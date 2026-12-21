@@ -49,7 +49,7 @@ async def test_a_hard_stop_after_claim_settles_without_another_submission(stores
             assert (await stores.runs.get(run_id)).status == RunStatus.FAILED
             async with stores.thread_transaction("a", "t") as tx:
                 [item] = await tx.receipts.ordered("inbox")
-                result = admission.decode(item).receipt
+                result = admission.decode(tx, item).receipt
                 assert result.state == "failed" and result.run_id == run_id
                 completion = await tx.receipts.get("completion", run_id)
                 assert completion and completion.state == "pending"

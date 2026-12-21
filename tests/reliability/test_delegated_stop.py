@@ -45,7 +45,7 @@ async def test_stale_tool_cannot_select_new_child_work(stores, family):
     async with stores.thread_transaction("b", "child") as tx:
         row = await tx.receipts.get("inbox", first.request_id)
         assert row
-        initial = admission.decode(row).message
+        initial = admission.decode(tx, row).message
     await runs.start_run(StartRunInput("b", "child", "initial", 3, opening=[initial]))
     await runs.finalize_run(FinalizeRunInput("b", "child", "initial", "failed", 0))
     for call in ("call", "stop"):
@@ -159,7 +159,7 @@ async def test_a_live_child_stop_waits_for_cleanup_after_delivery(stores, family
     async with stores.thread_transaction("b", "child") as tx:
         row = await tx.receipts.get("inbox", first.request_id)
         assert row
-        initial = admission.decode(row).message
+        initial = admission.decode(tx, row).message
     env = ActivityEnvironment()
     env.info = replace(
         env.info,

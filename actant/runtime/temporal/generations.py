@@ -5,7 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, replace
 
-from pydantic import TypeAdapter
+from pydantic import StrictBool, StrictInt, TypeAdapter, ValidationError
 from actant.runtime.temporal.binding import bound_activity
 from actant.infra.sandbox.access import SandboxAccess
 
@@ -29,13 +29,13 @@ class SandboxGrant:
 
 @dataclass(frozen=True)
 class Generation:
-    number: int
+    number: StrictInt
     run_id: str
     workflow_id: str | None
     execution_id: str | None
     started: StartedRun
     scope: str = ""
-    notify: bool = False
+    notify: StrictBool = False
     sandbox: SandboxGrant | None = None
 
 
@@ -50,20 +50,58 @@ async def disarm(tx: LockedThread, run_id: str) -> None:
         await tx.receipts.put(replace(row, ready_at=None))
 
 
+class InvalidGeneration(ValueError):
+    """The record is present, so a legacy or missing-owner fallback is unsafe."""
+
+
+def _decode(row: Receipt | None, run_id: str | None = None) -> Generation | None:
+    if row is None:
+        return None
+    try:
+        owner = _GENERATION.validate_python(row.data)
+    except ValidationError:
+        raise InvalidGeneration("invalid generation data") from None
+    # Early heads were written before scheduled checks and have no routing scope.
+    if (
+        owner.number < 1
+        or owner.number != row.position
+        or not owner.run_id
+        or (run_id is not None and owner.run_id != run_id)
+        or (row.scope and row.scope != owner.scope)
+    ):
+        raise InvalidGeneration("inconsistent generation identity")
+    return owner
+
+
 async def current(tx: LockedThread) -> Generation | None:
     row = await tx.receipts.get("owner", "current")
-    return _GENERATION.validate_python(row.data) if row is not None else None
+    return _decode(row)
 
 
 async def generation(tx: LockedThread, run_id: str) -> Generation | None:
     row = await tx.receipts.get("generation", run_id)
-    return _GENERATION.validate_python(row.data) if row is not None else None
+    return _decode(row, run_id)
 
 
 async def latest_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
     head = await current(tx)
     if head is not None:
         return head.run_id
+    return await _legacy_run_id(tx, thread)
+
+
+async def verified_owner(
+    tx: LockedThread, thread: AgentThread
+) -> tuple[str | None, Generation | None]:
+    """Check both records before granting authority or presenting proof."""
+    head = await current(tx)
+    run_id = head.run_id if head else await _legacy_run_id(tx, thread)
+    if run_id and head != await generation(tx, run_id):
+        raise InvalidGeneration("inconsistent generation records")
+    return run_id, head
+
+
+async def _legacy_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
     if thread.active_run_id is None:
         legacy = await tx.receipts.get("legacy", "cancelled")
         if legacy is not None:

@@ -20,20 +20,21 @@ class ThreadSnapshot:
     queued: bool
     completion: RunCompletion | None
     cancellation: CancellationReceipt | None
+    owner_verified: bool = True
 
     @property
     def busy(self) -> bool:
-        return self.active or self.queued
+        # A consumer must not treat an uncertain owner as a safe idle slot.
+        return not self.owner_verified or self.active or self.queued
 
 
-async def _completion(tx: LockedThread, run_id: str | None) -> RunCompletion | None:
+async def _completion(
+    tx: LockedThread, run_id: str | None, owner: generations.Generation | None
+) -> RunCompletion | None:
     if not run_id:
         return None
     row = await tx.receipts.get("completion", run_id)
     if row is None:
-        return None
-    owner = await generations.current(tx)
-    if owner != await generations.generation(tx, run_id):
         return None
     return verified_completion(tx, row, owner)
 
@@ -45,8 +46,19 @@ async def thread_snapshot(tx: LockedThread) -> ThreadSnapshot:
     A confirmed withdrawal may supersede a prior run without creating a new one.
     """
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
-    current = await generations.latest_run_id(tx, thread)
     pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+    try:
+        current, owner = await generations.verified_owner(tx, thread)
+    except generations.InvalidGeneration:
+        return ThreadSnapshot(
+            thread.status,
+            None,
+            thread.active_run_id is not None,
+            bool(pending),
+            None,
+            None,
+            owner_verified=False,
+        )
     stop = None
     if thread.status == ThreadStatus.CANCELLED:
         proof = await tx.receipts.get("verdict", "cancelled")
@@ -57,7 +69,7 @@ async def thread_snapshot(tx: LockedThread) -> ThreadSnapshot:
         current,
         thread.active_run_id is not None,
         bool(pending),
-        await _completion(tx, current),
+        await _completion(tx, current, owner),
         stop,
     )
 
@@ -79,6 +91,8 @@ async def observe(tx: LockedThread) -> tuple[int, ThreadSnapshot]:
         "terminal": snapshot.completion is not None,
         "confirmation": snapshot.cancellation.operation_id if snapshot.cancellation else None,
     }
+    if not snapshot.owner_verified:
+        identity["owner_verified"] = False
     current = await tx.receipts.get("sequence", "observation")
     if current is not None and current.data == identity:
         return current.position, snapshot

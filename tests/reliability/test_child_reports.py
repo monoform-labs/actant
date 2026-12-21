@@ -149,7 +149,7 @@ async def test_late_sibling_may_follow_only_an_automatic_continuation(stores, fa
         if mix_user:
             await runtime.admit_message(tx, "unrelated")
         wake = [
-            admission.decode(r).message
+            admission.decode(tx, r).message
             for r in await tx.receipts.ordered("inbox", state="accepted")
         ]
     await runs.start_run(StartRunInput("a", "parent", "auto", 5, opening=wake))
@@ -203,7 +203,7 @@ async def test_automatic_continuation_retains_responsibility_for_queued_children
         if independent:
             await runtime.admit_message(tx, "next task")
         opening = [
-            admission.decode(r).message
+            admission.decode(tx, r).message
             for r in await tx.receipts.ordered("inbox", state="accepted")
         ]
     await runs.start_run(StartRunInput("a", "parent", "auto", 4, opening=opening))

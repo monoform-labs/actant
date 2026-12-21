@@ -12,7 +12,7 @@ from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.lineage import LineageConflict, read
 from actant.runtime.stops import CancellationReceipt
 import actant.runtime.drains as drains
-from actant.runtime.temporal.generations import current, generation
+from actant.runtime.temporal.generations import InvalidGeneration, current, generation
 from actant.runtime.tool_grants import offered
 from actant.tools.base import CallContext
 from actant.tools.calls import ToolCallRecord
@@ -79,10 +79,13 @@ async def _verify_child(parent: LockedThread, child: LockedThread, ctx: CallCont
     thread = await child.threads.get(child.agent_id, child.thread_id)
     if thread.parent_thread_id != ctx.thread_id:
         raise LineageConflict("a follow-up requires a child of the caller")
-    owner = await current(child)
+    try:
+        owner = await current(child)
+        if owner is not None and owner != await generation(child, owner.run_id):
+            raise LineageConflict("inconsistent child generation")
+    except InvalidGeneration as exc:
+        raise LineageConflict("inconsistent child generation") from exc
     pending = await child.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
-    if owner is not None and owner != await generation(child, owner.run_id):
-        raise LineageConflict("inconsistent child generation")
 
     # A stop can select several queued messages. Each must prove the parent,
     # even when there is also an active generation.

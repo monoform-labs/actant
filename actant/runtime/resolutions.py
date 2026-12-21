@@ -7,7 +7,7 @@ from temporalio.client import Client, WorkflowHandle
 from actant.runtime.exceptions import ToolCallNotFoundError, ToolCallNotWaitingError
 from actant.runtime.interfaces.stores import RuntimeStores
 from actant.runtime.tool_grants import offered
-from actant.runtime.temporal.generations import Generation, current, generation
+from actant.runtime.temporal.generations import Generation, InvalidGeneration, current, generation
 from actant.runtime.temporal.legacy_controls import legacy_candidate
 from actant.runtime.types.threads import RunStatus, ThreadStatus
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -41,8 +41,12 @@ async def _waiting(stores: RuntimeStores, agent: str, thread: str, call_id: str)
             run = await tx.runs.get(record.run_id)
         except KeyError:
             raise ToolCallNotFoundError(call_id) from None
-        owner = await current(tx)
-        original = await generation(tx, record.run_id)
+        try:
+            owner = await current(tx)
+            original = await generation(tx, record.run_id)
+        except InvalidGeneration:
+            # A damaged owner cannot authorize an answer or a legacy lookup.
+            raise ToolCallNotFoundError(call_id) from None
         if (
             projection.status != ThreadStatus.ACTIVE
             or projection.active_run_id != record.run_id

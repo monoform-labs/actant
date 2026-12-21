@@ -133,3 +133,29 @@ async def test_snapshot_rejects_crossed_completion(stores, field):
         assert (await thread_snapshot(tx)).completion is None
         await tx.receipts.put(row)
         assert await thread_snapshot(tx) == original
+
+
+@pytest.mark.parametrize("damaged", ["owner", "generation"])
+@pytest.mark.parametrize("done", [False, True])
+async def test_invalid_owner_is_neither_idle_nor_evidence_for_a_terminal_event(
+    stores, damaged, done
+):
+    from actant.runtime.snapshot import observe
+
+    runs = RunActivities(context(stores))
+    await runs.start_run(StartRunInput("a", "t", "run", 4))
+    if done:
+        await runs.finalize_run(FinalizeRunInput("a", "t", "run", "completed", 1))
+    async with stores.thread_transaction("a", "t") as tx:
+        before, valid = await observe(tx)
+        row = await tx.receipts.get(damaged, "current" if damaged == "owner" else "run")
+        assert row
+        await tx.receipts.put(replace(row, data={**row.data, "number": True}))
+        cursor, uncertain = await observe(tx)
+        assert cursor > before and not uncertain.owner_verified
+        assert uncertain.busy and uncertain.active is (not done)
+        assert uncertain.run_id is uncertain.cancellation is uncertain.completion is None
+        assert await observe(tx) == (cursor, uncertain)
+        await tx.receipts.put(row)
+        later, restored = await observe(tx)
+        assert later > cursor and restored == valid and restored.owner_verified

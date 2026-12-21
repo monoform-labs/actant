@@ -58,7 +58,7 @@ async def test_recover_a_matching_prefix_and_return_only_a_proven_suffix(stores,
     async with stores.thread_transaction("a", "t") as tx:
         for message in (first, second):
             row = await tx.receipts.get("inbox", message.request_id)
-            receipt = admission.decode(row).receipt
+            receipt = admission.decode(tx, row).receipt
             covered = valid and (message == first or case == "exact")
             assert receipt.turn_id == ("answer" if covered else None)
             assert (row.state == "accepted") == (case == "suffix" and message == second)

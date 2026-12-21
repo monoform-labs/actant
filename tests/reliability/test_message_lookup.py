@@ -35,7 +35,7 @@ async def test_partial_restore_cannot_verify_the_wrong_envelope(stores, damaged)
         original = await rt.admit_message(tx, "first", key="one")
         row = await tx.receipts.get("inbox", original.request_id)
         assert row
-        item = admission.decode(row)
+        item = admission.decode(tx, row)
         if damaged == "other_thread":
             item = replace(item, settings=replace(item.settings, thread_id="other"))
         elif damaged == "position":

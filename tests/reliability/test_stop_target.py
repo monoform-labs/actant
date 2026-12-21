@@ -55,7 +55,11 @@ async def test_active_owner_and_specific_queued_successor_are_separate_targets(s
         row = await tx.receipts.get("inbox", first.request_id)
         assert row
         await admission.claim(
-            tx, [admission.decode(row).message], run_id="run", generation=1, execution_id="exec"
+            tx,
+            [admission.decode(tx, row).message],
+            run_id="run",
+            generation=1,
+            execution_id="exec",
         )
         selected = await _select(tx, "now")
         assert selected.active and selected.targeted_requests == (first.request_id,)

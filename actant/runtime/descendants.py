@@ -103,7 +103,7 @@ async def _withdraw(
             relation == lineage.Relation.UNKNOWN
             or not link.matches(thread)
             or row.scope != scope
-            or admission.decode(row).receipt.workflow_id != workflow_id
+            or admission.decode(tx, row).receipt.workflow_id != workflow_id
         ):
             complete = False
             continue

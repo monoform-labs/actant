@@ -49,7 +49,7 @@ async def test_closed_parent_cannot_issue_a_late_opening(stores):
         assert row
         from actant.runtime import admission
 
-        message = admission.decode(row).message
+        message = admission.decode(child, row).message
     await runs.start_run(StartRunInput("a", "child", "child-run", 2, opening=[message]))
     async with stores.thread_transaction("a", "child") as tx:
         assert await lineage.read(tx, "lineage", "child-run") == link

@@ -9,7 +9,7 @@ from enum import StrEnum
 from hashlib import sha256
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import StrictInt, TypeAdapter, ValidationError
 
 from actant.infra.blocks import BLOCKS
 
@@ -40,12 +40,12 @@ class MessageReceipt:
     agent_id: str
     thread_id: str
     request_id: str
-    position: int
+    position: StrictInt
     workflow_id: str
     state: SubmissionState = SubmissionState.ACCEPTED
     execution_id: str | None = None
     run_id: str | None = None
-    generation: int | None = None
+    generation: StrictInt | None = None
     turn_id: str | None = None
     reason: str | None = None
 
@@ -77,7 +77,7 @@ class Envelope:
     settings: ThreadInput
     # A carried legacy copy can move its matching durable input to an
     # earlier slot. Keep the order of the actual claims until the turn reads them.
-    claim_order: int | None = None
+    claim_order: StrictInt | None = None
 
 
 _ENVELOPE = TypeAdapter(Envelope)
@@ -90,20 +90,30 @@ def operation_id(agent_id: str, thread_id: str, key: str) -> str:
     return "op_" + sha256(raw).hexdigest()
 
 
-def decode(row: Receipt) -> Envelope:
-    return _ENVELOPE.validate_python(row.data)
-
-
-def subject(tx: LockedThread, row: Receipt) -> MessageReceipt:
-    """A secondary key is authoritative only inside its original thread and position."""
-    return _subject(tx, row, decode(row))
-
-
-def _subject(tx: LockedThread, row: Receipt, item: Envelope) -> MessageReceipt:
+def decode(tx: LockedThread, row: Receipt) -> Envelope:
+    """Read every admission against its original address and sequence slot."""
+    # The signal type also serves pre-admission histories with no position.
+    # Every stored envelope, however, identifies a numbered request.
+    message = row.data.get("message")
+    if not isinstance(message, dict) or type(message.get("position")) is not int:
+        raise ValueError("inconsistent inbox message position")
+    try:
+        item = _ENVELOPE.validate_python(row.data)
+    except ValidationError:
+        raise ValueError("inconsistent inbox receipt") from None
+    if (
+        item.receipt.position < 1
+        or item.claim_order is not None
+        and item.claim_order < 1
+        or item.receipt.generation is not None
+        and item.receipt.generation < 1
+    ):
+        raise ValueError("inconsistent inbox order")
     receipt = item.receipt
     key = item.message.key
     if (
-        (receipt.agent_id, receipt.thread_id) != (tx.agent_id, tx.thread_id)
+        row.kind != "inbox"
+        or (receipt.agent_id, receipt.thread_id) != (tx.agent_id, tx.thread_id)
         or (item.settings.agent_id, item.settings.thread_id) != (tx.agent_id, tx.thread_id)
         or (receipt.request_id, receipt.position, receipt.state)
         != (row.key, row.position, row.state)
@@ -112,7 +122,11 @@ def _subject(tx: LockedThread, row: Receipt, item: Envelope) -> MessageReceipt:
         or (key is not None and row.key != operation_id(tx.agent_id, tx.thread_id, key))
     ):
         raise ValueError("inconsistent inbox receipt")
-    return receipt
+    return item
+
+
+def subject(tx: LockedThread, row: Receipt) -> MessageReceipt:
+    return decode(tx, row).receipt
 
 
 def encode(item: Envelope, *, scope: str, ready_at: float | None = None) -> Receipt:
@@ -153,8 +167,8 @@ async def accepted_message(
     row = await tx.receipts.get("inbox", operation_id(tx.agent_id, tx.thread_id, key))
     if row is None:
         return None
-    saved = decode(row)
-    return _subject(tx, row, saved), saved.message
+    saved = decode(tx, row)
+    return saved.receipt, saved.message
 
 
 @dataclass(frozen=True)
@@ -215,7 +229,7 @@ async def _check_sandbox(tx: LockedThread, settings: ThreadInput) -> None:
         return
     # Any earlier admission could become the opening if its predecessors are withdrawn.
     pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
-    if any(not _matches_sandbox(decode(row).settings, settings) for row in pending):
+    if any(not _matches_sandbox(decode(tx, row).settings, settings) for row in pending):
         raise ValueError("queued work requires a different sandbox or access policy")
 
 
@@ -252,8 +266,7 @@ async def prepare(
     )
     previous = await tx.receipts.get("inbox", request_id)
     if previous is not None:
-        saved = decode(previous)
-        _subject(tx, previous, saved)
+        saved = decode(tx, previous)
         original = saved.settings
         if (
             replace(saved.message, request_id=None, position=None) != message
@@ -273,7 +286,8 @@ async def prepare(
         # This also validates a queue created before the cursor stored its route.
         pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
         if any(
-            (row.scope, decode(row).receipt.workflow_id) != (scope, workflow_id) for row in pending
+            (row.scope, decode(tx, row).receipt.workflow_id) != (scope, workflow_id)
+            for row in pending
         ):
             raise ValueError("drain the pending inbox before changing its route")
     rows = []
@@ -307,7 +321,7 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
             # A stale hint conveys no authority. Retrying the whole local
             # activity would block independent, valid requests behind it.
             continue
-        carried.identify(decode(item).message)
+        carried.identify(decode(tx, item).message)
         if item.state == SubmissionState.ACCEPTED:
             bound = max(bound, item.position)
     if not bound:
@@ -318,7 +332,7 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
     for row in rows:
         if row.position > bound:
             break
-        item = decode(row)
+        item = decode(tx, row)
         if route is not None and route != (row.scope, item.receipt.workflow_id):
             break
         if row.position == 1 and item.message not in offered and await pending_spawn(tx):
@@ -347,8 +361,7 @@ async def _owned(tx: LockedThread, message: InboundMessage) -> tuple[Receipt, En
     row = await tx.receipts.get("inbox", message.request_id)
     if row is None:
         raise ValueError("missing accepted input")
-    item = decode(row)
-    _subject(tx, row, item)
+    item = decode(tx, row)
     if item.message != message:
         raise ValueError("the claimed message changed")
     return row, item
@@ -385,9 +398,8 @@ async def verify_inputs(tx: LockedThread, run_id: str, messages: list[InboundMes
 async def _unread(tx: LockedThread, run_id: str) -> list[Envelope]:
     pending: list[Envelope] = []
     for row in await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED):
-        item = decode(row)
+        item = decode(tx, row)
         if item.receipt.run_id == run_id and item.receipt.turn_id is None:
-            _subject(tx, row, item)
             pending.append(item)
     return pending
 
@@ -496,7 +508,7 @@ async def release(tx: LockedThread, run_id: str, messages: list[InboundMessage])
 async def finish(tx: LockedThread, run_id: str, outcome: str, reason: str | None) -> None:
     """Give claimed work a disposition in the same transaction as the terminal event."""
     for row in await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED):
-        item = decode(row)
+        item = decode(tx, row)
         if item.receipt.run_id != run_id:
             continue
         if outcome == "completed" and item.receipt.turn_id is None:
@@ -512,7 +524,7 @@ async def cancel_pending(tx: LockedThread, request_id: str) -> MessageReceipt:
     row = await tx.receipts.get("inbox", request_id)
     if row is None:
         raise KeyError(request_id)
-    item = decode(row)
+    item = decode(tx, row)
     if item.receipt.state != SubmissionState.ACCEPTED:
         return item.receipt
     await notes.withdrawn(tx, item.message)
@@ -534,5 +546,5 @@ async def all_cancelled(tx: LockedThread, offered: list[InboundMessage]) -> bool
         row = await tx.receipts.get("inbox", msg.request_id)
         if row is None or row.position != msg.position or row.state != SubmissionState.CANCELLED:
             return False
-        carried.identify(decode(row).message)
+        carried.identify(decode(tx, row).message)
     return bool(offered) and not carried.messages()

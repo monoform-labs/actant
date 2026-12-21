@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from enum import StrEnum
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import StrictBool, StrictInt, TypeAdapter, ValidationError
 
 import actant.runtime.admission as admission
 import actant.runtime.effects as effects
@@ -39,15 +39,15 @@ class CancellationReceipt:
     request_id: str | None
     scope: str
     run_id: str | None = None
-    generation: int | None = None
+    generation: StrictInt | None = None
     execution_id: str | None = None
     targeted_requests: tuple[str, ...] = ()
-    active: bool = False
+    active: StrictBool = False
     state: CancellationState = CancellationState.REQUESTED
     reason: str | None = None
-    acknowledged: bool = False
-    cleanup_complete: bool = False
-    descendants_complete: bool = False
+    acknowledged: StrictBool = False
+    cleanup_complete: StrictBool = False
+    descendants_complete: StrictBool = False
     unresolved_calls: tuple[str, ...] = ()
 
     @property
@@ -61,8 +61,18 @@ CancellationHandler = Callable[[CancellationReceipt], Awaitable[None]]
 RETRY_AFTER = 30.0
 
 
+def _evidence(data: object) -> CancellationReceipt:
+    try:
+        stop = _STOP.validate_python(data)
+    except ValidationError:
+        raise ValueError("invalid cancellation evidence") from None
+    if stop.generation is not None and stop.generation < 1:
+        raise ValueError("invalid cancellation generation")
+    return stop
+
+
 def _decode(tx: LockedThread, row: Receipt) -> CancellationReceipt:
-    stop = _STOP.validate_python(row.data)
+    stop = _evidence(row.data)
     if (
         (stop.agent_id, stop.thread_id) != (tx.agent_id, tx.thread_id)
         or (stop.operation_id, stop.scope) != (row.key, row.scope)
@@ -131,8 +141,7 @@ async def _confirms(tx: LockedThread, notice: Receipt, stop: CancellationReceipt
         return False
     if "event" in notice.data:
         return (
-            notice.position == (stop.generation or 0)
-            and _STOP.validate_python(notice.data["event"]) == stop
+            notice.position == (stop.generation or 0) and _evidence(notice.data["event"]) == stop
         )
     # Older workers stored just the key. Require independent evidence of
     # the same cancelled run or the single withdrawn input.
@@ -273,8 +282,7 @@ async def select(
         if message.run_id != thread.active_run_id or not active:
             raise ValueError("request has no matching active owner")
 
-    owner = await generations.current(tx)
-    run_id = await generations.latest_run_id(tx, thread)
+    run_id, owner = await generations.verified_owner(tx, thread)
     # The old address is only a candidate. Delivery still pins and verifies
     # the actual run before a cancellation can be applied.
     if legacy_id and (owner and owner.workflow_id == legacy_id or active and owner is None):
@@ -288,8 +296,6 @@ async def select(
         raise ValueError("owner belongs to another runtime")
     if active and run_id != thread.active_run_id:
         raise ValueError("active owner is inconsistent")
-    if owner and owner != await generations.generation(tx, owner.run_id):
-        raise ValueError("inconsistent cancellation generation")
     targets = []
     if active:
         for claim in await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED):
@@ -333,7 +339,10 @@ def _describes(owner: generations.Generation | None, stop: CancellationReceipt) 
 async def _outcome(tx: LockedThread, stop: CancellationReceipt) -> str | None:
     if not stop.run_id:
         return None
-    owner = await generations.generation(tx, stop.run_id)
+    try:
+        owner = await generations.generation(tx, stop.run_id)
+    except generations.InvalidGeneration:
+        return None
     if not _describes(owner, stop):
         return None
     row = await tx.receipts.get("completion", stop.run_id)
@@ -344,12 +353,13 @@ async def _outcome(tx: LockedThread, stop: CancellationReceipt) -> str | None:
 async def owns(tx: LockedThread, stop: CancellationReceipt) -> bool:
     """Compare the persisted owner even after ordinary close or projection retention."""
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
-    owner = await generations.current(tx)
-    if owner and owner != await generations.generation(tx, owner.run_id):
+    try:
+        run_id, owner = await generations.verified_owner(tx, thread)
+    except generations.InvalidGeneration:
         return False
     return (
         _describes(owner, stop)
-        and await generations.latest_run_id(tx, thread) == stop.run_id
+        and run_id == stop.run_id
         and thread.active_run_id in (None, stop.run_id)
     )
 
@@ -408,7 +418,12 @@ async def needs_close_proof(tx: LockedThread, stop: CancellationReceipt) -> bool
         or stop.generation is None
     ):
         return False
-    head = await generations.current(tx)
+    try:
+        _, head = await generations.verified_owner(
+            tx, await tx.threads.get(tx.agent_id, tx.thread_id)
+        )
+    except generations.InvalidGeneration:
+        return False
     return (
         head is not None
         and head.run_id != stop.run_id
@@ -498,7 +513,10 @@ async def acknowledge(
     candidates = await _pending_stops(tx, run_id)
     if not candidates:
         return
-    head = await generations.current(tx)
+    try:
+        _, head = await generations.verified_owner(tx, thread)
+    except generations.InvalidGeneration:
+        return
     unknown = await _open_calls(tx, run_id, candidates)
     for _, target in candidates:
         outcome = await _outcome(tx, target)

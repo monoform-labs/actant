@@ -36,7 +36,9 @@ async def test_lost_signal_acknowledgement_survives_execution_close(stores, star
 
         fault = Mock(start_workflow=AsyncMock(side_effect=drop))
         try:
-            first = await wake(stores, fault, target, scope=runtime._scope, queue=queue)
+            first = await wake(
+                stores, fault, target, scope=runtime._scope, queue=queue, workflow_id=workflow_id
+            )
         except DeliveryPending as error:
             assert error.receipt.request_id == request.request_id
         else:
@@ -44,10 +46,16 @@ async def test_lost_signal_acknowledgement_survives_execution_close(stores, star
         handle = client.get_workflow_handle(workflow_id)
         if started:
             assert await asyncio.wait_for(handle.result(), 10) == "stopped"
-        retried = await wake(stores, client, target, scope=runtime._scope, queue=queue)
+        retried = await wake(
+            stores, client, target, scope=runtime._scope, queue=queue, workflow_id=workflow_id
+        )
         assert retried.execution_id
         assert await asyncio.wait_for(handle.result(), 10) == "stopped"
         assert retried.execution_id == (await handle.describe()).run_id
-        assert (await wake(stores, client, target, scope=runtime._scope, queue=queue)).terminal
+        assert (
+            await wake(
+                stores, client, target, scope=runtime._scope, queue=queue, workflow_id=workflow_id
+            )
+        ).terminal
     assert len(await stores.runs.list_for_thread("a", "t")) == 1
     assert [m.content for m in await stores.messages.list_for_thread("a", "t")] == ["hello", "ok"]

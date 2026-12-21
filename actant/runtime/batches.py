@@ -52,13 +52,7 @@ async def restore(
         row = await tx.receipts.get("inbox", key)
         if row is None:
             raise ValueError("missing inbox batch member")
-        item = decode(row)
-        if (item.receipt.agent_id, item.receipt.thread_id, item.message.request_id) != (
-            tx.agent_id,
-            tx.thread_id,
-            key,
-        ):
-            raise ValueError("inbox batch member changed identity")
+        item = decode(tx, row)
         result.append(item.message)
     previous = -1
     for index, message in _LEGACY.validate_python(saved.data.get("legacy", [])):

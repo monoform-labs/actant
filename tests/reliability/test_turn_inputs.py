@@ -71,7 +71,7 @@ async def test_new_turn_cannot_use_unverified_input(stores, change, measuring):
         async with stores.thread_transaction("a", "t") as tx:
             row = await tx.receipts.get("inbox", message.request_id)
             assert row
-            item = admission.decode(row)
+            item = admission.decode(tx, row)
             if change == "scope":
                 row = replace(row, scope="different")
             elif change == "subject":
