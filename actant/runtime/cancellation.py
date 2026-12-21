@@ -5,6 +5,7 @@ from __future__ import annotations
 from types import EllipsisType
 
 from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime import resources
 from actant.runtime.interfaces.stores import RuntimeStores, ThreadProjections
 from actant.runtime.notifications import record_completion
 from actant.runtime.temporal.generations import current, latest_run_id
@@ -109,6 +110,7 @@ async def record_cancelled(
         await repair_calls(tx, thread, records, cancelled=True)
         if observed is not None:
             await tx.receipts.put(Receipt("closing", observed, {}))
+            await resources.request_release(tx, observed)
         if run_id is not None:
             try:
                 terminal = await tx.runs.get(run_id)

@@ -16,6 +16,7 @@ from actant.llm.messages import Message
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.gate import TurnGate
 from actant.runtime.interfaces.stores import RuntimeStores
+from actant.runtime import resources
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import AgentThread
 from actant.infra.sandbox.base import ArtifactSink, Sandbox
@@ -78,7 +79,9 @@ class ActivityContext:
             raise ApplicationError("resolver returned a different agent id", non_retryable=True)
         return agent
 
-    async def sandbox_for(self, agent: AgentDefinition, thread: AgentThread) -> Sandbox:
+    async def sandbox_for(
+        self, agent: AgentDefinition, thread: AgentThread, *, run_id: str | None = None
+    ) -> Sandbox:
         """The sandbox the thread names (``AgentThread.sandbox_id``), attached; else its
         own, keyed by its thread id and opened on first use. Refused, not retried, when
         the worker registered no providers, or the thread names none and the agent
@@ -88,15 +91,26 @@ class ActivityContext:
                 "a tool needs a sandbox but the worker registered no sandbox providers",
                 non_retryable=True,
             )
+        expected = run_id or thread.active_run_id
+        if not expected or expected != thread.active_run_id or agent.id != thread.agent_id:
+            raise resources.SandboxUnavailable("sandbox request belongs to another run")
         if thread.sandbox_id is not None:
-            return await self.sandboxes.attach(thread.sandbox_id)
+            live = await self.sandboxes.attach(thread.sandbox_id)
+            current = await self.stores.threads.get(thread.agent_id, thread.id)
+            if current.active_run_id != expected or current.sandbox_id != thread.sandbox_id:
+                raise resources.SandboxUnavailable("external sandbox changed owners")
+            return live
         if agent.sandbox is None:
             raise ApplicationError(
                 f"agent {agent.id!r} has a tool that needs a sandbox but declares no "
                 "AgentDefinition.sandbox",
                 non_retryable=True,
             )
-        return await self.sandboxes.open(thread.id, agent.sandbox)
+        async with self.stores.thread_transaction(thread.agent_id, thread.id) as tx:
+            owner = await resources.owner_for(tx, expected)
+        if owner is None:
+            raise resources.SandboxUnavailable("unknown generation for sandbox request")
+        return await resources.acquire(self.stores, self.sandboxes, owner, agent.sandbox)
 
     def events(
         self,

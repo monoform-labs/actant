@@ -21,7 +21,7 @@ from actant.llm.base import LLMClient
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall as LLMToolCall
 from actant.runtime.cancellation import repair_calls
-from actant.runtime import admission, lineage
+from actant.runtime import admission, lineage, resources
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
     ModelView,
@@ -1113,6 +1113,8 @@ class RunActivities:
                 await tx.runs.finish(run.id, status, stop_reason=payload.stop_reason)
             else:
                 payload = replace(payload, stop_reason=run.stop_reason)
+            if payload.outcome == RunOutcome.CANCELLED.value:
+                await resources.request_release(tx, run.id)
             event = await record_completion(
                 tx,
                 run.id,

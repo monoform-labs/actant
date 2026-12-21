@@ -242,7 +242,7 @@ class ToolActivities:
         thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
         sandbox = None
         if getattr(tool, "needs_sandbox", False):
-            sandbox = await self.context.sandbox_for(agent, thread)
+            sandbox = await self.context.sandbox_for(agent, thread, run_id=record.run_id)
         return CallContext(
             agent_id=record.agent_id,
             thread_id=record.thread_id,
@@ -291,7 +291,7 @@ class ToolActivities:
         sandbox = ctx.sandbox
         if sandbox is None:
             thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
-            sandbox = await self.context.sandbox_for(agent, thread)
+            sandbox = await self.context.sandbox_for(agent, thread, run_id=record.run_id)
         refs: list[dict[str, object]] = []
         for path in paths:
             try:

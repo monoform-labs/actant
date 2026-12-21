@@ -42,13 +42,49 @@ def test_applied_revisions_match_the_models() -> None:
                     revision.module.upgrade()
                 assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
                 receipts = script.get_revision("69db1792b415")
-                assert receipts is not None
+                leases = script.get_revision("58c735c8432f")
+                assert receipts is not None and leases is not None
+                leases.module.downgrade()
                 receipts.module.downgrade()
                 assert connection.scalar(text("SELECT to_regclass('actant_receipts')")) is None
                 assert connection.scalar(text("SELECT to_regclass('actant_threads')")) is not None
                 receipts.module.upgrade()
+                connection.execute(
+                    text(
+                        "INSERT INTO actant_sandboxes (sandbox_id, provider_id, spec) "
+                        "VALUES ('old', 'provider', '{}')"
+                    )
+                )
+                leases.module.upgrade()
+                assert tuple(
+                    connection.execute(
+                        text(
+                            "SELECT provider_id, owner_id, lease_id, transition FROM actant_sandboxes WHERE sandbox_id='old'"
+                        )
+                    ).one()
+                ) == ("provider", None, None, None)
                 assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
     finally:
         with engine.begin() as connection:
             connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        engine.dispose()
+
+
+def test_old_sqlite_sandboxes_upgrade_in_place_and_only_once() -> None:
+    from actant.runtime.stores.postgres.models import _upgrade_sqlite
+
+    engine = create_engine("sqlite://")
+    try:
+        with engine.begin() as connection:
+            connection.exec_driver_sql(
+                "CREATE TABLE actant_sandboxes (sandbox_id TEXT PRIMARY KEY, provider_id TEXT, spec JSON)"
+            )
+            connection.exec_driver_sql("INSERT INTO actant_sandboxes VALUES ('a', 'b', '{}')")
+        for _ in range(2):
+            with engine.begin() as connection:
+                _upgrade_sqlite(connection)
+                assert tuple(
+                    connection.exec_driver_sql("SELECT * FROM actant_sandboxes").one()
+                ) == ("a", "b", "{}", None, None, None)
+    finally:
         engine.dispose()

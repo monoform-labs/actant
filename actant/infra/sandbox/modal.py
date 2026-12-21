@@ -247,12 +247,17 @@ class ModalSandboxProvider:
             modal = importlib.import_module("modal")
             try:
                 sandbox = await modal.Sandbox.from_id.aio(provider_id, client=self.client)
-            except Exception as exc:  # noqa: BLE001 -- any lookup failure means "gone"
-                raise KeyError(provider_id) from exc
+            except Exception as exc:
+                missing = getattr(getattr(modal, "exception", None), "NotFoundError", ())
+                if isinstance(exc, missing):
+                    raise KeyError(provider_id) from exc
+                raise RuntimeError("sandbox lookup could not be confirmed") from exc
             if await sandbox.poll.aio() is not None:
                 raise KeyError(provider_id)
             # A live sandbox still has its disk: nothing to restore.
-            sandbox_id = (await sandbox.get_tags.aio())[THREAD_TAG]
+            sandbox_id = (await sandbox.get_tags.aio()).get(THREAD_TAG)
+            if not sandbox_id:
+                raise RuntimeError("sandbox is missing its owner tag")
             return self._handle(sandbox, spec, sandbox_id)
         sandbox, handle = live
         if await sandbox.poll.aio() is not None:
@@ -644,6 +649,10 @@ class ModalSandbox:
         Best effort, bounded, and never raises. Modal's ``terminate``, ``timeout`` and ``idle_timeout``
         kill the container outright, so this is the only path on which ``close`` runs.
         """
+        await self.close_checked()
+
+    async def close_checked(self) -> bool:
+        """Tell a registry whether the backend confirmed termination."""
         if not await self._stop_host() and self._sync_argv is not None:
             try:
                 pushed = await self._bounded_sync(self._sync_argv)
@@ -658,9 +667,15 @@ class ModalSandbox:
             await asyncio.wait_for(self._sandbox.terminate.aio(), API_SLACK_S)
         except Exception:  # noqa: BLE001 -- close never raises
             _log.warning("%r: terminate failed", self, exc_info=True)
-            return
-        with contextlib.suppress(Exception):
+            return False
+        try:
             await asyncio.wait_for(self._sandbox.wait.aio(raise_on_termination=False), API_SLACK_S)
+        except Exception:
+            # An exit due to timeout can raise. Require positive evidence of exit.
+            with contextlib.suppress(Exception):
+                return await asyncio.wait_for(self._sandbox.poll.aio(), API_SLACK_S) is not None
+            return False
+        return True
 
     async def _stop_host(self) -> bool:
         """``POST /v1/shutdown``; whether the host confirmed it closed and pushed."""

@@ -329,3 +329,17 @@ async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
     assert (await sb.sync(["room.py", "jobs/a/result.json"])).returncode == 0
     with pytest.raises(ValueError, match="escapes"):
         await sb.sync(["../outside.py"])
+
+
+async def test_warm_registry_observes_a_replacement_and_a_remote_close(tmp_path: Path) -> None:
+    store = InMemorySandboxStore()
+    provider = _Recording(tmp_path)
+    old, other = [SandboxRegistry({"fake": provider}, store) for _ in range(2)]
+    before = await old.open("t", SandboxSpec(backend="fake"))
+    await other.close("t")
+    second = await other.open("t", SandboxSpec(backend="fake"))
+    assert before.id != second.id
+    assert (await old.attach("t")).id == second.id
+    await other.close("t")
+    with pytest.raises(KeyError):
+        await old.attach("t")

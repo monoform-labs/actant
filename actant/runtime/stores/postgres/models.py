@@ -23,6 +23,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
@@ -76,7 +77,21 @@ class BlocksJSONB(TypeDecorator[list[Block]]):
 
 async def create_schema(engine: AsyncEngine) -> None:
     async with engine.begin() as connection:
+        if connection.dialect.name == "sqlite":
+            await connection.run_sync(_upgrade_sqlite)
         await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all)
+
+
+def _upgrade_sqlite(connection: Connection) -> None:
+    """Extend older local workspaces. Serialize inspection with concurrent initializers."""
+    driver = connection.connection.driver_connection
+    if not getattr(driver, "in_transaction", False):
+        connection.exec_driver_sql("BEGIN IMMEDIATE")
+    fields = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(actant_sandboxes)")}
+    if fields:
+        for name in ("owner_id", "lease_id", "transition"):
+            if name not in fields:
+                connection.exec_driver_sql(f"ALTER TABLE actant_sandboxes ADD COLUMN {name} TEXT")
 
 
 class ActantThreadModel(ActantRuntimeBase):

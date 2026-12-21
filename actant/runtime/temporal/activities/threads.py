@@ -4,9 +4,9 @@ from __future__ import annotations
 
 from temporalio import activity
 
-from actant.runtime import admission, stops
+from actant.runtime import admission, resources, stops
 from actant.runtime.cancellation import record_cancelled
-from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.temporal.generations import current, latest_run_id
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.legacy_cleanup import cleanup_target
@@ -106,11 +106,18 @@ class ThreadActivities:
                 or await latest_run_id(tx, thread) != payload.run_id
             ):
                 return
+            owner = await resources.owner_for(tx, payload.run_id) if payload.run_id else None
         released = True
         if thread.sandbox_id is None:
-            if self.context.sandboxes is not None:
-                await self.context.sandboxes.close(payload.thread_id)
+            if owner is not None:
+                released = await resources.retire(
+                    stores,
+                    self.context.sandboxes,
+                    Due(payload.agent_id, payload.thread_id, owner.run_id),
+                )
             else:
-                released = await stores.sandboxes.get(payload.thread_id) is None
+                released = await resources.release(
+                    stores, self.context.sandboxes, payload.thread_id, None
+                )
         async with stores.thread_transaction(payload.agent_id, payload.thread_id) as tx:
             await stops.acknowledge(tx, payload.run_id, cleanup=released, descendants=descendants)

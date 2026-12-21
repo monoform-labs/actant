@@ -691,3 +691,39 @@ def test_a_scoped_push_stops_at_the_first_failed_copy(tmp_path: Path) -> None:
     env = {"PATH": f"{tmp_path}:/usr/bin:/bin"}
     assert subprocess.run(argv, env=env, check=False).returncode == 1
     assert log.read_text().split() == [f"{DISK_PATH}/a.py", f"{DISK_PATH}/missing.glb"]
+
+
+async def test_backend_outage_is_neither_missing_nor_a_confirmed_close(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+
+    async def down(*args: Any, **kwargs: Any) -> Any:
+        raise TimeoutError("no reply")
+
+    fake.Sandbox.from_id = _Aio(down)
+    spec = SandboxSpec(backend="modal")
+    with pytest.raises(RuntimeError, match="lookup"):
+        await provider.attach(spec, "sb-1")
+    opened = await provider.open(spec, sandbox_id="t")
+    assert isinstance(opened, ModalSandbox)
+    fake.sandbox.terminate = _Aio(down)
+    assert not await opened.close_checked()
+
+
+async def test_not_found_means_the_recorded_sandbox_can_be_reopened(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    class Missing(Exception):
+        pass
+
+    async def missing(*args: Any, **kwargs: Any) -> Any:
+        raise Missing
+
+    fake = _FakeModal()
+    fake.Sandbox.from_id = _Aio(missing)
+    monkeypatch.setattr(fake, "exception", SimpleNamespace(NotFoundError=Missing), raising=False)
+    _use(monkeypatch, fake)
+    with pytest.raises(KeyError):
+        await provider.attach(SandboxSpec(backend="modal"), "gone")

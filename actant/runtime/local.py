@@ -22,6 +22,8 @@ import asyncio
 import logging
 import uuid
 from dataclasses import replace
+from actant.runtime import resources
+from actant.runtime.interfaces.receipts import Due
 
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.activities.tools import ToolActivities
@@ -79,6 +81,13 @@ class LocalThreadRuntime:
         """Redeliver an unacknowledged local callback after its run has closed."""
         return await self._runs.deliver_completion(agent_id, thread_id, run_id, scope="")
 
+    async def retry_release(self, agent_id: str, thread_id: str, run_id: str) -> bool:
+        """Retry only a release requested by an interrupted local run."""
+        ctx = self._runs.context
+        return await resources.retire(
+            ctx.stores, ctx.sandboxes, Due(agent_id, thread_id, run_id), scope=""
+        )
+
     async def run(
         self,
         payload: ThreadInput,
@@ -127,6 +136,7 @@ class LocalThreadRuntime:
         finally:
             if summary is not None:
                 await asyncio.gather(summary, return_exceptions=True)
+            await self.retry_release(payload.agent_id, payload.thread_id, run_id)
 
     async def _run(
         self, payload: ThreadInput, messages: list[InboundMessage] | None, run_id: str

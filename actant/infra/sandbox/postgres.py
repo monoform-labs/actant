@@ -5,6 +5,7 @@ create it alongside the runtime's tables."""
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from uuid import uuid4
 
 from sqlalchemy import DateTime, MetaData, Text, delete, func, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
@@ -29,6 +30,9 @@ class ActantSandboxModel(SandboxBase):
 
     sandbox_id: Mapped[str] = mapped_column(Text, primary_key=True)
     provider_id: Mapped[str] = mapped_column(Text, nullable=False)
+    owner_id: Mapped[str | None] = mapped_column(Text)
+    lease_id: Mapped[str | None] = mapped_column(Text)
+    transition: Mapped[str | None] = mapped_column(Text)
     spec: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
@@ -48,10 +52,46 @@ class SQLAlchemySandboxStore:
         async with self.session_factory() as session:
             return _sandbox_record(await session.get(ActantSandboxModel, sandbox_id))
 
+    async def exchange(self, expected: SandboxRecord | None, new: SandboxRecord) -> bool:
+        if not new.lease_id or (expected and expected.sandbox_id != new.sandbox_id):
+            raise ValueError("exchange requires a lease for the same sandbox")
+        model = ActantSandboxModel
+        values = dict(
+            provider_id=new.provider_id,
+            spec=spec_to_json(new.spec),
+            owner_id=new.owner_id,
+            lease_id=new.lease_id,
+            transition=new.transition,
+        )
+        async with self.session_factory.begin() as session:
+            if expected is None:
+                statement = (
+                    insert(model)
+                    .values(sandbox_id=new.sandbox_id, **values)
+                    .on_conflict_do_nothing(index_elements=[model.sandbox_id])
+                )
+            else:
+                statement = (
+                    update(model)
+                    .where(_matches(expected))
+                    .values(**values, updated_at=datetime.now(UTC))
+                )
+            return await session.scalar(statement.returning(model.sandbox_id)) is not None
+
+    async def forget_if(self, expected: SandboxRecord) -> bool:
+        model = ActantSandboxModel
+        async with self.session_factory.begin() as session:
+            return (
+                await session.scalar(
+                    delete(model).where(_matches(expected)).returning(model.sandbox_id)
+                )
+                is not None
+            )
+
     async def claim(
         self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
     ) -> SandboxRecord | None:
-        values = {"provider_id": provider_id, "spec": spec_to_json(spec)}
+        values = {"provider_id": provider_id, "spec": spec_to_json(spec), "lease_id": uuid4().hex}
         row = ActantSandboxModel.sandbox_id == sandbox_id
         async with self.session_factory() as session:
             async with session.begin():
@@ -65,7 +105,12 @@ class SQLAlchemySandboxStore:
                     # The row lock makes a racing claim re-check ``expected`` after this commits.
                     await session.execute(
                         update(ActantSandboxModel)
-                        .where(row, ActantSandboxModel.provider_id == expected)
+                        .where(
+                            row,
+                            ActantSandboxModel.provider_id == expected,
+                            ActantSandboxModel.owner_id.is_(None),
+                            ActantSandboxModel.transition.is_(None),
+                        )
                         .values(**values, updated_at=datetime.now(UTC))
                     )
                 found = await session.execute(select(ActantSandboxModel).where(row))
@@ -75,14 +120,36 @@ class SQLAlchemySandboxStore:
         async with self.session_factory() as session:
             async with session.begin():
                 await session.execute(
-                    delete(ActantSandboxModel).where(ActantSandboxModel.sandbox_id == sandbox_id)
+                    delete(ActantSandboxModel).where(
+                        ActantSandboxModel.sandbox_id == sandbox_id,
+                        ActantSandboxModel.owner_id.is_(None),
+                        ActantSandboxModel.transition.is_(None),
+                    )
                 )
+
+
+def _matches(record: SandboxRecord):
+    model = ActantSandboxModel
+    return (
+        (model.sandbox_id == record.sandbox_id)
+        & (model.provider_id == record.provider_id)
+        & (model.owner_id == record.owner_id)
+        & (model.lease_id == record.lease_id)
+        & (model.transition == record.transition)
+    )
 
 
 def _sandbox_record(row: ActantSandboxModel | None) -> SandboxRecord | None:
     if row is None:
         return None
-    return SandboxRecord(row.sandbox_id, row.provider_id, spec_from_json(row.spec))
+    return SandboxRecord(
+        row.sandbox_id,
+        row.provider_id,
+        spec_from_json(row.spec),
+        row.owner_id,
+        row.lease_id,
+        row.transition,
+    )
 
 
 __all__ = ["SANDBOX_METADATA", "ActantSandboxModel", "SQLAlchemySandboxStore", "SandboxBase"]

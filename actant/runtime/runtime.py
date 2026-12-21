@@ -26,7 +26,7 @@ from actant.runtime.exceptions import (
     ToolCallNotFoundError,
     ToolCallNotWaitingError,
 )
-from actant.runtime import admission, descendants, lineage
+from actant.runtime import admission, descendants, lineage, resources
 from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import wake
 from actant.runtime.interfaces.receipts import Due, Receipt
@@ -158,9 +158,32 @@ class AgentRuntime:
         """Check due work on this namespace and task queue. Never hold a lock across delivery."""
         return sum(
             await asyncio.gather(
-                self._wake_pending(limit), self._notify_pending(limit), self._stop_pending(limit)
+                self._wake_pending(limit),
+                self._notify_pending(limit),
+                self._stop_pending(limit),
+                self._retire_pending(limit),
             )
         )
+
+    async def _retire_pending(self, limit: int) -> int:
+        before = time.time()
+        due = await self.stores.due_receipts("retirement", self._scope, before=before, limit=limit)
+        count = 0
+        for item in due:
+            try:
+                async with asyncio.timeout(self.config.activity_timeouts.tool_s):
+                    count += int(
+                        await resources.retire(
+                            self.stores,
+                            self._context.sandboxes,
+                            item,
+                            scope=self._scope,
+                            due_by=before,
+                        )
+                    )
+            except Exception:
+                logger.exception("actant.recovery.release_failed run=%s", item.key)
+        return count
 
     async def _stop_pending(self, limit: int) -> int:
         before = time.time()

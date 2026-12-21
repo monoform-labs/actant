@@ -14,6 +14,7 @@ import json
 from collections.abc import Mapping
 from dataclasses import asdict, dataclass, fields, is_dataclass, replace
 from typing import Any, Protocol
+from uuid import uuid4
 
 from pydantic import BaseModel
 
@@ -30,6 +31,20 @@ class SandboxRecord:
     provider_id: str
     #: Without its ``image``: not data, and the backend's to supply (see :func:`spec_to_json`).
     spec: SandboxSpec
+    # Legacy records and application-owned sandboxes have no runtime owner.
+    owner_id: str | None = None
+    lease_id: str | None = None
+    transition: str | None = None
+
+    def same_lease(self, other: SandboxRecord) -> bool:
+        """A reused backend ID alone cannot identify an allocation."""
+        return (
+            self.sandbox_id == other.sandbox_id
+            and self.provider_id == other.provider_id
+            and self.owner_id == other.owner_id
+            and self.lease_id == other.lease_id
+            and self.transition == other.transition
+        )
 
 
 class SandboxStore(Protocol):
@@ -37,6 +52,14 @@ class SandboxStore(Protocol):
     so two workers that each opened a sandbox for one id agree on one."""
 
     async def get(self, sandbox_id: str) -> SandboxRecord | None: ...
+
+    async def exchange(self, expected: SandboxRecord | None, new: SandboxRecord) -> bool:
+        """Create or update a mapping only while the observed lease still owns it."""
+        ...
+
+    async def forget_if(self, expected: SandboxRecord) -> bool:
+        """Delete the exact mapping, leaving any successor intact."""
+        ...
 
     async def claim(
         self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
@@ -102,14 +125,38 @@ class InMemorySandboxStore:
     async def get(self, sandbox_id: str) -> SandboxRecord | None:
         return self._records.get(sandbox_id)
 
+    async def exchange(self, expected: SandboxRecord | None, new: SandboxRecord) -> bool:
+        if not new.lease_id or (expected and expected.sandbox_id != new.sandbox_id):
+            raise ValueError("exchange requires a lease for the same sandbox")
+        current = self._records.get(new.sandbox_id)
+        if current is None:
+            if expected is not None:
+                return False
+        elif expected is None or not current.same_lease(expected):
+            return False
+        self._records[new.sandbox_id] = replace(new, spec=replace(new.spec, image=None))
+        return True
+
+    async def forget_if(self, expected: SandboxRecord) -> bool:
+        current = self._records.get(expected.sandbox_id)
+        if current is None or not current.same_lease(expected):
+            return False
+        del self._records[expected.sandbox_id]
+        return True
+
     async def claim(
         self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
     ) -> SandboxRecord | None:
         current = self._records.get(sandbox_id)
+        if current and (current.owner_id or current.transition):
+            return current
         if (current.provider_id if current is not None else None) == expected:
-            record = SandboxRecord(sandbox_id, provider_id, replace(spec, image=None))
-            self._records[sandbox_id] = record
+            await self.exchange(
+                current, SandboxRecord(sandbox_id, provider_id, spec, lease_id=uuid4().hex)
+            )
         return self._records.get(sandbox_id)
 
     async def forget(self, sandbox_id: str) -> None:
-        self._records.pop(sandbox_id, None)
+        current = self._records.get(sandbox_id)
+        if current and current.owner_id is None and current.transition is None:
+            await self.forget_if(current)
