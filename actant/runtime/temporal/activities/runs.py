@@ -20,6 +20,7 @@ from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message
 from actant.runtime.cancellation import repair_calls
 import actant.runtime.admission as admission
+import actant.runtime.batches as batches
 import actant.runtime.abandoned as abandoned
 import actant.runtime.notes as notes
 import actant.runtime.replies as replies
@@ -219,6 +220,12 @@ class RunActivities:
                 pass
             else:
                 if _owns_run(thread, run):
+                    if saved.started.opening is None:
+                        selection = await tx.receipts.get("opening", payload.run_id)
+                        if selection is not None:
+                            original = await batches.restore(tx, selection, payload.run_id, [])
+                            if original != payload.opening:
+                                return replace(saved.started, opening=original)
                     return saved.started
         return StartedRun(
             thread.turn_count, saved.started.max_turns, "run is no longer active", conflict=True
@@ -285,6 +292,10 @@ class RunActivities:
             generation=owner.number,
             execution_id=owner.execution_id,
         )
+        # A null opening in the compact activity result means "use the
+        # offered list". That is safe only when a retry offers the same list.
+        if payload.opening is not None and started.opening is None:
+            await tx.receipts.put(batches.selection("opening", owner.run_id, owner.run_id, batch))
         return started
 
     @activity.defn(name=ActivityName.RUN_TURN)

@@ -15,6 +15,7 @@ from actant.infra.blocks import BLOCKS
 
 import actant.runtime.notes as notes
 from actant.runtime.addresses import receiving_route
+from actant.runtime.carry import Carried
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
@@ -262,9 +263,15 @@ async def prepare(
     return Prepared(tx, receipt, tuple(rows))
 
 
+async def _refuse(tx: LockedThread, item: Envelope, scope: str, reason: str) -> None:
+    failed = replace(item.receipt, state=SubmissionState.FAILED, reason=reason)
+    await notes.withdrawn(tx, item.message)
+    await tx.receipts.put(encode(replace(item, receipt=failed), scope=scope))
+
+
 async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[InboundMessage]:
     """Recover the accepted prefix and refuse grants incompatible with a committed owner."""
-    legacy = [m for m in offered if m.legacy]
+    carried = Carried(offered)
     bound = 0
     for msg in offered:
         if not msg.request_id or msg.position is None:
@@ -274,14 +281,14 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
             # A stale hint conveys no authority. Retrying the whole local
             # activity would block independent, valid requests behind it.
             continue
+        carried.identify(decode(item).message)
         if item.state == SubmissionState.ACCEPTED:
             bound = max(bound, item.position)
     if not bound:
-        return legacy
+        return carried.messages()
     rows = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
     route = receiving_route()
     binding: ThreadInput | AgentThread | None = None
-    batch = []
     for row in rows:
         if row.position > bound:
             break
@@ -292,22 +299,21 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
             # An unrelated signal may not carry a still-unconfirmed spawn through
             # prefix recovery. The original worker can claim before its RPC returns.
             break
+        if carried.conflicts(item.message):
+            await _refuse(tx, item, row.scope, "operation key conflicts with a carried message")
+            continue
         if binding is None:
             binding = await _established(tx) or item.settings
         if not _matches_sandbox(binding, item.settings):
             if isinstance(binding, ThreadInput):
                 # This earlier input might still be cancelled before acquisition.
                 break
-            failed = replace(
-                item.receipt,
-                state=SubmissionState.FAILED,
-                reason="the thread acquired a different sandbox or access policy",
+            await _refuse(
+                tx, item, row.scope, "the thread acquired a different sandbox or access policy"
             )
-            await notes.withdrawn(tx, item.message)
-            await tx.receipts.put(encode(replace(item, receipt=failed), scope=row.scope))
             continue
-        batch.append(item.message)
-    return [*legacy, *batch]
+        carried.select(item.message)
+    return carried.messages()
 
 
 async def _owned(tx: LockedThread, message: InboundMessage) -> tuple[Receipt, Envelope]:
@@ -422,10 +428,14 @@ async def cancel_pending(tx: LockedThread, request_id: str) -> MessageReceipt:
 
 async def all_cancelled(tx: LockedThread, offered: list[InboundMessage]) -> bool:
     """Distinguish withdrawn inputs from harmless retries of other terminal messages."""
+    carried = Carried(offered)
     for msg in offered:
+        if msg.legacy:
+            continue
         if msg.request_id is None:
             return False
-        receipt = await lookup(tx, msg.request_id)
-        if receipt is None or receipt.state != SubmissionState.CANCELLED:
+        row = await tx.receipts.get("inbox", msg.request_id)
+        if row is None or row.position != msg.position or row.state != SubmissionState.CANCELLED:
             return False
-    return bool(offered)
+        carried.identify(decode(row).message)
+    return bool(offered) and not carried.messages()

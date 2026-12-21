@@ -5,10 +5,11 @@ from __future__ import annotations
 from temporalio import activity
 
 import actant.runtime.admission as admission
+import actant.runtime.batches as batches
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
 from actant.runtime.cancellation import record_cancelled
-from actant.runtime.interfaces.receipts import Due, Receipt
+from actant.runtime.interfaces.receipts import Due
 from actant.runtime.temporal.generations import current, latest_run_id
 from actant.runtime.temporal.ownership import owns_execution
 from actant.runtime.temporal.activities.context import ActivityContext
@@ -45,16 +46,7 @@ class ThreadActivities:
                 return []
             saved = await tx.receipts.get("batch", payload.batch_id)
             if saved is not None:
-                keys = saved.data["requests"]
-                if not isinstance(keys, list) or saved.data["run_id"] != owner.run_id:
-                    raise ValueError("inbox batch changed ownership")
-                batch = [m for m in payload.messages if m.legacy]
-                for key in keys:
-                    row = await tx.receipts.get("inbox", key)
-                    if row is None:
-                        raise ValueError("missing inbox batch member")
-                    batch.append(admission.decode(row).message)
-                return batch
+                return await batches.restore(tx, saved, owner.run_id, payload.messages)
             batch = await admission.available(tx, payload.messages)
             await admission.claim(
                 tx,
@@ -64,14 +56,7 @@ class ThreadActivities:
                 execution_id=owner.execution_id,
             )
             await tx.receipts.put(
-                Receipt(
-                    "batch",
-                    payload.batch_id,
-                    {
-                        "run_id": owner.run_id,
-                        "requests": [m.request_id for m in batch if m.request_id is not None],
-                    },
-                )
+                batches.selection("batch", payload.batch_id, owner.run_id, batch)
             )
             return batch
 

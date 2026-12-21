@@ -100,6 +100,7 @@ _LOST_TOOL_RETRY = RetryPolicy(maximum_attempts=3)
 #: A model turn whose worker was lost is attempted again: ``run_turn`` picks up from what
 #: the lost attempt stored, and fails every other error non-retryably.
 _LOST_TURN_RETRY = RetryPolicy(maximum_attempts=3)
+_VERIFY_WAKE = "actant-verify-carried-wake-v1"
 _COMPACT_RETRY = RetryPolicy(
     initial_interval=timedelta(seconds=2), backoff_coefficient=2.0, maximum_attempts=3
 )
@@ -150,10 +151,10 @@ class AgentThreadWorkflow:
 
     @workflow.signal
     def inbound(self, msg: InboundMessage) -> None:
-        # A sender that runs again (a retried activity) cannot tell a message still
-        # queued here from one never sent: its key is what refuses the second.
+        # Older signals rely on the workflow key. Durable hints need a store
+        # check because the first signal with a given key may be obsolete.
         if msg.key is not None:
-            if msg.key in self._keys:
+            if msg.key in self._keys and (msg.legacy or not workflow.patched(_VERIFY_WAKE)):
                 return
             self._keys.add(msg.key)
         self._inbox.append(msg)
@@ -751,6 +752,11 @@ class AgentThreadWorkflow:
         self._keys = set(payload.carry_keys).union(carried)
         for message in received:
             if message.key is not None and message.key in carried:
+                if not message.legacy and workflow.patched(_VERIFY_WAKE):
+                    # Preserve both candidates until the receiver can verify the
+                    # request. A matching retry keeps its slot in the old prefix.
+                    self._inbox.append(message)
+                    continue
                 index = carried[message.key]
                 previous = self._inbox[index]
                 if (
