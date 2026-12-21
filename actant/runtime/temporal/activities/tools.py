@@ -18,7 +18,7 @@ from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
 from actant.runtime.temporal.activities import tool_groups
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.activities.decisions import offered
+from actant.runtime.tool_grants import Grant, contract, offered, remember_admission
 from actant.runtime.temporal.binding import attempt, bound_activity, retried_host
 from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.temporal.types import (
@@ -96,10 +96,15 @@ class ToolActivities:
         if record is None:
             return AdmitOutcome(payload.tool_call_id, AdmitDecision.DENY)
         if record.status != ToolCallStatus.REQUESTED:
+            if record.status not in tool_groups.TERMINAL and not await self._offered(record):
+                return AdmitOutcome(record.id, AdmitDecision.DENY)
             return _admission_from_record(record)
         permitted = await self._offered(record)
+        policy = ""
         try:
-            outcome = await self._classify(payload, record, permitted)
+            agent, tool, policy = await self._resolve(record, permitted)
+            outcome = await self._classify(payload, record, agent, tool)
+            self._check_policy(agent, tool, policy)
         except Exception as exc:  # noqa: BLE001 -- application code
             outcome = AdmitOutcome(record.id, AdmitDecision.DENY, f"admission_error: {exc}")
 
@@ -129,6 +134,8 @@ class ToolActivities:
                 wait_request=outcome.wait_request,
             ):
                 return _admission_from_record(await tx.tool_calls.get(record.id))
+            if status in (ToolCallStatus.RUNNING, ToolCallStatus.WAITING):
+                await remember_admission(tx, record.id, policy)
             thread = await tx.threads.get(record.agent_id, record.thread_id)
 
         events = self.context.events(
@@ -142,13 +149,24 @@ class ToolActivities:
             )
         return outcome
 
-    async def _offered(self, record: ToolCallRecord) -> bool:
+    async def _offered(self, record: ToolCallRecord) -> Grant | None:
         async with self.context.stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-            return await effects.writable(tx, record, record.status) and await offered(tx, record)
+            if not await effects.writable(tx, record, record.status):
+                return None
+            return await offered(tx, record)
+
+    @staticmethod
+    def _check_policy(agent: AgentDefinition, tool: Tool, expected: str | None) -> str:
+        observed = contract(tool)
+        if (expected is not None and expected != observed) or agent.allowed_tool(
+            tool.name
+        ) is not tool:
+            raise ValueError("tool definition changed during the request")
+        return observed
 
     async def _resolve(
-        self, record: ToolCallRecord, permitted: bool
-    ) -> tuple[AgentDefinition, Tool]:
+        self, record: ToolCallRecord, permitted: Grant | None
+    ) -> tuple[AgentDefinition, Tool, str]:
         if not permitted:
             raise ValueError("Tool was not offered for this request")
         agent = await self.context.agent(record.agent_id, record.thread_id)
@@ -157,12 +175,11 @@ class ToolActivities:
             raise ValueError(f"Tool {record.name} not found")
         if retried_host() and getattr(tool, "retry_safe", False) is not True:
             raise ValueError("a retried hosting activity requires a retry_safe tool")
-        return agent, tool
+        return agent, tool, self._check_policy(agent, tool, permitted.contract)
 
     async def _classify(
-        self, payload: AdmitInput, record: ToolCallRecord, permitted: bool
+        self, payload: AdmitInput, record: ToolCallRecord, agent: AgentDefinition, tool: Tool
     ) -> AdmitOutcome:
-        agent, tool = await self._resolve(record, permitted)
         try:
             ctx = await self._call_context(agent, tool, record)
             if ctx is None:
@@ -214,7 +231,7 @@ class ToolActivities:
         async with heartbeating():
             permitted = await self._offered(record)
             try:
-                agent, tool = await self._resolve(record, permitted)
+                agent, tool, policy = await self._resolve(record, permitted)
             except Exception as exc:  # noqa: BLE001 -- application resolver
                 setup = await self._claim(record, retry_safe=False)
                 if not setup:
@@ -239,9 +256,9 @@ class ToolActivities:
                     record, setup, ToolResult.fail(f"Tool build error: {exc}")
                 )
 
-            invoking = await effects.begin(self.context.stores, record, setup)
-            if not invoking:
-                return await self._observed(record)
+            invoking = await self._begin(agent, tool, policy, record, setup)
+            if isinstance(invoking, ExecuteOutcome):
+                return invoking
             try:
                 with calling(ctx):
                     result = await invocation.execute()
@@ -252,6 +269,26 @@ class ToolActivities:
                     record, invoking, result, uncertain=not invoking.retry_safe
                 )
             return await self._settle(record, invoking, result)
+
+    async def _begin(
+        self,
+        agent: AgentDefinition,
+        tool: Tool,
+        policy: str,
+        record: ToolCallRecord,
+        setup: effects.ToolEffect,
+    ) -> effects.ToolEffect | ExecuteOutcome:
+        """Return directly to the invocation with no await after the last policy check."""
+        invoking = await effects.begin(self.context.stores, record, setup)
+        if not invoking:
+            return await self._observed(record)
+        try:
+            self._check_policy(agent, tool, policy)
+        except Exception:  # noqa: BLE001 -- a dynamic tool schema can fail
+            return await self._settle(
+                record, invoking, ToolResult.fail("Tool definition changed during setup")
+            )
+        return invoking
 
     async def _claim(
         self, record: ToolCallRecord, *, retry_safe: bool, decision_id: str | None = None
@@ -282,8 +319,10 @@ class ToolActivities:
             if bound_activity() is None:
                 return ExecuteOutcome(record.id, ExecuteStatus.PENDING)
             async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-                if not await effects.lookup(tx, record.id) or not await effects.writable(
-                    tx, current, record.status
+                if (
+                    not await effects.lookup(tx, record.id)
+                    or not await effects.writable(tx, current, record.status)
+                    or not await offered(tx, current)
                 ):
                     latest = await tx.tool_calls.get(record.id)
                     if latest.status in tool_groups.TERMINAL:
@@ -440,11 +479,14 @@ class ToolActivities:
         if record.status != ToolCallStatus.WAITING:
             return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
 
-        resolution = (
-            ToolResolution(approved=chosen.approved, answer=chosen.answer, payload=chosen.payload)
-            if chosen
-            else None
-        )
+        try:
+            resolution = (
+                ToolResolution(chosen.approved, chosen.answer, chosen.payload).checked()
+                if chosen
+                else None
+            )
+        except ValueError:
+            return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
         # A setup retry must carry the same decision. A timeout cannot replace an approval.
         permitted = await self._offered(record)
         decision = json.dumps(resolution.to_dict() if resolution else None, sort_keys=True)
@@ -458,7 +500,7 @@ class ToolActivities:
                 record, setup, ToolResult.fail("Deferred tool resolution timed out")
             )
         try:
-            agent, tool = await self._resolve(record, permitted)
+            agent, tool, policy = await self._resolve(record, permitted)
             callback = getattr(tool, "on_resolve", None)
             ctx = (
                 await self._call_context(agent, tool, record, invocation_token=setup.token)
@@ -470,9 +512,9 @@ class ToolActivities:
         except Exception as exc:  # noqa: BLE001 -- setup failed before the callback
             return await self._settle(record, setup, ToolResult.fail(f"on_resolve failed: {exc}"))
 
-        invoking = await effects.begin(self.context.stores, record, setup)
-        if not invoking:
-            return await self._observed(record)
+        invoking = await self._begin(agent, tool, policy, record, setup)
+        if isinstance(invoking, ExecuteOutcome):
+            return invoking
         try:
             if ctx is not None:
                 resolve = cast(ToolResolve, tool).on_resolve
@@ -483,13 +525,7 @@ class ToolActivities:
                         result = await resolve(record, resolution)
                 result = await self._materialise(agent, record, ctx, result, invoking)
             else:
-                result = ToolResult.ok(
-                    {
-                        **resolution.payload,
-                        "approved": resolution.approved,
-                        "answer": resolution.answer,
-                    }
-                )
+                result = ToolResult.ok(resolution.default_output())
         except Exception as exc:  # noqa: BLE001 -- approval may have invoked a function
             return await self._settle(
                 record, invoking, ToolResult.fail(f"on_resolve failed: {exc}"), uncertain=True

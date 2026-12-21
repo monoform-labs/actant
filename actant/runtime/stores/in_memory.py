@@ -21,7 +21,7 @@ from actant.runtime.compaction import compaction_of
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved
 from actant.runtime.stores.scope import LockOrder, Scope, require_call_owners
-from actant.runtime.session import tool_result_blocks
+from actant.runtime.session import referenced_call_ids, tool_result_blocks
 from actant.runtime.types.threads import (
     AgentRun,
     AgentThread,
@@ -362,6 +362,12 @@ class InMemoryMessageStore(_Writer):
                 ),
                 turn_id,
             )
+
+    async def referenced_calls(
+        self, agent_id: str, thread_id: str, candidates: set[str]
+    ) -> set[str]:
+        self._check()
+        return referenced_call_ids(self._messages.get((agent_id, thread_id), []), candidates)
 
     async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
         self._check()

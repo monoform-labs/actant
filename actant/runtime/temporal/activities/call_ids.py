@@ -1,12 +1,14 @@
 """Persist a unique call and its matching assistant reference in the turn transaction."""
 
 from dataclasses import replace
+from typing import Protocol, runtime_checkable
 
 from actant.core import new_id
 from actant.llm.arguments import parse_arguments
 from actant.llm.messages import Message
 from actant.runtime.effects import EffectState, lookup
 from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.session import referenced_call_ids
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
 from actant.runtime.temporal.activities.decisions import fingerprint
 from actant.runtime.temporal.types import RunTurnInput
@@ -85,7 +87,22 @@ async def stored_calls(
     return ordered
 
 
-async def _check_predecessor(tx: LockedThread, call_id: str) -> None:
+@runtime_checkable
+class _CallIndex(Protocol):
+    async def referenced_calls(
+        self, agent_id: str, thread_id: str, candidates: set[str]
+    ) -> set[str]: ...
+
+
+async def _referenced(tx: LockedThread, candidates: set[str]) -> set[str]:
+    """Include assistant requests even when their old row or reply was pruned."""
+    if isinstance(tx.messages, _CallIndex):
+        return await tx.messages.referenced_calls(tx.agent_id, tx.thread_id, candidates)
+    rows = await tx.messages.list_for_thread(tx.agent_id, tx.thread_id)
+    return referenced_call_ids(rows, candidates)
+
+
+async def _check_predecessor(tx: LockedThread, call_id: str) -> bool:
     # Some providers restart their sequence each turn. Follow the most recent
     # assignment on this thread even if the original belongs to another thread.
     alias = await tx.receipts.get("provider_call", call_id)
@@ -100,27 +117,41 @@ async def _check_predecessor(tx: LockedThread, call_id: str) -> None:
     try:
         prior = await tx.tool_calls.get(previous)
     except KeyError:
-        if alias:
+        if alias or effect or await tx.receipts.get("tool_admission", previous):
             raise ValueError("missing previous assignment for a provider ID") from None
-        return  # Another memory transaction reserved the ID on a separate thread.
+        return False
+    if alias and (prior.agent_id, prior.thread_id, prior.turn_id) != (
+        tx.agent_id,
+        tx.thread_id,
+        alias.data.get("turn_id"),
+    ):
+        raise ValueError("provider ID belongs to another assignment")
     if (prior.agent_id, prior.thread_id) == (tx.agent_id, tx.thread_id) and prior.status in (
         ToolCallStatus.REQUESTED,
         ToolCallStatus.RUNNING,
         ToolCallStatus.WAITING,
     ):
         raise ValueError("cannot reuse a provider ID before its previous call is settled")
+    return True
 
 
-async def _allocate(tx: LockedThread, record: ToolCallRecord, offered: set[str]) -> ToolCallRecord:
-    if await tx.tool_calls.insert_if_absent(record):
+async def _allocate(
+    tx: LockedThread, record: ToolCallRecord, offered: set[str], used: set[str]
+) -> ToolCallRecord:
+    known = await _check_predecessor(tx, record.id)
+    if not known and record.id not in used and await tx.tool_calls.insert_if_absent(record):
         return record
-    await _check_predecessor(tx, record.id)
     for _ in range(3):
         fresh = replace(record, id=new_id("call"))
-        if fresh.id not in offered and await tx.tool_calls.insert_if_absent(fresh):
-            await tx.receipts.put(
-                Receipt("provider_call", record.id, {"id": fresh.id, "turn_id": record.turn_id})
-            )
+        if (
+            fresh.id in offered
+            or await _referenced(tx, {fresh.id})
+            or await tx.receipts.get("provider_call", fresh.id)
+            or await tx.receipts.get("tool_admission", fresh.id)
+            or await tx.receipts.get("effect", fresh.id)
+        ):
+            continue
+        if await tx.tool_calls.insert_if_absent(fresh):
             return fresh
     raise ValueError("could not reserve a unique call ID")
 
@@ -133,9 +164,13 @@ async def allocate_calls(
         return assistant, []
     records = _requested(payload, assistant, new_id("group"))
     offered = {record.id for record in records}
-    assigned = {
-        record.id: await _allocate(tx, record, offered)
-        for record in sorted(records, key=lambda r: r.id)
-    }
+    used = await _referenced(tx, offered)
+    assigned = {}
+    for record in sorted(records, key=lambda r: r.id):
+        reserved = await _allocate(tx, record, offered, used)
+        await tx.receipts.put(
+            Receipt("provider_call", record.id, {"id": reserved.id, "turn_id": record.turn_id})
+        )
+        assigned[record.id] = reserved
     calls = [replace(call, id=assigned[call.id].id) for call in assistant.tool_calls]
     return replace(assistant, tool_calls=calls), [assigned[record.id] for record in records]

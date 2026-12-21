@@ -34,6 +34,7 @@ import actant.runtime.notes as notes
 import actant.runtime.descendants as descendants
 import actant.runtime.delegation as delegation
 import actant.runtime.reports as reports
+from actant.tools.admission import ToolResolution
 from actant.tools.base import CallContext
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
@@ -621,13 +622,14 @@ class AgentRuntime:
         )
         if handle is None:
             return
+        checked = ToolResolution(approved, answer, {} if payload is None else payload).checked()
         await handle.signal(
             AgentThreadWorkflow.resolve_tool,
             DeferredToolResolution(
                 tool_call_id=tool_call_id,
-                approved=approved,
-                answer=answer,
-                payload=payload or {},
+                approved=checked.approved,
+                answer=checked.answer,
+                payload=checked.payload,
             ),
         )
 

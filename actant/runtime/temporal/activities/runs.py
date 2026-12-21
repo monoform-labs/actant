@@ -64,6 +64,7 @@ from actant.runtime.temporal.activities.decisions import (
     decision,
     fingerprint,
     preparing,
+    previous_group_settled,
     require_revision,
     reserve_inputs,
     select_turn,
@@ -87,6 +88,8 @@ from actant.runtime.temporal.types import (
 )
 from actant.runtime.types.context import TurnContext
 from actant.runtime.types.threads import AgentRun, AgentThread, RunStatus, ThreadStatus
+from actant.runtime.tool_grants import contract
+from actant.tools.base import Tool, ToolSchema
 from actant.tools.calls import ToolCallRecord
 
 FINISH_REMINDER = (
@@ -569,10 +572,15 @@ class RunActivities:
         phases.end("events")
         phases.log(payload.agent_id, payload.turn_index)
         attempt.stream = events
-        offered_names = frozenset(agent.tools.names_for(agent.tool_allowlist))
+        offers: dict[str, str] = {}
+
+        def observe(tool: Tool, schema: ToolSchema) -> None:
+            offers[tool.name] = contract(tool, schema)
+
         assistant = await agent.complete(
             context.messages,
             events,
+            on_offer=observe,
             final_turn=budgets.next_ordinal(payload, run) >= run.max_turns,
         )
 
@@ -583,7 +591,7 @@ class RunActivities:
             assistant,
             ahead,
             revision=revision,
-            offered_names=offered_names,
+            offers=offers,
         )
 
     async def _still_pending(
@@ -620,7 +628,7 @@ class RunActivities:
         ahead: CompactionTrigger | None = None,
         *,
         revision: str | None = None,
-        offered_names: frozenset[str] | None = None,
+        offers: dict[str, str] | None = None,
     ) -> TurnResult:
         """Commit a fresh answer or recover the one that already won this turn."""
         reminded = False
@@ -699,7 +707,7 @@ class RunActivities:
                 result,
                 ordinal=run.turn_count,
                 revision=revision,
-                offered_names=offered_names if assistant is not None else None,
+                offers=offers if assistant is not None else None,
                 unconsumed=unconsumed,
             )
 
@@ -1330,6 +1338,16 @@ class RunActivities:
                     and self.context.run_completion_handler is not None
                 )
             if run is None or run.status == RunStatus.ACTIVE:
+                if status in (
+                    RunStatus.IDLE,
+                    RunStatus.EXHAUSTED,
+                ) and not await previous_group_settled(tx, run_id):
+                    status = RunStatus.FAILED
+                    payload = replace(
+                        payload,
+                        outcome=RunOutcome.FAILED.value,
+                        stop_reason="tool group is incomplete",
+                    )
                 if status in (RunStatus.CANCELLED, RunStatus.FAILED):
                     await repair_calls(
                         tx,

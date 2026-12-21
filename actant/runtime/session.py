@@ -10,6 +10,15 @@ from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime.types.session import MessagePart, PartKind, WaitStatus
 
 
+def referenced_call_ids(rows: list[Message], candidates: set[str]) -> set[str]:
+    used: set[str] = set()
+    for message in rows:
+        if message.tool_call_id is not None and message.tool_call_id in candidates:
+            used.add(message.tool_call_id)
+        used.update(call.id for call in message.tool_calls or [] if call.id in candidates)
+    return used
+
+
 def message_to_parts(message: Message) -> list[MessagePart]:
     parts: list[MessagePart] = []
     if message.role == "user":

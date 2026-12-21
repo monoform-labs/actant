@@ -14,6 +14,7 @@ from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.generations import generation, latest_run_id
 from actant.runtime.temporal.ownership import worker_owns_run
+from actant.runtime.tool_grants import offered
 from actant.runtime.types.threads import RunStatus, ThreadStatus
 from actant.tools.base import ToolResult
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -213,6 +214,7 @@ async def begin(
             effect.state != EffectState.PREPARING
             or await lookup(tx, record.id) != effect
             or not await writable(tx, record, effect.expected)
+            or not await offered(tx, record)
         ):
             return None
         return await _store(tx, replace(effect, state=EffectState.INVOKING))

@@ -136,6 +136,7 @@ class AgentThreadWorkflow:
         self._closing = False
         self._driver: asyncio.Task | None = None
         self._current_run_id: str | None = None
+        self._group_ids: set[str] = set()
         self._tool_resolutions: dict[str, DeferredToolResolution] = {}
         self._resolving_tool_ids: set[str] = set()
         self._resolved_tool_ids: set[str] = set()
@@ -189,6 +190,8 @@ class AgentThreadWorkflow:
     def resolve_tool(self, resolution: DeferredToolResolution) -> None:
         """Record the first resolution for a tool; duplicates are harmless."""
         tool_call_id = resolution.tool_call_id
+        if tool_call_id not in self._group_ids and workflow.patched("actant-resolution-window-v1"):
+            return
         if tool_call_id in self._resolving_tool_ids or tool_call_id in self._resolved_tool_ids:
             return
         self._tool_resolutions.setdefault(tool_call_id, resolution)
@@ -541,6 +544,18 @@ class AgentThreadWorkflow:
         payload: ThreadInput,
         turn: TurnResult,
     ) -> bool:
+        # A caller may respond as soon as admission persists a prompt, while
+        # its activity result is still in flight. Never carry answers forward
+        # to a group that hasn't even begun admission.
+        self._group_ids = {call.id for call in turn.tool_calls}
+        try:
+            return await self._process_group(payload, turn)
+        finally:
+            for key in self._group_ids:
+                self._tool_resolutions.pop(key, None)
+            self._group_ids.clear()
+
+    async def _process_group(self, payload: ThreadInput, turn: TurnResult) -> bool:
         """Admit, execute or resolve in parallel, then finalize once.
 
         Tool exceptions become structured results. A tool call lost with its

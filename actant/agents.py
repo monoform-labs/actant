@@ -10,7 +10,7 @@ from actant.llm.base import LLMClient
 from actant.llm.messages import Message
 from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import SandboxSpec
-from actant.tools.registry import ToolRegistry
+from actant.tools.registry import OfferObserver, ToolRegistry
 
 if TYPE_CHECKING:
     from actant.runtime.events.streaming import StreamListener
@@ -69,7 +69,9 @@ class AgentDefinition:
         listener: "StreamListener | None" = None,
         *,
         final_turn: bool = False,
+        on_offer: OfferObserver | None = None,
     ) -> Message:
+        schemas = self.tools.schemas_for(self.tool_allowlist, on_offer=on_offer)
         if final_turn and self.final_tools:
             answer = await self.llm.complete(
                 self.persona,
@@ -80,7 +82,7 @@ class AgentDefinition:
                         content=f"Last turn: use {', '.join(self.final_tools)} to finish your remaining changes.",
                     ),
                 ],
-                self.tools.schemas_for(self.tool_allowlist),
+                schemas,
                 listener,
                 allowed_tools=self.final_tools,
             )
@@ -94,6 +96,6 @@ class AgentDefinition:
         return await self.llm.complete(
             self.persona,
             list(messages),
-            self.tools.schemas_for(self.tool_allowlist),
+            schemas,
             listener,
         )

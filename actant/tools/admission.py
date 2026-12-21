@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Protocol
 
 from actant.core import JSONObject
+from actant.llm.arguments import encode_arguments, parse_arguments
 from actant.llm.messages import Message
 from actant.tools.base import ToolInvocation, ToolResult
 
@@ -46,6 +47,21 @@ class ToolResolution:
     approved: bool | None = None
     answer: str = ""
     payload: JSONObject = field(default_factory=dict)
+
+    def checked(self) -> "ToolResolution":
+        """Snapshot serializable external input without coercing approval or answer."""
+        if (self.approved is not None and type(self.approved) is not bool) or not (
+            isinstance(self.answer, str) and isinstance(self.payload, dict)
+        ):
+            raise ValueError("expected a boolean or null, a text answer and a JSON object")
+        try:
+            return ToolResolution.from_dict(parse_arguments(encode_arguments(self.to_dict())))
+        except ValueError:
+            raise ValueError("resolution must contain valid JSON values") from None
+
+    def default_output(self) -> JSONObject:
+        """Only the explicit decision fields speak for the human."""
+        return {**self.payload, "approved": self.approved, "answer": self.answer}
 
     @classmethod
     def from_dict(cls, data: JSONObject) -> "ToolResolution":

@@ -1,11 +1,39 @@
 """Publish a complete tool group only under its original thread lock."""
 
-from actant.runtime.interfaces.stores import RuntimeStores
+from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.ownership import worker_owns_run
-from actant.runtime.temporal.types import ToolGroupInput
+from actant.runtime.temporal.types import ToolGroupInput, TurnResult
 from actant.tools.calls import ToolCallStatus
 
 TERMINAL = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
+
+
+async def settled(tx: LockedThread, run_id: str, turn: TurnResult) -> bool:
+    """A completed activity alone cannot prove all siblings returned and were paired."""
+    if not turn.tool_calls:
+        return True
+    expected = {call.id: call for call in turn.tool_calls}
+    if len(expected) != len(turn.tool_calls):
+        return False
+    records = [r for r in await tx.tool_calls.get_by_run(run_id) if r.turn_id == turn.turn_id]
+    if len(records) != len(expected):
+        return False
+    for record in records:
+        call = expected.get(record.id)
+        if (
+            not call
+            or record.status not in TERMINAL
+            or (record.agent_id, record.thread_id) != (tx.agent_id, tx.thread_id)
+            or record.run_id != run_id
+            or record.run_id != call.run_id
+            or (record.group_id, record.name) != (call.group_id, call.name)
+            or (record.turn_id, record.turn_index) != (call.turn_id, call.turn_index)
+            or record.turn_index != turn.turn_index
+        ):
+            return False
+    messages = await tx.messages.list_for_turn(tx.agent_id, tx.thread_id, turn.turn_id)
+    pairs = [(m.tool_call_id, m.name) for m in messages if m.role == "tool"]
+    return len(pairs) == len(expected) and set(pairs) == {(c.id, c.name) for c in turn.tool_calls}
 
 
 async def publish(stores: RuntimeStores, group: ToolGroupInput | str) -> bool | None:

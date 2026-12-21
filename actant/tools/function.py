@@ -156,12 +156,7 @@ class FunctionTool:
                     resolution,
                 )
             )
-        output: dict[str, object] = {
-            "approved": resolution.approved,
-            "answer": resolution.answer,
-        }
-        output.update(resolution.payload)
-        return ToolResult.ok(output)
+        return ToolResult.ok(resolution.default_output())
 
     async def _execute(self, params: ToolArguments, ctx: CallContext | None) -> ToolResult:
         arguments = dict(params)

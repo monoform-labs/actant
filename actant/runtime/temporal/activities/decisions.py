@@ -1,23 +1,17 @@
 """Coverage belongs to the request that won, even when a retry saw a larger batch."""
 
 from dataclasses import asdict, replace
-from hashlib import sha256
-import json
 
 from pydantic import TypeAdapter
 
-from actant.llm.arguments import parse_arguments
+from actant.runtime.tool_grants import argument_keys, fingerprint
 import actant.runtime.admission as admission
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, MessageStore
+from actant.runtime.temporal.activities import tool_groups
 from actant.runtime.temporal.types import RunTurnInput, TurnResult
-from actant.tools.calls import ToolCallRecord
 
 _RESULT = TypeAdapter(TurnResult)
-
-
-def fingerprint(value: object) -> str:
-    return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
 class ContextChanged(Exception):
@@ -104,6 +98,23 @@ async def _reserve(
     return True
 
 
+async def previous_group_settled(tx: LockedThread, run_id: str) -> bool:
+    """Verify the last charged turn before starting another or accepting a normal end."""
+    charge = await tx.receipts.get("budget", run_id)
+    if charge is None:
+        return True
+    key = charge.data.get("turn_id")
+    if not isinstance(key, str):
+        return False
+    row = await tx.receipts.get("turn", key)
+    if not row or row.state != "answered" or row.data.get("run_id") != run_id:
+        return False
+    result = _RESULT.validate_python(row.data["result"])
+    if result.turn_id != key or result.turn_index != row.position:
+        return False
+    return await tool_groups.settled(tx, run_id, result)
+
+
 async def select_turn(tx: LockedThread, payload: RunTurnInput) -> None:
     """A run can advance the slot, but two turn IDs cannot compete for it."""
     selected = await tx.receipts.get("turn_head", payload.run_id)
@@ -111,6 +122,8 @@ async def select_turn(tx: LockedThread, payload: RunTurnInput) -> None:
         if (selected.position, selected.data["turn_id"]) != (payload.turn_index, payload.turn_id):
             raise ValueError("the active turn already has a different identity")
         return
+    if not await previous_group_settled(tx, payload.run_id):
+        raise ValueError("previous tool group is incomplete")
     await tx.receipts.put(
         Receipt(
             "turn_head", payload.run_id, {"turn_id": payload.turn_id}, position=payload.turn_index
@@ -157,66 +170,6 @@ async def _return_suffix(
     await tx.receipts.put(replace(row, data={**row.data, "released": released}))
 
 
-async def offered(tx: LockedThread, record: ToolCallRecord) -> bool:
-    """A resolver reload cannot retroactively grant a tool the model never saw."""
-    row = await tx.receipts.get("turn", record.turn_id)
-    head = await tx.receipts.get("turn_head", record.run_id)
-    if row is None:
-        # Only standalone or pre-receipt calls have no current turn or charge.
-        return head is None and await tx.receipts.get("budget", record.run_id) is None
-    if head is None or (head.data.get("turn_id"), head.position) != (
-        record.turn_id,
-        record.turn_index,
-    ):
-        return False
-    if (
-        row.state != "answered"
-        or row.data["run_id"] != record.run_id
-        or row.position != record.turn_index
-    ):
-        return False
-    if "permitted" in row.data:
-        permitted = row.data["permitted"]
-        if not isinstance(permitted, list) or record.id not in permitted:
-            return False
-    result = _RESULT.validate_python(row.data["result"])
-    # Older receipts refer to the stored assistant without its argument keys.
-    keys = (
-        row.data["argument_keys"]
-        if "argument_keys" in row.data
-        else await _argument_keys(tx, result)
-    )
-    if not isinstance(keys, dict) or keys.get(record.id) != fingerprint(record.args):
-        return False
-    return any(
-        (call.id, call.name, call.group_id, call.run_id, call.turn_id, call.turn_index)
-        == (
-            record.id,
-            record.name,
-            record.group_id,
-            record.run_id,
-            record.turn_id,
-            record.turn_index,
-        )
-        for call in result.tool_calls
-    )
-
-
-async def _argument_keys(tx: LockedThread, result: TurnResult) -> dict[str, str]:
-    """Bind the exact stored request, including JSONB's representation of numbers."""
-    rows = await tx.messages.list_for_turn(tx.agent_id, tx.thread_id, result.turn_id)
-    replies = [m for m in rows if m.role == "assistant"]
-    if len(replies) != 1:
-        raise ValueError("expected one assistant for a tool call group")
-    calls = replies[0].tool_calls or []
-    source = [(c.id, c.function.name, c.type) for c in calls]
-    if source != [(c.id, c.name, "function") for c in result.tool_calls] or len(
-        set(c.id for c in calls)
-    ) != len(calls):
-        raise ValueError("stored assistant does not match the tool call group")
-    return {call.id: fingerprint(parse_arguments(call.function.arguments)) for call in calls}
-
-
 async def decide(
     tx: LockedThread,
     payload: RunTurnInput,
@@ -224,7 +177,7 @@ async def decide(
     *,
     ordinal: int,
     revision: str | None = None,
-    offered_names: frozenset[str] | None = None,
+    offers: dict[str, str] | None = None,
     unconsumed: int = 0,
 ) -> None:
     """The caller holds the same lock for writing the transcript and counters."""
@@ -241,9 +194,15 @@ async def decide(
     fingerprints = _inputs(payload)
     grants: dict[str, object] = {}
     if result.tool_calls:
-        grants["argument_keys"] = await _argument_keys(tx, result)
-    if offered_names is not None and result.tool_calls:
-        grants["permitted"] = [call.id for call in result.tool_calls if call.name in offered_names]
+        grants["argument_keys"] = await argument_keys(tx, result)
+        grants["require_admission"] = True
+    if offers is not None and result.tool_calls:
+        contracts = {
+            call.id: offers[call.name] for call in result.tool_calls if call.name in offers
+        }
+        grants["contracts"] = contracts
+        # Older workers still check the list of permitted IDs.
+        grants["permitted"] = list(contracts)
     await tx.receipts.put(
         Receipt(
             "turn",

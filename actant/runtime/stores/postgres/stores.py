@@ -375,6 +375,22 @@ class SQLAlchemyMessageStore(ProjectionStore):
             ),
         )
 
+    async def referenced_calls(
+        self, agent_id: str, thread_id: str, candidates: set[str]
+    ) -> set[str]:
+        async with self._session() as session:
+            ids = await session.scalars(
+                select(ActantMessagePartModel.tool_call_id)
+                .join(ActantMessageModel)
+                .where(
+                    ActantMessageModel.agent_id == agent_id,
+                    ActantMessageModel.thread_id == thread_id,
+                    ActantMessagePartModel.tool_call_id.in_(candidates),
+                )
+                .distinct()
+            )
+            return {key for key in ids if key is not None}
+
     async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
         async with self._session() as session:
             ids = await session.scalars(
