@@ -121,6 +121,7 @@ class AgentRuntime:
         )
         self._running = False
         self._worker: temporalio.worker.Worker | None = None
+        self._worker_exited: asyncio.Future[None] | None = None
 
     async def run_worker(self) -> None:
         """Poll until shutdown or cancellation. Injected resources remain caller-owned."""
@@ -142,14 +143,19 @@ class AgentRuntime:
                     seconds=self.config.graceful_shutdown_timeout_seconds
                 ),
             )
+            exited = self._worker_exited = asyncio.get_running_loop().create_future()
             pollers = asyncio.create_task(self._recover_pending())
             try:
                 await self._worker.run()
             finally:
+                # Validation can fail or be cancelled before the SDK installs
+                # its shutdown handler. Wake waiters for this worker only.
+                exited.set_result(None)
                 pollers.cancel()
                 await asyncio.gather(pollers, return_exceptions=True)
         finally:
             self._worker = None
+            self._worker_exited = None
             self._running = False
 
     @property
@@ -285,9 +291,18 @@ class AgentRuntime:
         Both this call and run_worker return after worker shutdown completes.
         Calling without an active worker is harmless.
         """
-        worker = self._worker
-        if worker is not None:
-            await worker.shutdown()
+        worker, exited = self._worker, self._worker_exited
+        if worker is None or exited is None or exited.done():
+            return
+        shutdown = asyncio.create_task(worker.shutdown())
+        try:
+            await asyncio.wait((shutdown, exited), return_when=asyncio.FIRST_COMPLETED)
+            if shutdown.done():
+                shutdown.result()
+        finally:
+            # Never cancel the shared exit signal or another caller's waiter.
+            shutdown.cancel()
+            await asyncio.gather(shutdown, return_exceptions=True)
 
     def thread(self, agent_id: str, thread_id: str | UUID) -> ThreadHandle:
         return ThreadHandle(self, agent_id=agent_id, thread_id=str(thread_id))
