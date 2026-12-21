@@ -127,6 +127,8 @@ class CallContext:
     operation_id: str | None = None
     #: Identifies this invocation to the runtime. Never send it to a provider.
     invocation_token: str | None = field(default=None, repr=False, compare=False)
+    #: The effective function arguments the admission policy saw, after validation.
+    admitted_arguments: str | None = field(default=None, repr=False, compare=False)
 
 
 _CURRENT: ContextVar[CallContext | None] = ContextVar("actant_current_call", default=None)

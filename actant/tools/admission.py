@@ -88,6 +88,35 @@ class ToolDecision:
     reason: str = ""
     wait_request: ToolWaitRequest | None = None
 
+    def checked(self) -> "ToolDecision":
+        """Take a durable snapshot of one decision and its single visible prompt."""
+        kind = ToolDecisionKind(self.kind)
+        if not isinstance(self.reason, str):
+            raise ValueError("expected decision text")
+        encode_arguments({"reason": self.reason})
+        request = self.wait_request
+        if kind != ToolDecisionKind.AWAIT_HUMAN:
+            if request is not None:
+                raise ValueError("only a waiting call may request a human decision")
+            return ToolDecision(kind, self.reason)
+        if request is None:
+            if not self.reason.strip():
+                raise ValueError("missing prompt")
+            return ToolDecision(kind, self.reason)
+        if (
+            not isinstance(request, ToolWaitRequest)
+            or not isinstance(request.kind, str)
+            or not request.kind.strip()
+            or not isinstance(request.prompt, str)
+            or not request.prompt.strip()
+            or (self.reason and self.reason != request.prompt)
+            or not isinstance(request.payload, dict)
+        ):
+            raise ValueError("invalid or conflicting human request")
+        encode_arguments({"kind": request.kind, "prompt": request.prompt})
+        payload = parse_arguments(encode_arguments(request.payload))
+        return ToolDecision.await_human(ToolWaitRequest(request.kind, request.prompt, payload))
+
     @classmethod
     def execute(cls) -> "ToolDecision":
         return cls(kind=ToolDecisionKind.EXECUTE)

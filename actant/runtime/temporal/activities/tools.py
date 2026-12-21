@@ -5,8 +5,6 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import mimetypes
-from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from collections.abc import Mapping
@@ -17,7 +15,7 @@ from temporalio import activity
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
-from actant.runtime.temporal.activities import tool_groups
+from actant.runtime.temporal.activities import deliverables, tool_groups
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.tool_grants import Grant, contract, offered, remember_admission
 from actant.runtime.temporal.binding import attempt, bound_activity, retried_host
@@ -45,7 +43,7 @@ from actant.tools.admission import (
 )
 from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
-from actant.tools.finish import deliverable_paths
+from actant.tools.function import FunctionTool, FunctionToolInvocation
 
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
@@ -54,6 +52,10 @@ TOOL_INTERRUPTED = (
     "interrupted: the worker running this call stopped before it returned, so it may or "
     "may not have taken effect. Check for its effect before calling it again."
 )
+
+
+class _Refusal(ValueError):
+    """A fixed, model-visible runtime explanation for denying a call."""
 
 
 class ToolActivities:
@@ -103,12 +105,15 @@ class ToolActivities:
             return _admission_from_record(record)
         permitted = await self._offered(record)
         policy = ""
+        arguments = None
         try:
             agent, tool, policy = await self._resolve(record, permitted)
-            outcome = await self._classify(payload, record, agent, tool)
+            outcome, arguments = await self._classify(payload, record, agent, tool)
             self._check_policy(agent, tool, policy)
-        except Exception as exc:  # noqa: BLE001 -- application code
-            outcome = AdmitOutcome(record.id, AdmitDecision.DENY, f"admission_error: {exc}")
+        except _Refusal as error:
+            outcome = AdmitOutcome(record.id, AdmitDecision.DENY, str(error))
+        except Exception:  # noqa: BLE001 -- application code
+            outcome = AdmitOutcome(record.id, AdmitDecision.DENY, "admission_error")
 
         result = None
         prompt = None
@@ -137,7 +142,7 @@ class ToolActivities:
             ):
                 return _admission_from_record(await tx.tool_calls.get(record.id))
             if status in (ToolCallStatus.RUNNING, ToolCallStatus.WAITING):
-                await remember_admission(tx, record.id, policy)
+                await remember_admission(tx, record.id, policy, arguments)
             thread = await tx.threads.get(record.agent_id, record.thread_id)
 
         events = self.context.events(
@@ -170,25 +175,38 @@ class ToolActivities:
         self, record: ToolCallRecord, permitted: Grant | None
     ) -> tuple[AgentDefinition, Tool, str]:
         if not permitted:
-            raise ValueError("Tool was not offered for this request")
+            raise _Refusal("Tool was not offered for this request")
         agent = await self.context.agent(record.agent_id, record.thread_id)
         tool = agent.allowed_tool(record.name)
         if tool is None:
-            raise ValueError(f"Tool {record.name} not found")
+            raise _Refusal("Tool not found")
         if retried_host() and getattr(tool, "retry_safe", False) is not True:
-            raise ValueError("a retried hosting activity requires a retry_safe tool")
+            raise _Refusal("a retried hosting activity requires a retry_safe tool")
         return agent, tool, self._check_policy(agent, tool, permitted.contract)
 
     async def _classify(
         self, payload: AdmitInput, record: ToolCallRecord, agent: AgentDefinition, tool: Tool
-    ) -> AdmitOutcome:
+    ) -> tuple[AdmitOutcome, str | None]:
         try:
             ctx = await self._call_context(agent, tool, record)
             if ctx is None:
-                return AdmitOutcome(record.id, AdmitDecision.DENY)
+                return AdmitOutcome(record.id, AdmitDecision.DENY), None
             invocation = await tool.build(record.args, ctx)
-        except Exception as exc:  # noqa: BLE001
-            return AdmitOutcome(record.id, AdmitDecision.DENY, f"Tool build error: {exc}")
+            if isinstance(tool, FunctionTool) and not isinstance(
+                invocation, FunctionToolInvocation
+            ):
+                raise ValueError("missing validated function arguments")
+            key = (
+                invocation.argument_key()
+                if isinstance(invocation, FunctionToolInvocation)
+                else None
+            )
+        except Exception:  # noqa: BLE001
+            return AdmitOutcome(
+                record.id,
+                AdmitDecision.DENY,
+                "Tool build error. Check the arguments and tool configuration.",
+            ), None
 
         context = TurnContext(
             agent=agent,
@@ -201,23 +219,27 @@ class ToolActivities:
             turn_index=record.turn_index,
         )
         if await self._preparing(record) is None:
-            return AdmitOutcome(record.id, AdmitDecision.DENY)
-        decision = await _tool_decision(tool, record, invocation, context)
+            return AdmitOutcome(record.id, AdmitDecision.DENY), None
+        decision = ToolDecision.checked(await _tool_decision(tool, record, invocation, context))
+        if isinstance(invocation, FunctionToolInvocation) and invocation.argument_key() != key:
+            raise ValueError("admission changed the function arguments")
         if decision.kind == ToolDecisionKind.EXECUTE:
-            return AdmitOutcome(record.id, AdmitDecision.EXECUTE)
+            return AdmitOutcome(record.id, AdmitDecision.EXECUTE), key
         if decision.kind == ToolDecisionKind.AWAIT_HUMAN:
             if not payload.allow_wait:
                 return AdmitOutcome(
                     record.id, AdmitDecision.DENY, "Human approval requires a durable workflow"
-                )
+                ), None
             request = decision.wait_request
             return AdmitOutcome(
                 record.id,
                 AdmitDecision.AWAIT_HUMAN,
-                decision.reason or invocation.get_description(),
+                decision.reason,
                 request.to_dict() if request is not None else None,
-            )
-        return AdmitOutcome(record.id, AdmitDecision.DENY, decision.reason or "Tool call denied")
+            ), key
+        return AdmitOutcome(
+            record.id, AdmitDecision.DENY, decision.reason or "Tool call denied"
+        ), None
 
     @activity.defn(name=ActivityName.EXECUTE_TOOL)
     async def execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
@@ -235,10 +257,13 @@ class ToolActivities:
             try:
                 agent, tool, policy = await self._resolve(record, permitted)
             except Exception as exc:  # noqa: BLE001 -- application resolver
+                reason = (
+                    str(exc) if isinstance(exc, _Refusal) else "execute_error. Tool unavailable."
+                )
                 setup = await self._claim(record, retry_safe=False)
                 if not setup:
                     return await self._observed(record)
-                return await self._settle(record, setup, ToolResult.fail(f"execute_error: {exc}"))
+                return await self._settle(record, setup, ToolResult.fail(reason))
 
             setup = await self._claim(
                 record, retry_safe=getattr(tool, "retry_safe", False) is True
@@ -247,15 +272,24 @@ class ToolActivities:
                 return await self._observed(record)
             try:
                 ctx = await self._call_context(
-                    agent, tool, record, payload.context, invocation_token=setup.token
+                    agent,
+                    tool,
+                    record,
+                    payload.context,
+                    invocation_token=setup.token,
+                    grant=permitted,
                 )
                 if ctx is None:
                     return await self._observed(record)
                 with calling(ctx):
                     invocation = await tool.build(record.args, ctx)
-            except Exception as exc:  # noqa: BLE001
+            except Exception:  # noqa: BLE001
                 return await self._settle(
-                    record, setup, ToolResult.fail(f"Tool build error: {exc}")
+                    record,
+                    setup,
+                    ToolResult.fail(
+                        "Tool build error. Check the arguments and tool configuration."
+                    ),
                 )
 
             invoking = await self._begin(agent, tool, policy, record, setup)
@@ -264,9 +298,11 @@ class ToolActivities:
             try:
                 with calling(ctx):
                     result = await invocation.execute()
-                result = await self._materialise(agent, record, ctx, result, invoking)
-            except Exception as exc:  # noqa: BLE001 -- the effect may already have happened
-                result = ToolResult.fail(f"Tool execution error: {exc}")
+                result = await deliverables.publish(
+                    self.context, agent, record, ctx, result, invoking
+                )
+            except Exception:  # noqa: BLE001 -- the effect may already have happened
+                result = ToolResult.fail("Tool execution error. Check the effect before retrying.")
                 return await self._settle(record, invoking, result, uncertain=True)
             return await self._settle(record, invoking, result)
 
@@ -411,6 +447,7 @@ class ToolActivities:
         context: Mapping[str, Any] | None = None,
         *,
         invocation_token: str | None = None,
+        grant: Grant | None = None,
     ) -> CallContext | None:
         """What the tool is being built for. The sandbox is opened only for tools
         that declared they need it, so a plain tool never waits on one."""
@@ -431,6 +468,7 @@ class ToolActivities:
             turn_id=record.turn_id,
             operation_id=effects.operation_id(record),
             invocation_token=invocation_token,
+            admitted_arguments=grant.arguments if grant else None,
             sandbox=sandbox,
             sandbox_access=None
             if sandbox is None
@@ -439,68 +477,6 @@ class ToolActivities:
             context=context or {},
             asset_store=self.context.asset_store,
         )
-
-    async def _materialise(
-        self,
-        agent: AgentDefinition,
-        record: ToolCallRecord,
-        ctx: CallContext,
-        result: ToolResult,
-        effect: effects.ToolEffect,
-    ) -> ToolResult:
-        """Store the deliverables a terminal result names, and attach their refs.
-
-        Any terminal result may list ``deliverables`` (workspace paths); the
-        ``finish`` tool is the explicit way to do it. A missing file or sink is
-        the tool's failure, and not terminal, so the model can correct it.
-        """
-        # A tool may reuse its result object. Only the runtime may attach
-        # stored references, and a failed tool cannot end the group.
-        metadata = dict(result.metadata)
-        metadata.pop(MetadataKey.ARTIFACTS, None)
-        if not result.is_success() or metadata.get(MetadataKey.TERMINAL) is not True:
-            metadata.pop(MetadataKey.TERMINAL, None)
-        result = replace(result, metadata=metadata)
-        if MetadataKey.TERMINAL not in metadata:
-            return result
-        try:
-            paths = deliverable_paths(metadata.get(MetadataKey.DELIVERABLES, []))
-        except ValueError as error:
-            return ToolResult.fail(str(error))
-        if not paths:
-            return result
-        if not await effects.owns_invocation(self.context.stores, record, effect):
-            return ToolResult.fail("Tool invocation superseded")
-        if self.context.artifact_sink is None:
-            failed = ToolResult.fail(
-                "deliverables were listed but the worker has no artifact sink"
-            )
-            failed.metadata = {
-                k: v for k, v in result.metadata.items() if k != MetadataKey.TERMINAL
-            }
-            return failed
-        sandbox = ctx.sandbox
-        if sandbox is None:
-            thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
-            sandbox = await self.context.sandbox_for(agent, thread, run_id=record.run_id)
-        refs: list[dict[str, object]] = []
-        for path in paths:
-            try:
-                data = await sandbox.read(path)
-            except Exception as exc:  # noqa: BLE001 -- the path is the model's claim
-                failed = ToolResult.fail(f"deliverable {path!r} could not be read: {exc}")
-                failed.metadata = {
-                    k: v for k, v in result.metadata.items() if k != MetadataKey.TERMINAL
-                }
-                return failed
-            mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
-            name = path.rsplit("/", 1)[-1]
-            if not await effects.owns_invocation(self.context.stores, record, effect):
-                return ToolResult.fail("Tool invocation superseded")
-            ref = await self.context.artifact_sink.save(record.thread_id, name, data, mime)
-            refs.append(ref.to_dict())
-        result.metadata[MetadataKey.ARTIFACTS] = refs
-        return result
 
     @activity.defn(name=ActivityName.RESOLVE_TOOL)
     async def resolve_tool(self, payload: ResolveToolInput) -> ExecuteOutcome:
@@ -542,14 +518,17 @@ class ToolActivities:
             agent, tool, policy = await self._resolve(record, permitted)
             callback = getattr(tool, "on_resolve", None)
             ctx = (
-                await self._call_context(agent, tool, record, invocation_token=setup.token)
+                await self._call_context(
+                    agent, tool, record, invocation_token=setup.token, grant=permitted
+                )
                 if callable(callback)
                 else None
             )
             if callable(callback) and ctx is None:
                 return await self._observed(record)
         except Exception as exc:  # noqa: BLE001 -- setup failed before the callback
-            return await self._settle(record, setup, ToolResult.fail(f"on_resolve failed: {exc}"))
+            reason = str(exc) if isinstance(exc, _Refusal) else "on_resolve failed during setup."
+            return await self._settle(record, setup, ToolResult.fail(reason))
 
         invoking = await self._begin(agent, tool, policy, record, setup)
         if isinstance(invoking, ExecuteOutcome):
@@ -562,12 +541,17 @@ class ToolActivities:
                         result = await cast(Any, resolve)(record, resolution, ctx=ctx)
                     else:
                         result = await resolve(record, resolution)
-                result = await self._materialise(agent, record, ctx, result, invoking)
+                result = await deliverables.publish(
+                    self.context, agent, record, ctx, result, invoking
+                )
             else:
                 result = ToolResult.ok(resolution.default_output())
-        except Exception as exc:  # noqa: BLE001 -- approval may have invoked a function
+        except Exception:  # noqa: BLE001 -- approval may have invoked a function
             return await self._settle(
-                record, invoking, ToolResult.fail(f"on_resolve failed: {exc}"), uncertain=True
+                record,
+                invoking,
+                ToolResult.fail("on_resolve failed. Check the effect before retrying."),
+                uncertain=True,
             )
         return await self._settle(record, invoking, result)
 

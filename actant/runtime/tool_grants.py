@@ -57,9 +57,17 @@ def contract(tool: Tool, schema: ToolSchema | None = None) -> str:
 @dataclass(frozen=True)
 class Grant:
     contract: str | None = None
+    arguments: str | None = None
 
 
-async def remember_admission(tx: LockedThread, call_id: str, policy: str) -> None:
+def _record_key(record: ToolCallRecord, arguments: str | None) -> str:
+    saved = asdict(record)
+    return fingerprint(saved if arguments is None else [saved, arguments])
+
+
+async def remember_admission(
+    tx: LockedThread, call_id: str, policy: str, arguments: str | None
+) -> None:
     """Read the exact persisted prompt after the store normalizes JSON numbers."""
     saved = await tx.tool_calls.get(call_id)
     if (saved.agent_id, saved.thread_id, saved.id) != (tx.agent_id, tx.thread_id, call_id):
@@ -70,7 +78,12 @@ async def remember_admission(tx: LockedThread, call_id: str, policy: str) -> Non
         Receipt(
             "tool_admission",
             call_id,
-            {"turn_id": saved.turn_id, "record": fingerprint(asdict(saved)), "contract": policy},
+            {
+                "turn_id": saved.turn_id,
+                "record": _record_key(saved, arguments),
+                "contract": policy,
+                "arguments": arguments,
+            },
             state=saved.status,
         )
     )
@@ -90,14 +103,17 @@ async def _admission(
         # In-flight calls from before the admission receipt keep their old contract.
         return Grant() if turn is None or "require_admission" not in turn.data else None
     policy = admission.data.get("contract")
+    arguments = admission.data.get("arguments")
+    if arguments is not None and not isinstance(arguments, str):
+        return None
     if (
         admission.state != record.status
         or admission.data.get("turn_id") != record.turn_id
-        or admission.data.get("record") != fingerprint(asdict(record))
+        or admission.data.get("record") != _record_key(record, arguments)
         or not isinstance(policy, str)
     ):
         return None
-    return Grant(policy)
+    return Grant(policy, arguments)
 
 
 async def offered(tx: LockedThread, record: ToolCallRecord) -> Grant | None:
@@ -134,7 +150,7 @@ async def offered(tx: LockedThread, record: ToolCallRecord) -> Grant | None:
             grant.contract is not None and grant.contract != policy
         ):
             return None
-        grant = Grant(policy)
+        grant = Grant(policy, grant.arguments)
     result = _RESULT.validate_python(row.data["result"])
     # Older receipts refer to the stored assistant without its argument keys.
     keys = (

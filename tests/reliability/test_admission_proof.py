@@ -14,8 +14,8 @@ from actant.runtime.temporal.types import AdmitInput, RunTurnInput, StartRunInpu
 from actant.tools.calls import ToolCallStatus
 
 
-async def requested(stores, place):
-    model = FakeLLM([FakeResponse(tool_calls=[replace(_tool_call("place"), id="call")])])
+async def requested(stores, place, args="{}"):
+    model = FakeLLM([FakeResponse(tool_calls=[replace(_tool_call("place", args), id="call")])])
     ctx = context(stores, model, [place])
     acts = TemporalRuntimeActivities(ctx)
     await acts.runs.start_run(StartRunInput("a", "t", "r", 3))

@@ -13,6 +13,7 @@ from actant.runtime.admission import operation_id as scoped_id
 from actant.runtime.evidence import require_reference
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
+from actant.runtime.temporal.binding import retried_host
 from actant.runtime.temporal.generations import generation, latest_run_id
 from actant.runtime.temporal.ownership import worker_owns_run
 from actant.runtime.tool_grants import offered
@@ -31,6 +32,16 @@ class EffectState(StrEnum):
 
 
 @dataclass(frozen=True)
+class SaveIntent:
+    """A sink may have accepted these bytes even when its response was lost."""
+
+    name: str
+    size: StrictInt
+    mime: str
+    digest: str
+
+
+@dataclass(frozen=True)
 class ToolEffect:
     operation_id: str
     run_id: str
@@ -46,6 +57,8 @@ class ToolEffect:
     turn_id: str | None = None
     # A replacement can fail during setup while an older invocation is still live.
     prior_invocation: StrictBool = False
+    # None means an earlier worker could already have published without a receipt.
+    publication: tuple[SaveIntent, ...] | None = None
 
 
 _EFFECT = TypeAdapter(ToolEffect)
@@ -60,6 +73,33 @@ def operation_id(record: ToolCallRecord) -> str:
     return _operation(record.agent_id, record.thread_id, record.run_id, record.turn_id, record.id)
 
 
+def _valid_attempt(
+    expected: ToolCallStatus,
+    attempt: int,
+    retry_safe: bool,
+    decision_id: str | None,
+    *,
+    retired: bool = False,
+) -> bool:
+    return (
+        type(attempt) is int
+        # Only an interrupted legacy invocation has no attempt number.
+        and (0 < attempt < 2**63 or (retired and attempt == 0 and not retry_safe))
+        and type(retry_safe) is bool
+        and expected in (ToolCallStatus.RUNNING, ToolCallStatus.WAITING)
+        and not (expected == ToolCallStatus.WAITING and retry_safe)
+        and (
+            decision_id is None
+            or (
+                expected == ToolCallStatus.WAITING
+                and type(decision_id) is str
+                and len(decision_id) == 64
+                and all(c in "0123456789abcdef" for c in decision_id)
+            )
+        )
+    )
+
+
 def _decode(tx: LockedThread, row: Receipt) -> ToolEffect:
     try:
         effect = _EFFECT.validate_python(row.data)
@@ -69,10 +109,14 @@ def _decode(tx: LockedThread, row: Receipt) -> ToolEffect:
         row.key != effect.call_id
         or row.state != effect.state
         or row.position != effect.attempt
-        or effect.attempt < 0
         or not effect.token
-        or effect.expected not in (ToolCallStatus.RUNNING, ToolCallStatus.WAITING)
-        or (effect.decision_id is not None and effect.expected != ToolCallStatus.WAITING)
+        or not _valid_attempt(
+            effect.expected,
+            effect.attempt,
+            effect.retry_safe,
+            effect.decision_id,
+            retired=effect.state in (EffectState.UNRESOLVED, EffectState.RECONCILED),
+        )
         or (
             effect.turn_id is not None
             and effect.operation_id
@@ -80,6 +124,15 @@ def _decode(tx: LockedThread, row: Receipt) -> ToolEffect:
         )
     ):
         raise ValueError("inconsistent tool effect identity")
+    if effect.publication and (
+        effect.retry_safe
+        or effect.state in (EffectState.PREPARING, EffectState.FAILED)
+        or len({i.name for i in effect.publication}) != len(effect.publication)
+    ):
+        raise ValueError("inconsistent publication receipt")
+    if "publication" not in row.data and effect.state == EffectState.INVOKING:
+        # A pre-upgrade worker could be inside an arbitrary sink.
+        effect = replace(effect, retry_safe=False)
     if effect.state == EffectState.RECONCILED:
         if effect.applied is None or effect.evidence is None:
             raise ValueError("missing external verdict")
@@ -280,12 +333,15 @@ async def claim(
     decision_id: str | None = None,
 ) -> ToolEffect | None:
     """A later attempt may take over setup. Invocation needs an explicit retry contract."""
+    if not _valid_attempt(expected, attempt, retry_safe, decision_id):
+        raise ValueError("invalid tool attempt or resolution identity")
     async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
         if not await writable(tx, record, expected):
             return None
         previous = await lookup(tx, record.id)
         if previous and (
-            previous.run_id != record.run_id
+            previous.operation_id != operation_id(record)
+            or previous.run_id != record.run_id
             or previous.expected != expected
             or previous.decision_id != decision_id
             or attempt <= previous.attempt
@@ -308,6 +364,7 @@ async def claim(
             decision_id=decision_id,
             turn_id=record.turn_id,
             prior_invocation=prior_invocation,
+            publication=previous.publication if previous else () if attempt == 1 else None,
         )
         if prior_invocation and (not retry_safe or (previous and not previous.retry_safe)):
             result = ToolResult.fail(
@@ -329,12 +386,47 @@ async def begin(
     async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
         if (
             effect.state != EffectState.PREPARING
-            or await lookup(tx, record.id) != effect
+            or await _current(tx, record, effect) is None
             or not await writable(tx, record, effect.expected)
             or not await offered(tx, record)
         ):
             return None
         return await _store(tx, replace(effect, state=EffectState.INVOKING))
+
+
+async def _current(
+    tx: LockedThread, record: ToolCallRecord, original: ToolEffect
+) -> ToolEffect | None:
+    """Only this invocation can have extended its publication record."""
+    current = await lookup(tx, record.id)
+    if current is None or original.operation_id != operation_id(record):
+        return None
+    if current.publication and original.publication == ():
+        original = replace(original, retry_safe=False, publication=current.publication)
+    return current if current == original else None
+
+
+async def authorize_save(
+    stores: RuntimeStores, record: ToolCallRecord, effect: ToolEffect, intent: SaveIntent
+) -> bool:
+    """Commit before dispatch. A tool's retry contract does not extend to its sink."""
+    if retried_host():
+        return False
+    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+        current = await _current(tx, record, effect)
+        if (
+            not current
+            or current.state != EffectState.INVOKING
+            or current.publication is None
+            or any(item.name == intent.name for item in current.publication)
+            or not await writable(tx, record, current.expected)
+            or not await offered(tx, record)
+        ):
+            return False
+        await _store(
+            tx, replace(current, retry_safe=False, publication=(*current.publication, intent))
+        )
+        return True
 
 
 async def owns_invocation(
@@ -344,7 +436,7 @@ async def owns_invocation(
     async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
         return (
             effect.state == EffectState.INVOKING
-            and await lookup(tx, record.id) == effect
+            and await _current(tx, record, effect) is not None
             and await writable(tx, record, effect.expected)
         )
 
@@ -359,7 +451,8 @@ async def finish(
 ) -> bool:
     """Publish the call result and effect disposition as one decision."""
     async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-        if await lookup(tx, record.id) != effect or not await writable(
+        current = await _current(tx, record, effect)
+        if not current or not await writable(
             tx, record, effect.expected, settling=effect.state == EffectState.INVOKING
         ):
             return False
@@ -370,7 +463,9 @@ async def finish(
         status = ToolCallStatus.COMPLETED if result.is_success() else ToolCallStatus.FAILED
         result.tool_call_id = record.id
         state = EffectState.COMPLETED if result.is_success() else EffectState.FAILED
-        if uncertain or (effect.prior_invocation and not result.is_success()):
+        if uncertain or (
+            (current.prior_invocation or current.publication) and not result.is_success()
+        ):
             state = EffectState.UNRESOLVED
             result.metadata.update(operation_id=effect.operation_id, effect=state.value)
         finish_call = (
@@ -380,5 +475,5 @@ async def finish(
         )
         if not await finish_call(record.id, status, result=result.to_dict()):
             return False
-        await _store(tx, replace(effect, state=state))
+        await _store(tx, replace(current, state=state))
         return True
