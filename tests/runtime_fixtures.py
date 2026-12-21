@@ -103,3 +103,18 @@ async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]
         async with engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
+
+
+def lose_first_turn_heartbeats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model a lost worker while allowing its delayed Python task to reappear."""
+    from temporalio import activity
+
+    deliver = activity.heartbeat
+
+    def heartbeat(*details: object) -> None:
+        info = activity.info()
+        if info.activity_type == "run_turn" and info.attempt == 1:
+            return
+        deliver(*details)
+
+    monkeypatch.setattr(activity, "heartbeat", heartbeat)

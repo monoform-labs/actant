@@ -7,6 +7,7 @@ import inspect
 import json
 import mimetypes
 from dataclasses import replace
+from datetime import UTC, datetime
 from hashlib import sha256
 from collections.abc import Mapping
 from typing import Any, cast
@@ -79,15 +80,16 @@ class ToolActivities:
     @activity.defn(name=ActivityName.ADMIT_TOOL)
     async def admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
         """Check for a concurrent stop even after publishing a prompt."""
-        outcome = await self._admit(payload)
-        async with self.context.stores.thread_transaction(
-            payload.agent_id, payload.thread_id
-        ) as tx:
-            if await tx.receipts.get("closing", payload.run_id) and await worker_owns_run(
-                tx, payload.run_id
-            ):
-                return AdmitOutcome(payload.tool_call_id, AdmitDecision.DENY, cancelled=True)
-        return outcome
+        async with heartbeating():
+            outcome = await self._admit(payload)
+            async with self.context.stores.thread_transaction(
+                payload.agent_id, payload.thread_id
+            ) as tx:
+                if await tx.receipts.get("closing", payload.run_id) and await worker_owns_run(
+                    tx, payload.run_id
+                ):
+                    return AdmitOutcome(payload.tool_call_id, AdmitDecision.DENY, cancelled=True)
+            return outcome
 
     async def _admit(self, payload: AdmitInput) -> AdmitOutcome:
         """Classify one tool as allowed, blocked, or waiting."""
@@ -220,15 +222,15 @@ class ToolActivities:
     @activity.defn(name=ActivityName.EXECUTE_TOOL)
     async def execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
         """Execute and persist one previously admitted tool call."""
-        record = await self._load(payload)
-        if record is None:
-            return ExecuteOutcome(payload.tool_call_id, ExecuteStatus.FAILED)
-        if record.status in tool_groups.TERMINAL:
-            return _outcome_from_record(record)
-        if record.status != ToolCallStatus.RUNNING:
-            return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
-
         async with heartbeating():
+            record = await self._load(payload)
+            if record is None:
+                return ExecuteOutcome(payload.tool_call_id, ExecuteStatus.FAILED)
+            if record.status in tool_groups.TERMINAL:
+                return _outcome_from_record(record)
+            if record.status != ToolCallStatus.RUNNING:
+                return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
+
             permitted = await self._offered(record)
             try:
                 agent, tool, policy = await self._resolve(record, permitted)
@@ -302,31 +304,66 @@ class ToolActivities:
         )
 
     async def _observed(self, record: ToolCallRecord) -> ExecuteOutcome:
-        """A duplicate activity cannot advance the group barrier ahead of the winner."""
+        """A duplicate waits for the winner only within its own activity budget."""
+        outcome = await self._observe_once(record)
+        if outcome is not None:
+            return outcome
+        info = bound_activity()
+        if info is None:
+            return ExecuteOutcome(record.id, ExecuteStatus.PENDING)
+        now = datetime.now(UTC)
+        remaining = min(
+            (
+                (limit - (now - start)).total_seconds()
+                for start, limit in (
+                    (info.started_time, info.start_to_close_timeout),
+                    (info.scheduled_time, info.schedule_to_close_timeout),
+                )
+                if limit is not None
+            ),
+            default=0.0,
+        )
+        # A timeout remains an activity failure. The workflow must not
+        # finalize a group on the strength of the loser's return value.
+        budget = asyncio.timeout(remaining)
+        try:
+            async with budget:
+                while True:
+                    await asyncio.sleep(0.25)
+                    outcome = await self._observe_once(record)
+                    if outcome is not None:
+                        return outcome
+        except TimeoutError:
+            if budget.expired():
+                raise TimeoutError("deadline expired waiting for an active tool attempt") from None
+            raise
+
+    async def _observe_once(self, record: ToolCallRecord) -> ExecuteOutcome | None:
+        """Check the claim and call together. Never poll a retired attempt."""
         stores = self.context.stores
-        while True:
-            current = await stores.tool_calls.get(record.id)
-            if (current.agent_id, current.thread_id, current.run_id) != (
-                record.agent_id,
-                record.thread_id,
-                record.run_id,
-            ):
-                return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
+        failed = ExecuteOutcome(record.id, ExecuteStatus.FAILED)
+        async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+            try:
+                current = await tx.tool_calls.get(record.id)
+            except KeyError:
+                return failed
+            if effects.operation_id(current) != effects.operation_id(
+                record
+            ) or not await worker_owns_run(tx, record.run_id):
+                return failed
             if current.status in tool_groups.TERMINAL:
                 return _outcome_from_record(current)
-            if bound_activity() is None:
-                return ExecuteOutcome(record.id, ExecuteStatus.PENDING)
-            async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-                if (
-                    not await effects.lookup(tx, record.id)
-                    or not await effects.writable(tx, current, record.status)
-                    or not await offered(tx, current)
-                ):
-                    latest = await tx.tool_calls.get(record.id)
-                    if latest.status in tool_groups.TERMINAL:
-                        return _outcome_from_record(latest)
-                    return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
-            await asyncio.sleep(0.25)
+            claim = await effects.lookup(tx, record.id)
+            if (
+                not claim
+                or claim.state not in (effects.EffectState.PREPARING, effects.EffectState.INVOKING)
+                or claim.operation_id != effects.operation_id(record)
+                or claim.expected != record.status
+                or not await effects.writable(tx, record, record.status)
+                or not await offered(tx, current)
+            ):
+                return failed
+        return None
 
     async def _settle(
         self,
@@ -468,6 +505,10 @@ class ToolActivities:
     @activity.defn(name=ActivityName.RESOLVE_TOOL)
     async def resolve_tool(self, payload: ResolveToolInput) -> ExecuteOutcome:
         """Deliver exactly one decision to the waiting call's callback."""
+        async with heartbeating():
+            return await self._deliver_decision(payload)
+
+    async def _deliver_decision(self, payload: ResolveToolInput) -> ExecuteOutcome:
         record = await self._load(payload)
         chosen = payload.resolution
         if record is None or (chosen and chosen.tool_call_id != record.id):

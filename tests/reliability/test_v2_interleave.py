@@ -8,10 +8,12 @@ from actant.runtime import ActivityTimeouts
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.types import CompactionConfig, RunTurnInput, TurnResult
 from worker_fixtures import context, wait, worker
+from runtime_fixtures import lose_first_turn_heartbeats
 from temporalio import activity
 
 
-async def test_answer_must_cover_the_admitted_batch(stores):
+async def test_answer_must_cover_the_admitted_batch(stores, monkeypatch):
+    lose_first_turn_heartbeats(monkeypatch)
     started, larger, stored = asyncio.Event(), asyncio.Event(), asyncio.Event()
     attempts = []
     delivered = []

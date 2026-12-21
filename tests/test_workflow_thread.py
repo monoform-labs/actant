@@ -311,6 +311,7 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities() -> None:
             "core_patch",
             "core_local_activity",
             "core_patch",
+            "core_patch",  # Decision heartbeats and scoped tool groups.
             "core_local_activity",
             "core_local_activity",
         ]

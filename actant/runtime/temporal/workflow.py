@@ -568,6 +568,12 @@ class AgentThreadWorkflow:
         run_id = turn.tool_calls[0].run_id
         group_id = turn.tool_calls[0].group_id
 
+        # A policy hook and a human approval can each execute application code.
+        decision_heartbeat = (
+            timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s)
+            if workflow.patched("actant-decision-heartbeats-v1")
+            else None
+        )
         # 1. Classify all tools in parallel.
         admit_handles = [
             workflow.start_activity_method(
@@ -579,6 +585,7 @@ class AgentThreadWorkflow:
                     tool_call_id=spec.id,
                 ),
                 start_to_close_timeout=_ADMIT_TIMEOUT,
+                heartbeat_timeout=decision_heartbeat,
                 retry_policy=RetryPolicy(maximum_attempts=1),
             )
             for spec in turn.tool_calls
@@ -628,6 +635,7 @@ class AgentThreadWorkflow:
                     asyncio.create_task(
                         self._resolve_tool(
                             payload,
+                            heartbeat_timeout=decision_heartbeat,
                             run_id=run_id,
                             tool_call_id=spec.id,
                         )
@@ -674,6 +682,7 @@ class AgentThreadWorkflow:
         *,
         run_id: str,
         tool_call_id: str,
+        heartbeat_timeout: timedelta | None,
     ) -> ExecuteOutcome:
         """Suspend until one external resolution arrives, then persist it."""
         try:
@@ -702,6 +711,7 @@ class AgentThreadWorkflow:
                 tool_call_id=tool_call_id,
                 resolution=resolution,
             ),
+            heartbeat_timeout=heartbeat_timeout,
             start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
             retry_policy=RetryPolicy(maximum_attempts=1),
         )

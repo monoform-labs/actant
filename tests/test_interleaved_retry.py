@@ -4,7 +4,7 @@ import asyncio
 from dataclasses import replace
 
 import pytest
-from runtime_fixtures import running_runtime, static_agents
+from runtime_fixtures import running_runtime, static_agents, lose_first_turn_heartbeats
 from temporalio import activity
 from temporalio.worker import Replayer
 from test_workflow_thread import _agent
@@ -30,8 +30,9 @@ from actant.runtime.temporal.workflow import AgentThreadWorkflow
 
 @pytest.mark.parametrize("timing", ["prepare", "summary", "summary_error"])
 async def test_refusal_during_compaction_preserves_interleaved_signals(
-    runtime_stores: RuntimeStores, timing: str
+    runtime_stores: RuntimeStores, timing: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    lose_first_turn_heartbeats(monkeypatch)
     blocked, saved, sent = asyncio.Event(), asyncio.Event(), asyncio.Event()
     completions: list[RunCompletion] = []
     outcomes: list[TurnResult] = []

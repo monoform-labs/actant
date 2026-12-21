@@ -33,7 +33,7 @@ from actant.infra.sandbox import Endpoint, RemoteRunner, host
 from actant.infra.sandbox.protocol import CallRequest, Route
 from actant.tools import ToolRegistry, tools
 from actant.tools.calls import ToolCallStatus
-from runtime_fixtures import static_agents
+from runtime_fixtures import lose_first_turn_heartbeats, static_agents
 
 #: Failure detection shortened so a lost attempt is noticed in a second.
 _TIMEOUTS = ActivityTimeouts(tool_s=30, tool_heartbeat_s=1, turn_heartbeat_s=1)
@@ -222,7 +222,10 @@ async def _run(
             await asyncio.wait_for(env.client.get_workflow_handle(workflow_id).result(), 30)
 
 
-async def test_a_model_turn_lost_mid_call_is_asked_again_without_storing_its_input_twice() -> None:
+async def test_a_model_turn_lost_mid_call_is_asked_again_without_storing_its_input_twice(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lose_first_turn_heartbeats(monkeypatch)
     fake = _DiesOnFirstCall([FakeResponse(text="done")])
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([]))
     stores = InMemoryRuntimeStores()
@@ -285,8 +288,10 @@ async def test_a_model_turn_lost_after_its_answer_was_stored_is_not_asked_again(
 @pytest.mark.parametrize("retry_fails", [False, True])
 async def test_timed_out_worker_commits_while_its_retry_is_calling_the_model(
     retry_fails: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Only the retry's result reaches Temporal. It must dispatch the first worker's call."""
+    lose_first_turn_heartbeats(monkeypatch)
     retry_started, original_saved = asyncio.Event(), asyncio.Event()
     effects: list[str] = []
 
