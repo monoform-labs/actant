@@ -1,5 +1,9 @@
 """A late consumer sees both an immutable outcome and any newer work."""
 
+from dataclasses import replace
+
+import pytest
+
 from actant.runtime import admission, stops, thread_snapshot
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.temporal.activities.runs import RunActivities
@@ -80,7 +84,6 @@ async def test_replicas_agree_on_revisions_across_close_and_a_withdrawn_successo
 
 async def test_projection_position_commits_in_the_same_transaction_as_admission(stores):
     from unittest.mock import Mock
-    import pytest
     from actant.runtime import AgentRuntime
 
     runtime = AgentRuntime(client=Mock(), stores=stores)
@@ -102,3 +105,31 @@ async def test_projection_position_commits_in_the_same_transaction_as_admission(
     assert await runtime.observe_thread("a", "t") == admitted
     with pytest.raises(RuntimeError):
         await runtime.observe_locked(tx)
+
+
+@pytest.mark.parametrize(
+    "field", ["position", "scope", "thread_id", "agent_id", "run_id", "owner", "generation"]
+)
+async def test_snapshot_rejects_crossed_completion(stores, field):
+    runs = RunActivities(context(stores))
+    await runs.start_run(StartRunInput("a", "t", "run", 2))
+    await runs.finalize_run(FinalizeRunInput("a", "t", "run", "completed", 1))
+    async with stores.thread_transaction("a", "t") as tx:
+        original = await thread_snapshot(tx)
+        kind = field if field in ("generation", "owner") else "completion"
+        row = await tx.receipts.get(kind, "current" if field == "owner" else "run")
+        assert row
+        if kind != "completion":
+            broken = replace(row, data={**row.data, "number": 2})
+        elif field == "position":
+            broken = replace(row, position=2)
+        elif field == "scope":
+            broken = replace(row, scope="another")
+        else:
+            event = row.data["event"]
+            assert isinstance(event, dict)
+            broken = replace(row, data={**row.data, "event": {**event, field: "other"}})
+        await tx.receipts.put(broken)
+        assert (await thread_snapshot(tx)).completion is None
+        await tx.receipts.put(row)
+        assert await thread_snapshot(tx) == original

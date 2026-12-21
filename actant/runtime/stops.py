@@ -72,9 +72,19 @@ def _decode(tx: LockedThread, row: Receipt) -> CancellationReceipt:
     return stop
 
 
+async def _checked(tx: LockedThread, row: Receipt) -> CancellationReceipt:
+    """A restored stop row cannot supersede its immutable confirmation notice."""
+    stop = _decode(tx, row)
+    if stop.state == CancellationState.CONFIRMED:
+        notice = await tx.receipts.get(CANCELLATION_NOTICE, stop.operation_id)
+        if notice is None or notice.scope != stop.scope or not await _confirms(tx, notice, stop):
+            raise ValueError("inconsistent cancellation confirmation")
+    return stop
+
+
 async def lookup(tx: LockedThread, operation_id: str) -> CancellationReceipt | None:
     row = await tx.receipts.get("stop", operation_id)
-    return _decode(tx, row) if row else None
+    return await _checked(tx, row) if row else None
 
 
 async def save(
@@ -157,7 +167,8 @@ async def notify(
         notice = await tx.receipts.get(CANCELLATION_NOTICE, target.key)
         if notice is None or notice.scope != scope:
             return False
-        stop = await lookup(tx, target.key)
+        row = await tx.receipts.get("stop", target.key)
+        stop = _decode(tx, row) if row else None
         if stop is None or stop.state != CancellationState.CONFIRMED or stop.scope != scope:
             raise ValueError("missing confirmation for a cancellation notice")
         if not await _confirms(tx, notice, stop):
@@ -354,7 +365,7 @@ class Delivery:
         row = await tx.receipts.get("stop", self.target.operation_id)
         if row is None:
             raise KeyError(self.target.operation_id)
-        current = _decode(tx, row)
+        current = await _checked(tx, row)
         if row.data.get("inflight") != self.token or self.target != current:
             return current, None
         return current, row
@@ -414,7 +425,7 @@ async def claim(
     row = await tx.receipts.get("stop", operation_id)
     if row is None or row.scope != scope:
         raise KeyError(operation_id)
-    stop = _decode(tx, row)
+    stop = await _checked(tx, row)
     if stop.terminal or (due_by is not None and (row.ready_at is None or row.ready_at > due_by)):
         return stop, None
     if stop.unresolved_calls and stop.cleanup_complete and stop.descendants_complete:
