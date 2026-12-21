@@ -13,12 +13,13 @@ from sqlalchemy import Text, ColumnElement, and_, func, literal, or_, select, tu
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import joinedload, selectinload
 
 from actant.infra.sessions import store_session
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
 from actant.llm.messages import Message
+from actant.runtime.summary_input import SummaryInput, select_rows
 from actant.runtime.compaction import compaction_of
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread
@@ -246,12 +247,18 @@ async def _visible_context(
     thread = and_(m.agent_id == agent_id, m.thread_id == thread_id)
     if not compact:
         return and_(thread, m.kind == "message")
-    latest = await session.scalar(
-        select(m)
-        .options(selectinload(m.parts))
-        .where(thread, m.kind == "compaction")
-        .order_by(m.position.desc().nulls_last(), m.created_at.desc(), m.message_id.desc())
-        .limit(1)
+    latest = (
+        (
+            await session.execute(
+                select(m)
+                .options(joinedload(m.parts))
+                .where(thread, m.kind == "compaction")
+                .order_by(m.position.desc().nulls_last(), m.created_at.desc(), m.message_id.desc())
+                .limit(1)
+            )
+        )
+        .unique()
+        .scalar_one_or_none()
     )
     if latest is None:
         return thread
@@ -456,6 +463,42 @@ class SQLAlchemyMessageStore(ProjectionStore):
                 .order_by(*message_order())
             )
             return [message_from_header(row) for row in rows]
+
+    async def summary_input(
+        self, agent_id: str, thread_id: str, through: str, tags: Sequence[str]
+    ) -> SummaryInput | None:
+        m = ActantMessageModel
+        thread = and_(m.agent_id == agent_id, m.thread_id == thread_id)
+        async with self._session() as session:
+            visible = await _visible_context(session, agent_id, thread_id, compact=True)
+            query = (
+                select(m.message_id, m.kind, m.tag, visible)
+                .where(thread)
+                .order_by(*message_order())
+            )
+            if not tags:
+                # A legacy boundary can precede the latest marker.
+                query = query.where(or_(visible, m.message_id == through))
+            headers = await session.execute(query)
+            selection = select_rows(
+                ((key, kind, tag, bool(shown)) for key, kind, tag, shown in headers), through, tags
+            )
+            if selection is None:
+                return None
+            # Fetch in bounded chunks, then restore the order from this one header snapshot.
+            found: dict[str, Message] = {}
+            size = 500 if session.get_bind().dialect.name == "sqlite" else 5000
+            for start in range(0, len(selection.kept), size):
+                keys = selection.kept[start : start + size]
+                messages = await session.scalars(
+                    select(m)
+                    .options(selectinload(m.parts))
+                    .where(thread, m.message_id.in_(keys), m.kind == "message")
+                )
+                found.update((row.message_id, message_from_header(row)) for row in messages)
+            if len(found) != len(selection.kept):
+                return None
+            return SummaryInput(selection, [found[key] for key in selection.kept])
 
     async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
         async with self._session() as session:

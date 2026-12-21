@@ -5,6 +5,7 @@ from dataclasses import asdict
 from pydantic import TypeAdapter
 from temporalio.exceptions import ApplicationError
 
+from actant.runtime.summary_input import revision
 from actant.runtime.compaction import ModelView, pending_start
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
@@ -26,7 +27,7 @@ def job_id(payload: CompactContextInput) -> str:
 
 
 def source_revision(view: ModelView, end: int) -> str:
-    return fingerprint([view.compaction_id, view.ids[:end]])
+    return revision(view.compaction_id, view.ids[:end])
 
 
 async def select(

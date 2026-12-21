@@ -23,6 +23,7 @@ from itertools import count
 from actant.infra.blocks import BLOCKS, Block, CompactionBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message
+from actant.runtime.summary_input import SummaryInput, from_messages
 from actant.runtime.compaction import compaction_of
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved
@@ -441,6 +442,20 @@ class InMemoryMessageStore(_Writer):
         block = compaction_of(rows[start])
         kept = block.kept if block is not None else []
         return [m for i, m in enumerate(rows) if i >= start or m.id in kept]
+
+    async def summary_input(
+        self, agent_id: str, thread_id: str, through: str, tags: Sequence[str]
+    ) -> SummaryInput | None:
+        self._check()
+        result = from_messages(
+            self._messages.get((agent_id, thread_id), []),
+            self._model_rows(agent_id, thread_id),
+            through,
+            tags,
+        )
+        if result is None:
+            return None
+        return SummaryInput(result.selection, deepcopy(result.messages))
 
     async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
         self._check()

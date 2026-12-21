@@ -17,9 +17,9 @@ from actant.runtime.compaction import (
     build_view,
     compaction_request,
     count_images,
-    kept_ids,
     measure_request,
 )
+import actant.runtime.summary_input as summary_input
 import actant.runtime.temporal.activities.background as background
 from actant.runtime.interfaces.stores import LockedThread
 import actant.runtime.temporal.activities.summary_jobs as summary_jobs
@@ -268,42 +268,30 @@ class SummaryWriter:
             async with self.context.stores.thread_transaction(agent_id, thread_id) as tx:
                 if not await background.issued(tx, run_id, summary, config):
                     return None
-        rows = await self.context.stores.messages.list_for_model(agent_id, thread_id)
-        latest = next((m.id for m in reversed(rows) if m.kind == "compaction"), None)
-        if latest != summary.base:
+        source = await summary_input.load(
+            self.context.stores.messages, agent_id, thread_id, summary.through, config.keep
+        )
+        if source is None:
+            return None
+        selected = source.selection
+        if selected.base != summary.base:
             logger.info(
                 "actant.compaction.stale agent=%s thread=%s base=%s latest=%s",
                 agent_id,
                 thread_id,
                 summary.base,
-                latest,
+                selected.base,
             )
             return None
-        if summary.trigger.source_revision is not None:
-            source = build_view(rows)
-            if (
-                summary.through not in source.ids
-                or summary_jobs.source_revision(source, source.ids.index(summary.through) + 1)
-                != summary.trigger.source_revision
-            ):
-                return None
-        # The one full-history read: the latest message of each kept tag may be
-        # older than any compaction since.
-        history = await self.context.stores.messages.list_for_thread(agent_id, thread_id)
-        ids = [m.id for m in history]
-        if summary.through not in ids:
+        if (
+            summary.trigger.source_revision is not None
+            and selected.source_revision != summary.trigger.source_revision
+        ):
             return None
-        before = ids.index(summary.through) + 1
-        visible = {m.id for m in rows if m.kind == "message"}
-        chosen = {
-            *kept_ids(history, before, config.keep),
-            *(i for i in ids[before:] if i in visible),
-        }
-        kept = sorted(chosen, key=ids.index)
         trigger = summary.trigger
         block = CompactionBlock(
             summary=summary.summary,
-            kept=[i for i in kept if i is not None],
+            kept=selected.kept,
             reason=trigger.reason,
             tokens_before=trigger.tokens,
             images_before=trigger.images,
@@ -311,7 +299,7 @@ class SummaryWriter:
             images_after=0,
         )
         row = Message(role="user", content=[block], kind="compaction")
-        fresh = build_view([*(m for m in history if m.id in chosen), row])
+        fresh = build_view([*source.messages, row])
         prepared = await model_requests.prepare(
             self.context, fresh.messages, agent_id, thread_id, run_id, turn_id or ""
         )
@@ -342,13 +330,15 @@ class SummaryWriter:
             # Asset preparation runs outside the lock. Never publish a kept
             # list that would hide newer messages or overwrite another summary.
             current = await tx.messages.context_ids(agent_id, thread_id, compact=True)
-            if current != [m.id for m in rows]:
+            if current != selected.visible:
                 return None
             # A tagged asset hidden by the previous summary can disappear
             # without changing the current model view.
-            if config.keep and await tx.messages.context_ids(
-                agent_id, thread_id, compact=False
-            ) != [m.id for m in history if m.kind == "message"]:
+            if (
+                config.keep
+                and await tx.messages.context_ids(agent_id, thread_id, compact=False)
+                != selected.history
+            ):
                 return None
             record = await tx.messages.append_compaction(agent_id, thread_id, block)
             result = CompactionOutcome(record.id, block.tokens_after, block.images_after)
