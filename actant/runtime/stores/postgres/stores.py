@@ -9,7 +9,7 @@ from dataclasses import replace
 from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import Text, ColumnElement, and_, case, func, literal, or_, select, tuple_, update
+from sqlalchemy import Text, ColumnElement, and_, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB, insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -31,6 +31,11 @@ from actant.runtime.stores.postgres.bound import (
     lock_path,
 )
 from actant.runtime.session import message_to_parts, tool_result_content, tool_result_payload
+from actant.runtime.stores.postgres.message_writes import (
+    after_history,
+    next_position,
+    append_results,
+)
 from actant.runtime.stores.postgres.receipts import update_batch
 from actant.runtime.stores.postgres.group import Group, message_order, read_receipt, run_order
 from actant.runtime.stores.postgres.conversion import (
@@ -40,7 +45,7 @@ from actant.runtime.stores.postgres.conversion import (
     set_thread_access,
     thread_from_row,
     tool_call_from_row,
-    tool_result_part_row,
+    tool_result_values,
 )
 from actant.runtime.stores.postgres.models import (
     ActantMessageModel,
@@ -147,7 +152,7 @@ class SQLAlchemyRunStore(ProjectionStore):
                 insert(ActantRunModel)
                 .values(
                     # Positions order retained rows. Generations remain the durable owner.
-                    position=_after_history(ActantRunModel, agent_id, thread_id),
+                    position=after_history(ActantRunModel, agent_id, thread_id),
                     # PostgreSQL now() predates a wait for the owner lock.
                     created_at=datetime.now(UTC)
                     if session.get_bind().dialect.name == "sqlite"
@@ -232,42 +237,6 @@ class SQLAlchemyRunStore(ProjectionStore):
             model.status = status.value
             model.stop_reason = stop_reason
             model.updated_at = datetime.now(UTC)
-
-
-def _after_history(
-    model: type[ActantMessageModel] | type[ActantRunModel], agent_id: str, thread_id: str
-):
-    """The owner lock serializes this read with every append."""
-    return (
-        select(func.coalesce(func.max(model.position), 0) + 1)
-        .where(model.agent_id == agent_id, model.thread_id == thread_id)
-        .scalar_subquery()
-    )
-
-
-async def _next_position(session: AsyncSession, agent_id: str, thread_id: str) -> int:
-    """Advance the transcript cursor with its append, even after history retention."""
-    model = ActantReceiptModel
-    create = insert(model).values(
-        agent_id=agent_id,
-        thread_id=thread_id,
-        kind="sequence",
-        key="messages",
-        position=_after_history(ActantMessageModel, agent_id, thread_id),
-        state="",
-        data={},
-        scope="",
-    )
-    statement = create.on_conflict_do_update(
-        index_elements=["agent_id", "thread_id", "kind", "key"],
-        set_={
-            "position": case(
-                (model.position < create.excluded.position, create.excluded.position),
-                else_=model.position + 1,
-            )
-        },
-    )
-    return (await session.execute(statement.returning(model.position))).scalar_one()
 
 
 async def _visible_context(
@@ -385,11 +354,15 @@ class SQLAlchemyMessageStore(ProjectionStore):
                     thread_id=thread_id,
                     turn_id=turn_id,
                     role="tool",
-                    position=await _next_position(session, agent_id, thread_id),
+                    position=await next_position(session, agent_id, thread_id),
                     tag=f"tool:{name}",
                 )
             )
-            session.add(tool_result_part_row(message_id, tool_call_id, name, result))
+            session.add(
+                ActantMessagePartModel(
+                    **tool_result_values(message_id, tool_call_id, name, result)
+                )
+            )
             message = Message(
                 role="tool",
                 id=message_id,
@@ -399,6 +372,20 @@ class SQLAlchemyMessageStore(ProjectionStore):
                 name=name,
             )
         return MessageRecord(message_id, agent_id, thread_id, message)
+
+    async def append_tool_results(
+        self,
+        agent_id: str,
+        thread_id: str,
+        turn_id: str,
+        results: Sequence[tuple[str, str, object]],
+    ) -> None:
+        snapshot = [
+            (key, name, deepcopy(tool_result_payload(result))) for key, name, result in results
+        ]
+        async with self._session(write=True) as session:
+            await self._lock_thread(session, agent_id, thread_id)
+            await append_results(session, agent_id, thread_id, turn_id, snapshot)
 
     async def referenced_calls(
         self, agent_id: str, thread_id: str, candidates: set[str]
@@ -502,7 +489,7 @@ class SQLAlchemyMessageStore(ProjectionStore):
                     thread_id=thread_id,
                     turn_id=turn_id,
                     role=message.role,
-                    position=await _next_position(session, agent_id, thread_id),
+                    position=await next_position(session, agent_id, thread_id),
                     input_tokens=message.input_tokens,
                     output_tokens=message.output_tokens,
                     cache_read_tokens=message.cache_read_tokens,
@@ -644,6 +631,24 @@ class SQLAlchemyToolCallStore(ProjectionStore):
                     .order_by(ActantToolCallModel.tool_call_id)
                 )
             ).all()
+            return [tool_call_from_row(row) for row in rows]
+
+    async def get_for_publication(
+        self, agent_id: str, thread_id: str, run_id: str, turn_id: str, group_id: str
+    ) -> list[ToolCallRecord]:
+        async with self._session() as session:
+            call = ActantToolCallModel
+            rows = await session.scalars(
+                select(call)
+                .where(
+                    call.agent_id == agent_id,
+                    call.thread_id == thread_id,
+                    call.run_id == run_id,
+                    call.turn_id == turn_id,
+                    call.group_id == group_id,
+                )
+                .execution_options(populate_existing=True)
+            )
             return [tool_call_from_row(row) for row in rows]
 
     async def get_by_run(self, run_id: str) -> list[ToolCallRecord]:

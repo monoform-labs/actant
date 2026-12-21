@@ -11,7 +11,14 @@ from worker_fixtures import context
 from actant import tool
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
-from actant.runtime.temporal.types import AdmitInput, ExecuteInput, RunTurnInput, StartRunInput
+from actant.runtime.temporal.types import (
+    AdmitInput,
+    ExecuteInput,
+    RunTurnInput,
+    StartRunInput,
+    ToolGroupInput,
+    ThreadInput,
+)
 
 
 async def test_tool_group_work():
@@ -45,3 +52,19 @@ async def test_tool_group_work():
                 assert result.status == "completed"
         assert invoked == list(reversed(range(size)))
         assert 0 < work.statements <= 2400
+
+        group = ToolGroupInput.for_turn(ThreadInput("a", "t"), turn)
+        with measure(stores) as publish:
+            await acts.tools.finalize_tool_group(group)
+        with measure(stores) as replay:
+            await acts.tools.finalize_tool_group(group)
+        with measure(stores) as retry:
+            assert await acts.runs.run_turn(payload) == turn
+        assert 0 < publish.statements <= 20
+        assert 0 < replay.statements <= 12
+        assert 0 < retry.statements <= 7
+        assert len(model.calls) == 1 and len(invoked) == size
+        rows = await stores.messages.list_for_turn("a", "t", "turn")
+        assert [(m.tool_call_id, m.name) for m in rows if m.role == "tool"] == [
+            (key, "place") for key in sorted(ids)
+        ]

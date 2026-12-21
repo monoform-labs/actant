@@ -138,11 +138,11 @@ def message_part_from_row(row: ActantMessagePartModel) -> MessagePart:
     )
 
 
-def tool_result_part_row(
-    message_id: str, tool_call_id: str, name: str, result: dict[str, object]
-) -> ActantMessagePartModel:
+def tool_result_values(
+    message_id: str, tool_call_id: str, name: str, result: object
+) -> dict[str, object]:
     """Build a tool-result part row from a tool's provider-neutral result."""
-    return ActantMessagePartModel(
+    return dict(
         message_id=message_id,
         part_index=0,
         kind=PartKind.TOOL_RESULT.value,
