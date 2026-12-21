@@ -8,12 +8,12 @@ from enum import StrEnum
 
 from pydantic import TypeAdapter
 
-from actant.runtime import admission
+import actant.runtime.admission as admission
 from actant.runtime.admission import SubmissionState
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.notifications import read_completion
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.generations as generations
 from actant.runtime.types.threads import ThreadStatus
 
 
