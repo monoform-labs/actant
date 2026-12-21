@@ -22,7 +22,7 @@ from actant.runtime.stores.postgres.models import (
     ActantRunModel,
     ActantThreadModel,
 )
-from actant.runtime.types.threads import AgentThread
+from actant.runtime.types.threads import AgentThread, AgentRun
 
 if TYPE_CHECKING:
     from actant.runtime.views import History, Record
@@ -90,6 +90,24 @@ class Group:
                 for row in rows:
                     found[row.agent_id, row.thread_id, row.kind, row.key] = read_receipt(row)
         return found
+
+    async def thread_run(self, key: Identity, run_id: str) -> tuple[AgentThread, AgentRun | None]:
+        self._check([key])
+        async with self._view.use() as session:
+            t, r = ActantThreadModel, ActantRunModel
+            result = await session.execute(
+                select(t, r)
+                .outerjoin(
+                    r,
+                    (r.agent_id == t.agent_id)
+                    & (r.thread_id == t.thread_id)
+                    & (r.run_id == run_id),
+                )
+                .where(t.agent_id == key[0], t.thread_id == key[1])
+                .execution_options(populate_existing=True)
+            )
+            actor, run = result.one()
+            return thread_from_row(actor), run_from_row(run) if run is not None else None
 
     async def histories(self, keys: Sequence[Identity]) -> dict[Identity, History]:
         self._check(keys)

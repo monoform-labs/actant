@@ -11,6 +11,7 @@ from actant import tool
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.types import AdmitInput, RunTurnInput, StartRunInput
+from actant.tools.admission import ToolDecision, ToolWaitRequest
 from actant.tools.calls import ToolCallStatus
 
 
@@ -93,3 +94,33 @@ async def test_approval_proof_commits_with_status_and_prompt(stores, monkeypatch
     assert original.status == "requested" and original.prompt is None
     async with stores.thread_transaction("a", "t") as tx:
         assert not await tx.receipts.get("tool_admission", "call")
+
+
+@pytest.mark.parametrize("choice", ["wait", "allow", "deny"])
+async def test_lost_turn_cannot_save_a_decision_after_admission_callback(stores, choice):
+    called = []
+
+    async def decide(args):
+        async with stores.thread_transaction("a", "t") as tx:
+            head = await tx.receipts.get("turn_head", "r")
+            assert head
+            await tx.receipts.put(replace(head, data={"turn_id": "next"}, position=2))
+        called.append(True)
+        if choice == "deny":
+            return ToolDecision.deny("old request")
+        if choice == "wait":
+            return ToolDecision.await_human(ToolWaitRequest("approval", "Proceed?"))
+        return ToolDecision.execute()
+
+    @tool(admission=decide)
+    async def place() -> str:
+        """Perform one operation."""
+        return "ok"
+
+    _, tools = await requested(stores, place)
+    outcome = await tools.admit_tool(AdmitInput("a", "t", "r", "call"))
+    assert called == [True]
+    assert outcome.decision == "deny"
+    assert (await stores.tool_calls.get("call")).status == ToolCallStatus.REQUESTED
+    async with stores.thread_transaction("a", "t") as tx:
+        assert await tx.receipts.get("tool_admission", "call") is None

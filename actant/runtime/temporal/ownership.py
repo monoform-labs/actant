@@ -97,6 +97,16 @@ async def worker_owns_run(
     """Check the immutable start and the current owner alongside the caller's projection."""
     owner = await current(tx)
     original = await generation(tx, run_id)
+    return worker_matches(run_id, owner, original, sandbox_for=sandbox_for)
+
+
+def worker_matches(
+    run_id: str,
+    owner: Generation | None,
+    original: Generation | None,
+    *,
+    sandbox_for: AgentThread | None = None,
+) -> bool:
     if owner is None:
         # A pre-generation workflow has only the active projection to check.
         return original is None

@@ -140,8 +140,14 @@ async def _admission(
 
 async def offered(tx: LockedThread, record: ToolCallRecord) -> Grant | None:
     """A resolver reload cannot retroactively grant a tool the model never saw."""
+    return await offered_for_head(tx, record, await tx.receipts.get("turn_head", record.run_id))
+
+
+async def offered_for_head(
+    tx: LockedThread, record: ToolCallRecord, head: Receipt | None
+) -> Grant | None:
+    """The caller has read this head under the same thread lock."""
     row = await tx.receipts.get("turn", record.turn_id)
-    head = await tx.receipts.get("turn_head", record.run_id)
     grant = await _admission(tx, record, row)
     if not grant:
         return None

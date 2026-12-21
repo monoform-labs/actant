@@ -14,10 +14,9 @@ from actant.runtime.evidence import require_reference
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.binding import retried_host
-from actant.runtime.temporal.generations import generation, latest_run_id
-from actant.runtime.temporal.ownership import worker_owns_run
-from actant.runtime.tool_grants import offered
-from actant.runtime.types.threads import RunStatus, ThreadStatus
+from actant.runtime.temporal.generations import generation
+from actant.runtime.tool_access import observe
+from actant.runtime.tool_grants import Grant, offered
 from actant.tools.base import ToolResult
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -298,28 +297,8 @@ async def writable(
     tx: LockedThread, record: ToolCallRecord, expected: ToolCallStatus, *, settling: bool = False
 ) -> bool:
     """A selected stop blocks new work while an invocation can still attest its result."""
-    if (record.agent_id, record.thread_id) != (tx.agent_id, tx.thread_id):
-        return False
-    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
-    if (
-        thread.status != ThreadStatus.ACTIVE
-        or thread.active_run_id != record.run_id
-        or await latest_run_id(tx, thread) != record.run_id
-        or not await worker_owns_run(tx, record.run_id, sandbox_for=None if settling else thread)
-        or (not settling and await tx.receipts.get("closing", record.run_id) is not None)
-    ):
-        return False
-    try:
-        run = await tx.runs.get(record.run_id)
-        current = await tx.tool_calls.get(record.id)
-    except KeyError:
-        return False
-    return (
-        run.status == RunStatus.ACTIVE
-        and (run.agent_id, run.thread_id) == (tx.agent_id, tx.thread_id)
-        and current.status == expected
-        and current == record
-    )
+    seen = await observe(tx, record.run_id, record.id, settling=settling)
+    return seen is not None and seen.matches(record, expected)
 
 
 async def claim(
@@ -380,15 +359,22 @@ async def claim(
 
 
 async def begin(
-    stores: RuntimeStores, record: ToolCallRecord, effect: ToolEffect
+    stores: RuntimeStores,
+    record: ToolCallRecord,
+    effect: ToolEffect,
+    *,
+    expected_grant: Grant | None = None,
 ) -> ToolEffect | None:
     """The final authorization after resolver, sandbox and builder awaits."""
     async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-        if (
-            effect.state != EffectState.PREPARING
-            or await _current(tx, record, effect) is None
-            or not await writable(tx, record, effect.expected)
-            or not await offered(tx, record)
+        if effect.state != EffectState.PREPARING or await _current(tx, record, effect) is None:
+            return None
+        seen = await observe(tx, record.run_id, record.id)
+        if not seen or not seen.matches(record, effect.expected):
+            return None
+        current_grant = await seen.grant(tx)
+        if current_grant is None or (
+            expected_grant is not None and expected_grant != current_grant
         ):
             return None
         return await _store(tx, replace(effect, state=EffectState.INVOKING))

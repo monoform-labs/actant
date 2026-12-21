@@ -16,6 +16,7 @@ from temporalio import activity
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
+import actant.runtime.tool_access as tool_access
 import actant.runtime.temporal.activities.deliverables as deliverables
 import actant.runtime.temporal.activities.tool_groups as tool_groups
 from actant.infra.json_values import fingerprint
@@ -23,7 +24,6 @@ from actant.runtime.temporal.activities.context import ActivityContext, Prepared
 from actant.runtime.tool_grants import (
     Grant,
     contract,
-    offered,
     remember_admission,
     workspace_configuration,
 )
@@ -76,18 +76,22 @@ class ToolActivities:
 
     async def _load(
         self, payload: AdmitInput | ExecuteInput | ResolveToolInput
-    ) -> ToolCallRecord | None:
-        """Check ownership before returning even a saved decision to a worker."""
+    ) -> tuple[ToolCallRecord | None, Grant | None]:
+        """Observe the call and its winning offer together. Never keep this view across a callback."""
         async with self.context.stores.thread_transaction(
             payload.agent_id, payload.thread_id
         ) as tx:
-            if not await worker_owns_run(tx, payload.run_id):
-                return None
-            try:
-                record = await tx.tool_calls.get(payload.tool_call_id)
-            except KeyError:
-                return None
-            return record if _owns_call(payload, record) else None
+            seen = await tool_access.observe(tx, payload.run_id, payload.tool_call_id)
+            if not seen:
+                return None, None
+            record = seen.record
+            if not seen.writable or record.status in tool_groups.TERMINAL:
+                return record, None
+            if isinstance(payload, ExecuteInput) and record.status != ToolCallStatus.RUNNING:
+                return record, None
+            if isinstance(payload, ResolveToolInput) and record.status != ToolCallStatus.WAITING:
+                return record, None
+            return record, await seen.grant(tx)
 
     @activity.defn(name=ActivityName.ADMIT_TOOL)
     async def admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
@@ -106,18 +110,17 @@ class ToolActivities:
     async def _admit(self, payload: AdmitInput) -> AdmitOutcome:
         """Classify one tool as allowed, blocked, or waiting."""
         stores = self.context.stores
-        record = await self._load(payload)
+        record, permitted = await self._load(payload)
         if record is None:
             return AdmitOutcome(payload.tool_call_id, AdmitDecision.DENY)
         if record.status != ToolCallStatus.REQUESTED:
-            if record.status not in tool_groups.TERMINAL and not await self._offered(record):
+            if record.status not in tool_groups.TERMINAL and not permitted:
                 return AdmitOutcome(record.id, AdmitDecision.DENY)
             return _admission_from_record(record)
-        permitted = await self._offered(record)
         grant = None
         try:
             agent, tool, policy = await self._resolve(record, permitted)
-            outcome, grant = await self._classify(payload, record, agent, tool, policy)
+            outcome, grant = await self._classify(payload, record, agent, tool, policy, permitted)
             self._check_policy(agent, tool, policy)
         except _Refusal as error:
             outcome = AdmitOutcome(record.id, AdmitDecision.DENY, str(error))
@@ -137,11 +140,15 @@ class ToolActivities:
             status = ToolCallStatus.RUNNING
 
         async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-            if not await effects.writable(tx, record, ToolCallStatus.REQUESTED):
-                current = await tx.tool_calls.get(record.id)
-                if not _owns_call(payload, current):
+            seen = await tool_access.observe(tx, payload.run_id, payload.tool_call_id)
+            if seen is None:
+                return AdmitOutcome(record.id, AdmitDecision.DENY)
+            if not seen.matches(record, ToolCallStatus.REQUESTED):
+                if seen.record.status not in tool_groups.TERMINAL and not await seen.grant(tx):
                     return AdmitOutcome(record.id, AdmitDecision.DENY)
-                return _admission_from_record(current)
+                return _admission_from_record(seen.record)
+            if await seen.grant(tx) != permitted:
+                return AdmitOutcome(record.id, AdmitDecision.DENY)
             if not await tx.tool_calls.update_status(
                 record.id,
                 status,
@@ -154,7 +161,7 @@ class ToolActivities:
                 if grant is None:
                     raise ValueError("tool admission missing its grant")
                 await remember_admission(tx, record.id, grant)
-            thread = await tx.threads.get(record.agent_id, record.thread_id)
+            thread = seen.thread
 
         events = self.context.events(
             thread, run_id=record.run_id, turn_id=record.turn_id, turn_index=record.turn_index
@@ -166,12 +173,6 @@ class ToolActivities:
                 record.id, prompt, record.turn_id, wait_request=outcome.wait_request
             )
         return outcome
-
-    async def _offered(self, record: ToolCallRecord) -> Grant | None:
-        async with self.context.stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-            if not await effects.writable(tx, record, record.status):
-                return None
-            return await offered(tx, record)
 
     @staticmethod
     def _check_policy(agent: AgentDefinition, tool: Tool, expected: str | None) -> str:
@@ -205,9 +206,10 @@ class ToolActivities:
         agent: AgentDefinition,
         tool: Tool,
         policy: str,
+        permitted: Grant | None,
     ) -> tuple[AdmitOutcome, Grant | None]:
         try:
-            ctx = await self._call_context(agent, tool, record)
+            ctx = await self._call_context(agent, tool, record, grant=permitted)
             if ctx is None:
                 return AdmitOutcome(record.id, AdmitDecision.DENY), None
             invocation = await tool.build(record.args, ctx)
@@ -240,7 +242,7 @@ class ToolActivities:
             turn_index=record.turn_index,
         )
         await ctx.check_workspace(self.context)
-        if await self._preparing(record) is None:
+        if await self._preparing(record, permitted) is None:
             return AdmitOutcome(record.id, AdmitDecision.DENY), None
         decision = ToolDecision.checked(await _tool_decision(tool, record, invocation, context))
         if (
@@ -271,7 +273,7 @@ class ToolActivities:
     async def execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
         """Execute and persist one previously admitted tool call."""
         async with heartbeating():
-            record = await self._load(payload)
+            record, permitted = await self._load(payload)
             if record is None:
                 return ExecuteOutcome(payload.tool_call_id, ExecuteStatus.FAILED)
             if record.status in tool_groups.TERMINAL:
@@ -279,7 +281,6 @@ class ToolActivities:
             if record.status != ToolCallStatus.RUNNING:
                 return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
 
-            permitted = await self._offered(record)
             try:
                 agent, tool, policy = await self._resolve(record, permitted)
             except Exception as exc:  # noqa: BLE001 -- application resolver
@@ -333,7 +334,7 @@ class ToolActivities:
                     ),
                 )
 
-            invoking = await self._begin(agent, tool, policy, record, setup, ctx)
+            invoking = await self._begin(agent, tool, policy, record, setup, ctx, permitted)
             if isinstance(invoking, ExecuteOutcome):
                 return invoking
             try:
@@ -355,6 +356,7 @@ class ToolActivities:
         record: ToolCallRecord,
         setup: effects.ToolEffect,
         ctx: PreparedCall | None,
+        permitted: Grant | None,
     ) -> effects.ToolEffect | ExecuteOutcome:
         """Return directly to the invocation with no await after the last policy check."""
         try:
@@ -364,7 +366,11 @@ class ToolActivities:
             return await self._settle(
                 record, setup, ToolResult.fail("Workspace unavailable after setup")
             )
-        invoking = await effects.begin(self.context.stores, record, setup)
+        if not permitted:
+            return await self._observed(record)
+        invoking = await effects.begin(
+            self.context.stores, record, setup, expected_grant=permitted
+        )
         if not invoking:
             return await self._observed(record)
         try:
@@ -434,24 +440,19 @@ class ToolActivities:
         stores = self.context.stores
         failed = ExecuteOutcome(record.id, ExecuteStatus.FAILED)
         async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-            try:
-                current = await tx.tool_calls.get(record.id)
-            except KeyError:
+            seen = await tool_access.observe(tx, record.run_id, record.id)
+            if not seen or effects.operation_id(seen.record) != effects.operation_id(record):
                 return failed
-            if effects.operation_id(current) != effects.operation_id(
-                record
-            ) or not await worker_owns_run(tx, record.run_id):
-                return failed
-            if current.status in tool_groups.TERMINAL:
-                return _outcome_from_record(current)
+            if seen.record.status in tool_groups.TERMINAL:
+                return _outcome_from_record(seen.record)
             claim = await effects.lookup(tx, record.id)
             if (
                 not claim
                 or claim.state not in (effects.EffectState.PREPARING, effects.EffectState.INVOKING)
                 or claim.operation_id != effects.operation_id(record)
                 or claim.expected != record.status
-                or not await effects.writable(tx, record, record.status)
-                or not await offered(tx, current)
+                or not seen.matches(record, record.status)
+                or not await seen.grant(tx)
             ):
                 return failed
         return None
@@ -478,11 +479,17 @@ class ToolActivities:
         return _outcome(record.id, result)
 
     async def _preparing(
-        self, record: ToolCallRecord, token: str | None = None
+        self, record: ToolCallRecord, permitted: Grant | None, token: str | None = None
     ) -> AgentThread | None:
         """Recheck a claim after resolver or sandbox work before calling application code."""
         async with self.context.stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-            if not await effects.writable(tx, record, record.status):
+            seen = await tool_access.observe(tx, record.run_id, record.id)
+            if (
+                not seen
+                or not seen.matches(record, record.status)
+                or permitted is None
+                or await seen.grant(tx) != permitted
+            ):
                 return None
             if token is not None:
                 effect = await effects.lookup(tx, record.id)
@@ -492,7 +499,7 @@ class ToolActivities:
                     or effect.state != effects.EffectState.PREPARING
                 ):
                     return None
-            return await tx.threads.get(record.agent_id, record.thread_id)
+            return seen.thread
 
     async def _call_context(
         self,
@@ -506,7 +513,7 @@ class ToolActivities:
     ) -> PreparedCall | None:
         """What the tool is being built for. The sandbox is opened only for tools
         that declared they need it, so a plain tool never waits on one."""
-        thread = await self._preparing(record, invocation_token)
+        thread = await self._preparing(record, grant, invocation_token)
         if thread is None:
             return None
         sandbox = None
@@ -518,7 +525,7 @@ class ToolActivities:
             )
             if expected is not None and (not workspace or workspace.key != expected):
                 raise RuntimeError("admitted workspace changed")
-            thread = await self._preparing(record, invocation_token)
+            thread = await self._preparing(record, grant, invocation_token)
             if thread is None:
                 return None
         return PreparedCall(
@@ -548,7 +555,7 @@ class ToolActivities:
             return await self._deliver_decision(payload)
 
     async def _deliver_decision(self, payload: ResolveToolInput) -> ExecuteOutcome:
-        record = await self._load(payload)
+        record, permitted = await self._load(payload)
         chosen = payload.resolution
         if record is None or (chosen and chosen.tool_call_id != record.id):
             return ExecuteOutcome(payload.tool_call_id, ExecuteStatus.FAILED)
@@ -566,7 +573,6 @@ class ToolActivities:
         except ValueError:
             return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
         # A setup retry must carry the same decision. A timeout cannot replace an approval.
-        permitted = await self._offered(record)
         decision = json.dumps(resolution.to_dict() if resolution else None, sort_keys=True)
         setup = await self._claim(
             record, retry_safe=False, decision_id=sha256(decision.encode()).hexdigest()
@@ -593,7 +599,7 @@ class ToolActivities:
             reason = str(exc) if isinstance(exc, _Refusal) else "on_resolve failed during setup."
             return await self._settle(record, setup, ToolResult.fail(reason))
 
-        invoking = await self._begin(agent, tool, policy, record, setup, ctx)
+        invoking = await self._begin(agent, tool, policy, record, setup, ctx, permitted)
         if isinstance(invoking, ExecuteOutcome):
             return invoking
         try:
@@ -633,16 +639,6 @@ def _admission_from_record(record: ToolCallRecord) -> AdmitOutcome:
         )
     reason = _result_from_record(record).error
     return AdmitOutcome(record.id, AdmitDecision.DENY, reason)
-
-
-def _owns_call(
-    payload: AdmitInput | ExecuteInput | ResolveToolInput, record: ToolCallRecord
-) -> bool:
-    return (payload.agent_id, payload.thread_id, payload.run_id) == (
-        record.agent_id,
-        record.thread_id,
-        record.run_id,
-    )
 
 
 async def _tool_decision(
