@@ -133,3 +133,83 @@ async def test_empty_scan_uses_one_query_and_reports_zero_attempts(caplog):
             assert not await recovery.sweep(stores, "inbox", "q", 8, deliver, timeout=10)
         assert empty.statements == 1
         assert "threads=0 attempted=0 delivered=0 oldest_due_s=0.000" in caplog.text
+
+
+@pytest.mark.parametrize("page,peers", [(8, 1), (32, 4)])
+async def test_background_peers_cannot_displace_the_last_wake_until_the_next_poll(
+    stores, page, peers
+):
+    await seed(stores, "busy", page, 1)
+    for i in range(peers):
+        await seed(stores, f"peer{i}", 1, 50 + i)
+    called = []
+    scanned = asyncio.Event()
+    completed = []
+
+    async def deliver(item, before):
+        called.append((item.agent_id, item.key))
+        # The owner has already dispatched the peer, but the advisory scan
+        # still spends an attempt to discover that.
+        return item.agent_id == "busy"
+
+    async def scan(limit):
+        completed.append(await recovery.sweep(stores, "inbox", "q", limit, deliver, timeout=5))
+        scanned.set()
+        return completed[-1]
+
+    worker = asyncio.create_task(recovery.poll({"inbox": scan}, limit=page))
+    try:
+        await asyncio.wait_for(scanned.wait(), 5)
+    finally:
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
+    assert completed == [page]
+    assert [key for agent, key in called if agent == "busy"] == [
+        f"private-{i:03}" for i in range(page)
+    ]
+    assert len(called) == page + peers
+
+
+async def test_one_shot_scan_still_shares_its_exact_limit_across_both_pages(stores):
+    await seed(stores, "busy", 8, 1)
+    await seed(stores, "peer", 8, 50)
+    called = []
+
+    async def deliver(item, before):
+        called.append(item.agent_id)
+        await asyncio.sleep(0)
+        return True
+
+    async def scan(limit):
+        return await recovery.sweep(stores, "inbox", "q", limit, deliver, timeout=5)
+
+    assert await recovery.once({"inbox": scan}, limit=8) == 8
+    assert len(called) == 8 and set(called) == {"busy", "peer"}
+
+
+async def test_a_blocked_owner_cannot_split_the_peer_page_across_poll_intervals(stores):
+    await seed(stores, "blocked", 8, 1)
+    await seed(stores, "peer", 9, 50)
+    release, progress = asyncio.Event(), asyncio.Event()
+    peers = []
+
+    async def deliver(item, before):
+        if item.agent_id == "blocked":
+            await release.wait()
+            raise TimeoutError("blocked")
+        peers.append(item.key)
+        if len(peers) == 8:
+            progress.set()
+        return True
+
+    task = asyncio.create_task(
+        recovery.sweep(stores, "inbox", "q", recovery.PollPage(8), deliver, timeout=10)
+    )
+    try:
+        await asyncio.wait_for(progress.wait(), 3)
+        assert not task.done()
+    finally:
+        release.set()
+        await task
+    assert task.result() == 8
+    assert peers == [f"private-{n:03}" for n in range(8)]

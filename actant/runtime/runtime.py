@@ -183,7 +183,7 @@ class AgentRuntime:
         """Check due work on this namespace and task queue. Never hold a lock across delivery."""
         return await recovery.once(self._scans(), limit)
 
-    async def _check_owners(self, limit: int) -> int:
+    async def _check_owners(self, limit: recovery.Limit) -> int:
         scope = self._scope
 
         async def check(item: Due, before: float) -> bool:
@@ -195,7 +195,7 @@ class AgentRuntime:
             self.stores, "owner", scope, limit, check, timeout=20, delay=CHECK_INTERVAL
         )
 
-    async def _notify_confirmations(self, limit: int) -> int:
+    async def _notify_confirmations(self, limit: recovery.Limit) -> int:
         handler = self.cancellation_handler
         if handler is None:
             return 0
@@ -211,7 +211,7 @@ class AgentRuntime:
             self.stores, stops.CANCELLATION_NOTICE, scope, limit, confirm, timeout=timeout
         )
 
-    async def _retire_pending(self, limit: int) -> int:
+    async def _retire_pending(self, limit: recovery.Limit) -> int:
         scope = self._scope
 
         async def retire(item: Due, before: float) -> bool:
@@ -228,7 +228,7 @@ class AgentRuntime:
             timeout=self.config.activity_timeouts.tool_s,
         )
 
-    async def _stop_pending(self, limit: int) -> int:
+    async def _stop_pending(self, limit: recovery.Limit) -> int:
         scope = self._scope
 
         async def stop(item: Due, before: float) -> bool:
@@ -241,7 +241,7 @@ class AgentRuntime:
 
         return await recovery.sweep(self.stores, "stop", scope, limit, stop, timeout=20)
 
-    async def _wake_pending(self, limit: int) -> int:
+    async def _wake_pending(self, limit: recovery.Limit) -> int:
         scope = self._scope
 
         async def dispatch(item: Due, before: float) -> bool:
@@ -259,7 +259,7 @@ class AgentRuntime:
             self.stores, "inbox", scope, limit, dispatch, timeout=20, delay=WAKE_RETRY
         )
 
-    async def _notify_pending(self, limit: int) -> int:
+    async def _notify_pending(self, limit: recovery.Limit) -> int:
         if self._context.run_completion_handler is None:
             return 0
         runs = RunActivities(self._context)

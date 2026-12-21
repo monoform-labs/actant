@@ -29,7 +29,9 @@ The SQL reader checks exact locked identities, then fetches each recorded owner'
 
 ## Recovery fairness
 
-Each channel still starts with the oldest due rows in its namespace and queue. If a full page has fewer than four distinct threads and repeats an owner, the built-in stores make one additional indexed query excluding those threads. Both reads share a cutoff. The delivery limit covers both pages together.
+Each channel still starts with the oldest due rows in its namespace and queue. If a full page has fewer than four distinct threads and repeats an owner, the built-in stores make one additional indexed query excluding those threads. Both reads share a cutoff. A manual `reconcile_pending(limit=N)` shares N attempts across both pages per channel.
+
+A background poll reserves up to 32 places for the oldest page and up to 32 for the additional page. The pages use disjoint threads. That bounds a channel to 64 attempts and a thread to 32. A stale wake in another thread cannot push the tail of the original page into the next ten-second interval. There is no extra loop after a full page.
 
 A sweep rotates one item per thread at a time, with at most two deliveries in flight per channel. Ordering within each thread is unchanged. After a callback error, that thread's remaining work waits for a fresh sweep. Leases and invocation evidence are rechecked by the existing delivery paths. Multiple workers may overlap, so recipients still need the durable operation ID.
 
