@@ -14,6 +14,8 @@ concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# These locked installs use prebuilt wheels. Pruned uv caches transferred
+# roughly 39 MiB per job and still downloaded the wheels on every hit.
 jobs:
   python:
     runs-on: ubuntu-26.04
@@ -45,9 +47,7 @@ jobs:
         with:
           version: "0.14.0"
           python-version: "3.11.18"
-          enable-cache: true
-          prune-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
 
       - name: Install
         run: uv sync --locked --python 3.11.18 --extra dev --extra providers
@@ -157,9 +157,6 @@ jobs:
                   raise AssertionError(f"{model} unexpectedly loaded without {extra}")
           PY
 
-  # The demo server is its own uv project, so it needs its own install to be
-  # type-checked against real dependencies. It is checked because it went
-  # stale unnoticed: the library changed under it and nothing failed.
       # Exercise the release handoff on changes to that workflow. This job
       # has read-only contents access and no permission to publish to PyPI.
       - name: Check for a release workflow change
@@ -191,6 +188,9 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The demo server is its own uv project, so it needs its own install to be
+  # type-checked against real dependencies. It is checked because it went
+  # stale unnoticed: the library changed under it and nothing failed.
   demo:
     runs-on: ubuntu-26.04
     timeout-minutes: 10
@@ -211,11 +211,7 @@ jobs:
         with:
           version: "0.14.0"
           python-version: "3.11.18"
-          enable-cache: true
-          prune-cache: true
-          cache-dependency-glob: |
-            pyproject.toml
-            examples/demo/server/uv.lock
+          enable-cache: false
 
       - name: Install
         run: uv sync --locked --python 3.11.18
@@ -267,9 +263,7 @@ jobs:
         with:
           version: "0.14.0"
           python-version: "3.11.18"
-          enable-cache: true
-          prune-cache: true
-          cache-dependency-glob: uv.lock
+          enable-cache: false
 
       - name: Build docs
         run: uv run --locked --group docs mkdocs build --strict
