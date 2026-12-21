@@ -41,8 +41,7 @@ class Selection:
 
 
 async def observe(tx: LockedThread, thread: AgentThread) -> Owner:
-    head = await generations.current(tx)
-    run_id = head.run_id if head else await generations.latest_run_id(tx, thread)
+    run_id, head = await generations.verified_owner(tx, thread)
     return Owner(
         thread.agent_id,
         thread.id,
@@ -59,16 +58,12 @@ async def observe(tx: LockedThread, thread: AgentThread) -> Owner:
 
 async def matches(tx: LockedThread, owner: Owner) -> bool:
     thread = await tx.threads.get(*owner.key)
-    if thread.active_run_id is not None or await observe(tx, thread) != owner:
+    if thread.active_run_id is not None:
         return False
-    if owner.generation is None or owner.run_id is None:
-        return True
-    original = await generations.generation(tx, owner.run_id)
-    return (
-        original is not None
-        and (original.run_id, original.number) == (owner.run_id, owner.generation)
-        and (original.workflow_id, original.execution_id, original.scope) == owner.execution
-    )
+    try:
+        return await observe(tx, thread) == owner
+    except generations.InvalidGeneration:
+        return False
 
 
 def _same_link(before: AgentThread, after: AgentThread) -> bool:
@@ -216,7 +211,10 @@ async def walk(
     """Visit each identity once. Confirm from the leaves up, including naturally idle parents."""
     async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
         thread = await tx.threads.get(target.agent_id, target.thread_id)
-        root = await observe(tx, thread)
+        try:
+            root = await observe(tx, thread)
+        except generations.InvalidGeneration:
+            return False
         if root.status != ThreadStatus.CANCELLED or root.run_id != target.run_id:
             return False
     seen = {root.key}
@@ -234,18 +232,23 @@ async def walk(
         ancestors = _ancestors(parent, previous)
         for snapshot in candidates:
             key = (snapshot.agent_id, snapshot.id)
-            selected = await select_child(
-                stores,
-                root,
-                parent,
-                snapshot,
-                scope=scope,
-                workflow_id=workflow_id(*key),
-                legacy_id=legacy_id(*key) if legacy_id else None,
-                unique_parent=unique,
-                visited=key in seen,
-                ancestors=ancestors,
-            )
+            try:
+                selected = await select_child(
+                    stores,
+                    root,
+                    parent,
+                    snapshot,
+                    scope=scope,
+                    workflow_id=workflow_id(*key),
+                    legacy_id=legacy_id(*key) if legacy_id else None,
+                    unique_parent=unique,
+                    visited=key in seen,
+                    ancestors=ancestors,
+                )
+            except generations.InvalidGeneration:
+                # Roll back this edge, including any withdrawals, then try its siblings.
+                complete[parent] = False
+                continue
             if not selected.complete:
                 complete[parent] = False
             child = selected.owner
