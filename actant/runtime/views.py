@@ -7,9 +7,8 @@ from typing import Protocol, runtime_checkable
 from actant.llm.messages import Message
 from actant.runtime.checkpoints import current_run_id
 from actant.runtime.interfaces.receipts import Receipt
-from actant.runtime.interfaces.stores import LockedThread
+from actant.runtime.interfaces.stores import Identity, LockedThread
 from actant.runtime.snapshot import ThreadSnapshot, snapshot_of, thread_snapshot, uncertain
-from actant.runtime.stores.scope import Identity
 from actant.runtime.temporal import generations
 from actant.runtime.types.threads import AgentRun, AgentThread
 
