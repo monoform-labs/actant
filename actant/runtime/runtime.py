@@ -20,7 +20,7 @@ import actant.runtime.stops as stops
 from actant.runtime.stops import CancellationReceipt
 from actant.runtime.snapshot import ThreadSnapshot, observe
 from actant.runtime.temporal.stop_delivery import deliver
-from actant.runtime.completion import RunCompletionHandler
+from actant.runtime.completion import RunCompletion, RunCompletionHandler
 from actant.runtime.events.publisher import EventSink, EventSource
 from actant.runtime.gate import TurnGate
 from actant.runtime.exceptions import (
@@ -31,6 +31,9 @@ from actant.runtime.exceptions import (
 import actant.runtime.admission as admission
 import actant.runtime.notes as notes
 import actant.runtime.descendants as descendants
+import actant.runtime.delegation as delegation
+import actant.runtime.reports as reports
+from actant.tools.base import CallContext
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 from actant.runtime.admission import MessageReceipt
@@ -378,6 +381,66 @@ class AgentRuntime:
                 sandbox_access=sandbox_access,
             )
         return await self.dispatch_message(receipt)
+
+    async def child_report(
+        self, agent_id: str, thread_id: str, event: RunCompletion
+    ) -> reports.ChildReport:
+        """Return the verified reply to a parent, or the reason it must not be sent."""
+        parent = agent_id, thread_id
+        child = event.agent_id, event.thread_id
+        async with self.stores.thread_transactions([parent, child]) as group:
+            return await reports.inspect(group[parent], group[child], event)
+
+    async def report_child(
+        self, agent_id: str, thread_id: str, event: RunCompletion, content: str, *, tag: str
+    ) -> reports.ReportState:
+        """Record one report. Retry a lost wake through the durable inbox."""
+        parent = agent_id, thread_id
+        child = event.agent_id, event.thread_id
+        async with self.stores.thread_transactions([parent, child]) as group:
+            tx = group[parent]
+            thread = await tx.threads.get(*parent)
+            settings = self._thread_input(*parent, None, thread.sandbox_id, thread.sandbox_access)
+            state, wake = await reports.route(
+                tx,
+                group[child],
+                event,
+                content,
+                tag,
+                settings,
+                scope=self._scope,
+                workflow_id=self._workflow_id(*parent),
+            )
+        if wake:
+            await self.dispatch_message(wake)
+        return state
+
+    async def delegate_message(
+        self,
+        ctx: CallContext,
+        agent_id: str,
+        thread_id: str,
+        content: str | list[Block],
+        *,
+        opening: bool,
+    ) -> MessageReceipt:
+        """Admit one child request from an invoking tool and dispatch after commit."""
+        try:
+            receipt = await delegation.admit(
+                self, ctx, agent_id, thread_id, content, opening=opening
+            )
+            return await self.dispatch_message(receipt)
+        except Exception as exc:
+            # Both commit and dispatch can lose their reply. Return only a matching
+            # durable operation. The worker can redrive an unacknowledged wake.
+            try:
+                saved = await delegation.admit(
+                    self, ctx, agent_id, thread_id, content, opening=opening, recover=True
+                )
+            except Exception:
+                raise exc from None
+            logger.warning("Recovering accepted delegation %s", saved.request_id, exc_info=True)
+            return saved
 
     async def admit_message(
         self,

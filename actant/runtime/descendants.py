@@ -53,15 +53,6 @@ async def matches(tx: LockedThread, owner: Owner) -> bool:
     return thread.active_run_id is None and await observe(tx, thread) == owner
 
 
-def _belongs(link: lineage.Parent, parent: Owner) -> bool:
-    return (
-        link.thread_id == parent.thread_id
-        and link.agent_id == parent.agent_id
-        and link.run_id == parent.run_id
-        and link.generation == parent.generation
-    )
-
-
 def _same_link(before: AgentThread, after: AgentThread) -> bool:
     return (
         before.parent_thread_id == after.parent_thread_id
@@ -71,7 +62,13 @@ def _same_link(before: AgentThread, after: AgentThread) -> bool:
 
 
 async def _withdraw(
-    tx: LockedThread, thread: AgentThread, parent: Owner, *, scope: str, workflow_id: str
+    tx: LockedThread,
+    thread: AgentThread,
+    parent: Owner,
+    source: LockedThread,
+    *,
+    scope: str,
+    workflow_id: str,
 ) -> bool:
     """Disarm only admissions delegated by this parent, including unpolled children."""
     pending = await tx.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
@@ -80,7 +77,7 @@ async def _withdraw(
         link = await lineage.read(tx, "parent", row.key)
         if link is None or (link.thread_id is not None and not link.agent_id):
             complete = False
-        elif _belongs(link, parent):
+        elif await lineage.owns(source, parent.run_id, parent.generation, link):
             if (
                 not link.matches(thread)
                 or row.scope != scope
@@ -119,7 +116,9 @@ async def select_child(
         thread = await tx.threads.get(*key)
         if not _same_link(selected, thread) or thread.parent_thread_id != parent.thread_id:
             return Selection(complete=False)
-        complete = await _withdraw(tx, thread, parent, scope=scope, workflow_id=workflow_id)
+        complete = await _withdraw(
+            tx, thread, parent, group[parent.key], scope=scope, workflow_id=workflow_id
+        )
         thread = await tx.threads.get(*key)
         child = await observe(tx, thread)
         if child.run_id is None and await tx.receipts.get("sequence", "inbox"):
@@ -134,7 +133,7 @@ async def select_child(
                 return Selection(complete=complete)  # a separate direct request
             if link.agent_id is None or not link.matches(thread):
                 return Selection(complete=False)
-            if not _belongs(link, parent):
+            if not await lineage.owns(group[parent.key], parent.run_id, parent.generation, link):
                 return Selection(complete=complete)
         elif (
             not unique_parent

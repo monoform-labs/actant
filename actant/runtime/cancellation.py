@@ -6,6 +6,7 @@ from types import EllipsisType
 
 from actant.runtime.interfaces.receipts import Receipt
 import actant.runtime.effects as effects
+import actant.runtime.replies as replies
 import actant.runtime.resources as resources
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import record_completion
@@ -137,4 +138,6 @@ async def record_cancelled(
             thread.active_run_id = None
             thread.status = ThreadStatus.CANCELLED
             await tx.threads.update(thread)
+        if observed is not None:
+            await replies.at_close(tx, observed, "cancelled")
         return True

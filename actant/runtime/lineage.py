@@ -38,6 +38,51 @@ class LineageConflict(ValueError):
     """An admission cannot prove its parent or would change an existing link."""
 
 
+async def first_owner(tx: LockedThread, owner: generations.Generation) -> int:
+    """The first generation in an uninterrupted sequence of automatic replies."""
+    chain = await tx.receipts.get("reply_chain", owner.run_id)
+    return chain.position if chain else owner.number
+
+
+async def owns(parent: LockedThread, run_id: str | None, number: int | None, link: Parent) -> bool:
+    """Only a verified automatic continuation can inherit an older child."""
+    if (parent.agent_id, parent.thread_id) != (link.agent_id, link.thread_id):
+        return False
+    if (run_id, number) == (link.run_id, link.generation):
+        return True
+    if (
+        not link.run_id
+        or not link.generation
+        or not run_id
+        or not number
+        or link.generation >= number
+    ):
+        return False
+    owner = await generations.current(parent)
+    if (
+        not owner
+        or (owner.run_id, owner.number) != (run_id, number)
+        or link.generation < await first_owner(parent, owner)
+    ):
+        return False
+    original = await generations.generation(parent, link.run_id)
+    return original is not None and original.number == link.generation
+
+
+async def _same_delegation(
+    parent: LockedThread | None, previous: Parent | None, requested: Parent
+) -> bool:
+    if previous == requested:
+        return True
+    return bool(
+        previous
+        and parent
+        and (previous.turn_id, previous.tool_call_id)
+        == (requested.turn_id, requested.tool_call_id)
+        and await owns(parent, requested.run_id, requested.generation, previous)
+    )
+
+
 async def identify(
     stores: RuntimeStores,
     *,
@@ -136,7 +181,7 @@ async def attach(
         )
         if thread.active_run_id is not None:
             active = await read(tx, "lineage", thread.active_run_id)
-            if active != related:
+            if not await _same_delegation(parent, active, related):
                 raise LineageConflict("a different parent owns the active run")
         if not related.matches(thread):
             thread.parent_thread_id = thread_id
@@ -148,7 +193,7 @@ async def attach(
     for row in pending:
         if row.key != receipt.request_id:
             other = await read(tx, "parent", row.key)
-            if other is not None and other != related:
+            if other is not None and not await _same_delegation(parent, other, related):
                 raise LineageConflict("queued work belongs to a different parent")
     await tx.receipts.put(
         Receipt(

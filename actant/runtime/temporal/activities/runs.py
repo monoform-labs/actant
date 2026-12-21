@@ -21,6 +21,7 @@ from actant.llm.messages import Message
 from actant.runtime.cancellation import repair_calls
 import actant.runtime.admission as admission
 import actant.runtime.notes as notes
+import actant.runtime.replies as replies
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 from actant.runtime.compaction import (
@@ -265,6 +266,7 @@ class RunActivities:
             notify=self.context.run_completion_handler is not None,
         )
         await lineage.assign(tx, owner, batch)
+        await replies.inherit(tx, owner, batch)
         await admission.claim(
             tx,
             batch,
@@ -290,6 +292,7 @@ class RunActivities:
             if previous is not None:
                 await tx.runs.finish(run_id, RunStatus.FAILED, stop_reason=reason)
             await record_completion(tx, run_id, RunOutcome.FAILED.value, reason)
+        await replies.retire(tx, run_id)
 
     @activity.defn(name=ActivityName.RUN_TURN)
     async def run_turn(self, payload: RunTurnInput) -> TurnResult:
@@ -1187,6 +1190,7 @@ class RunActivities:
                 thread.active_run_id = None
                 thread.status = _thread_status(payload.outcome)
                 await tx.threads.update(thread)
+                await replies.at_close(tx, run_id, payload.outcome)
 
         if self.context.run_completion_handler is not None:
             return event.state == "pending"

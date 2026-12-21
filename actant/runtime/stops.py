@@ -209,6 +209,10 @@ async def select(
         raise ValueError("owner belongs to another runtime")
     if active and run_id != thread.active_run_id:
         raise ValueError("active owner is inconsistent")
+    # A slow stop RPC must not allow a late delegation or a child report
+    # to start fresh work for this owner. Independent user input stays eligible.
+    if run_id:
+        await tx.receipts.put(Receipt("closing", run_id, {}))
     claimed = await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED)
     return await save(
         tx,
