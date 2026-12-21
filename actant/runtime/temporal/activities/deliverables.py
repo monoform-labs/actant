@@ -5,7 +5,7 @@ import mimetypes
 
 from actant.agents import AgentDefinition
 from actant.infra.sandbox.base import ArtifactRef
-from actant.runtime import effects
+import actant.runtime.effects as effects
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.tool_results import snapshot
 from actant.tools.base import CallContext, MetadataKey, ToolResult
