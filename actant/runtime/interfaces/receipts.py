@@ -36,15 +36,15 @@ class ReceiptStore(Protocol):
     async def ordered(self, kind: str, *, state: str | None = None) -> list[Receipt]: ...
 
 
-@runtime_checkable
 class _BatchReader(Protocol):
-    async def get_many(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]: ...
+    async def __call__(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]: ...
 
 
 async def read_many(store: ReceiptStore, kind: str, keys: Sequence[str]) -> dict[str, Receipt]:
     """Fetch existing rows. The caller's ordered input determines validation order."""
-    if isinstance(store, _BatchReader):
-        return await store.get_many(kind, keys)
+    batch: _BatchReader | None = getattr(store, "get_many", None)
+    if batch is not None:
+        return await batch(kind, keys)
     rows: dict[str, Receipt] = {}
     for key in dict.fromkeys(keys):
         row = await store.get(kind, key)

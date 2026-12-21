@@ -159,3 +159,17 @@ async def test_queued_parent_check_rebinds_scope_and_parent_for_each_writer(stor
                     await runtime.admit_message(tx, "independent", key="bad")
             second = await runtime.admit_message(tx, "next", key="next", parent_thread_id=parent)
             assert second.position == 2
+
+
+async def test_only_a_definite_parent_match_can_skip_validation(stores, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    runtime = AgentRuntime(client=Mock(), stores=stores)
+    async with stores.thread_transaction("a", "child") as tx:
+        await runtime.admit_message(tx, "one", key="one", parent_thread_id="p")
+        # A truthy but unrecognized adapter response cannot prove that two parents agree.
+        probe = AsyncMock(return_value="unknown")
+        monkeypatch.setattr(type(tx.receipts), "queued_parents_match", probe, raising=False)
+        with pytest.raises(lineage.LineageConflict, match="different parent"):
+            await runtime.admit_message(tx, "two", key="two")
+        probe.assert_awaited_once()
