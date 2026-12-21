@@ -136,6 +136,8 @@ class TemporalRuntimeConfig:
     address: str = "localhost:7233"
     namespace: str = "default"
     task_queue: str = "actant-runtime"
+    # Namespaces workflow IDs. Custom prefixes and ambiguous names are encoded.
+    # Use the ID returned by send_message or submit_message as the handle.
     workflow_id_prefix: str = "actant-thread"
     max_turns_per_run: int | None = None
     # Allow active activities to finish before worker shutdown requests cancellation.

@@ -38,9 +38,9 @@ from actant.runtime.compaction import (
 )
 from actant.runtime.events.runtime import RuntimeEvents
 from actant.runtime.completion import RunCompletion
+from actant.runtime.addresses import delivery_scope
 from actant.runtime.notifications import (
     claim_delivery,
-    delivery_scope,
     read_completion,
     record_completion,
     publish_claim,

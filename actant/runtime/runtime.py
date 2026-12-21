@@ -16,6 +16,8 @@ import temporalio.service
 from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
+import actant.runtime.addresses as addresses
+from actant.runtime.resolutions import waiting_workflow
 import actant.runtime.stops as stops
 from actant.runtime.stops import CancellationReceipt
 from actant.runtime.snapshot import ThreadSnapshot, observe
@@ -25,8 +27,6 @@ from actant.runtime.events.publisher import EventSink, EventSource
 from actant.runtime.gate import TurnGate
 from actant.runtime.exceptions import (
     ThreadNotFoundError,
-    ToolCallNotFoundError,
-    ToolCallNotWaitingError,
 )
 import actant.runtime.admission as admission
 import actant.runtime.notes as notes
@@ -40,7 +40,6 @@ from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import wake
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
-from actant.runtime.notifications import delivery_scope
 from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.activities.context import (
@@ -60,7 +59,6 @@ from actant.runtime.temporal.workflow import WORKFLOWS, AgentThreadWorkflow
 from actant.runtime.thread import ThreadHandle
 from actant.runtime.types.threads import ThreadStatus
 from actant.infra.sandbox.access import SandboxAccess
-from actant.tools.calls import ToolCallStatus
 from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
 from actant.infra.assets import AssetResolver, AssetStore
@@ -152,7 +150,7 @@ class AgentRuntime:
     @property
     def _scope(self) -> str:
         namespace = getattr(self.client, "namespace", None)
-        return delivery_scope(
+        return addresses.delivery_scope(
             namespace if isinstance(namespace, str) else self.config.namespace,
             self.config.task_queue,
         )
@@ -298,7 +296,10 @@ class AgentRuntime:
         return ThreadHandle(self, agent_id=agent_id, thread_id=str(thread_id))
 
     def _workflow_id(self, agent_id: str, thread_id: str) -> str:
-        return f"{self.config.workflow_id_prefix}-{agent_id}-{thread_id}"
+        return addresses.workflow(self.config.workflow_id_prefix, agent_id, thread_id)
+
+    def _legacy_workflow_id(self, agent_id: str, thread_id: str) -> str:
+        return addresses.legacy(self.config.workflow_id_prefix, agent_id, thread_id)
 
     async def send_message(
         self,
@@ -466,12 +467,19 @@ class AgentRuntime:
         message = _inbound(content, tag, key)
         if activate_note:
             message = replace(message, source=notes.SOURCE)
+        workflow_id = self._workflow_id(tx.agent_id, tx.thread_id)
+        await addresses.require_route(
+            tx,
+            workflow_id,
+            self._legacy_workflow_id(tx.agent_id, tx.thread_id),
+            self._scope,
+        )
         receipt, created = await admission.accept(
             tx,
             settings,
             message,
             scope=self._scope,
-            workflow_id=self._workflow_id(tx.agent_id, tx.thread_id),
+            workflow_id=workflow_id,
         )
         await lineage.attach(
             tx,
@@ -607,22 +615,19 @@ class AgentRuntime:
         payload: JSONObject | None = None,
     ) -> None:
         """Signal a waiting thread workflow with an external tool result."""
-        try:
-            record = await self.stores.tool_calls.get(tool_call_id)
-        except KeyError:
-            raise ToolCallNotFoundError(tool_call_id) from None
-        if record.agent_id != agent_id or record.thread_id != thread_id:
-            raise ToolCallNotFoundError(tool_call_id)
-        if record.status in {
-            ToolCallStatus.COMPLETED,
-            ToolCallStatus.BLOCKED,
-            ToolCallStatus.FAILED,
-        }:
+        handle = await waiting_workflow(
+            self.stores,
+            self.client,
+            agent_id,
+            thread_id,
+            tool_call_id,
+            workflow_id=self._workflow_id(agent_id, thread_id),
+            legacy_id=self._legacy_workflow_id(agent_id, thread_id),
+            scope=self._scope,
+            queue=self.config.task_queue,
+        )
+        if handle is None:
             return
-        if record.status is not ToolCallStatus.WAITING:
-            raise ToolCallNotWaitingError(tool_call_id, record.status)
-        client = self.client
-        handle = client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
         await handle.signal(
             AgentThreadWorkflow.resolve_tool,
             DeferredToolResolution(
@@ -677,6 +682,7 @@ class AgentRuntime:
                 operation_id=uuid4().hex if operation_id is None else operation_id,
                 request_id=request_id,
                 workflow_id=self._workflow_id(agent_id, thread_id),
+                legacy_id=self._legacy_workflow_id(agent_id, thread_id),
                 scope=self._scope,
             )
             target, claimed = await stops.claim(tx, target.operation_id, scope=self._scope)
@@ -707,6 +713,7 @@ class AgentRuntime:
             owner,
             scope=self._scope,
             workflow_id=self._workflow_id,
+            legacy_id=self._legacy_workflow_id,
             cancel=self._stop_child,
         )
 

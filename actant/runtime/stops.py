@@ -138,6 +138,7 @@ async def select(
     request_id: str | None,
     workflow_id: str,
     scope: str,
+    legacy_id: str | None = None,
 ) -> CancellationReceipt:
     """Prefer the active run, then the oldest pending input, then the closed owner."""
     if not operation_id or len(operation_id.encode()) > 256:
@@ -149,7 +150,7 @@ async def select(
     if previous:
         if (
             request_id != previous.request_id
-            or workflow_id != previous.workflow_id
+            or previous.workflow_id not in (workflow_id, legacy_id)
             or scope != previous.scope
         ):
             raise ValueError("cancellation operation reused with a different target")
@@ -200,11 +201,15 @@ async def select(
 
     owner = await generations.current(tx)
     run_id = await generations.latest_run_id(tx, thread)
+    # The old address is only a candidate. Delivery still pins and verifies
+    # the actual run before a cancellation can be applied.
+    if legacy_id and (owner and owner.workflow_id == legacy_id or active and owner is None):
+        stop = replace(stop, workflow_id=legacy_id)
     if owner and (
         owner.scope
         and owner.scope != scope
         or owner.workflow_id
-        and owner.workflow_id != workflow_id
+        and owner.workflow_id != stop.workflow_id
     ):
         raise ValueError("owner belongs to another runtime")
     if active and run_id != thread.active_run_id:

@@ -12,6 +12,7 @@ from uuid import uuid4
 from pydantic import TypeAdapter
 
 import actant.runtime.notes as notes
+from actant.runtime.addresses import receiving_route
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
@@ -146,11 +147,20 @@ async def accept(
             raise MessageConflict(saved.receipt)
         return saved.receipt, False
 
+    head = await tx.receipts.get("sequence", "inbox")
+    if head and (head.scope, head.data.get("workflow")) != (scope, workflow_id):
+        # This also validates a queue created before the cursor stored its route.
+        pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+        if any(
+            (row.scope, decode(row).receipt.workflow_id) != (scope, workflow_id) for row in pending
+        ):
+            raise ValueError("drain the pending inbox before changing its route")
     if message.source == notes.SOURCE:
         await notes.bind(tx, message, request_id)
-    head = await tx.receipts.get("sequence", "inbox")
     position = 1 if head is None else head.position + 1
-    await tx.receipts.put(Receipt("sequence", "inbox", {}, position=position))
+    await tx.receipts.put(
+        Receipt("sequence", "inbox", {"workflow": workflow_id}, position=position, scope=scope)
+    )
     receipt = MessageReceipt(tx.agent_id, tx.thread_id, request_id, position, workflow_id)
     message = replace(message, request_id=request_id, position=position)
     await tx.receipts.put(
@@ -174,7 +184,16 @@ async def available(tx: LockedThread, offered: list[InboundMessage]) -> list[Inb
     if not bound:
         return legacy
     rows = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
-    return [*legacy, *(decode(row).message for row in rows if row.position <= bound)]
+    route = receiving_route()
+    batch = []
+    for row in rows:
+        if row.position > bound:
+            break
+        item = decode(row)
+        if route is not None and route != (row.scope, item.receipt.workflow_id):
+            break
+        batch.append(item.message)
+    return [*legacy, *batch]
 
 
 async def _owned(tx: LockedThread, message: InboundMessage) -> tuple[Receipt, Envelope]:

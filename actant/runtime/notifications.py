@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Awaitable
 from dataclasses import replace
@@ -19,10 +18,6 @@ from actant.tools.base import MetadataKey
 
 _COMPLETION = TypeAdapter(RunCompletion)
 RETRY_AFTER = 30.0
-
-
-def delivery_scope(namespace: str, task_queue: str) -> str:
-    return json.dumps([namespace, task_queue], separators=(",", ":"))
 
 
 def read_completion(row: Receipt) -> RunCompletion:

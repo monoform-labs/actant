@@ -104,6 +104,7 @@ async def select_child(
     scope: str,
     workflow_id: str,
     unique_parent: bool,
+    legacy_id: str | None = None,
 ) -> Selection:
     """A naturally completed child can still own active descendants."""
     key = (selected.agent_id, selected.id)
@@ -151,11 +152,16 @@ async def select_child(
             return Selection(child, complete=complete)
         assert child.run_id
         head = await generations.current(tx)
-        if head and (head.scope != scope or head.workflow_id != workflow_id):
+        if head and (head.scope != scope or head.workflow_id not in (workflow_id, legacy_id)):
             return Selection(complete=False)
         operation = "descendant-" + admission.operation_id(*key, child.run_id)
         target = await stops.select(
-            tx, operation_id=operation, request_id=None, workflow_id=workflow_id, scope=scope
+            tx,
+            operation_id=operation,
+            request_id=None,
+            workflow_id=workflow_id,
+            scope=scope,
+            legacy_id=legacy_id,
         )
         target, claimed = await stops.claim(tx, target.operation_id, scope=scope)
         return Selection(replace(child, status=ThreadStatus.CANCELLED), target, claimed, complete)
@@ -168,6 +174,7 @@ async def walk(
     scope: str,
     workflow_id: Callable[[str, str], str],
     cancel: Callable[[stops.CancellationReceipt], Awaitable[None]],
+    legacy_id: Callable[[str, str], str] | None = None,
 ) -> bool:
     """Visit each identity once. Confirm from the leaves up, including naturally idle parents."""
     async with stores.thread_transaction(target.agent_id, target.thread_id) as tx:
@@ -197,6 +204,7 @@ async def walk(
                 snapshot,
                 scope=scope,
                 workflow_id=workflow_id(*key),
+                legacy_id=legacy_id(*key) if legacy_id else None,
                 unique_parent=unique,
             )
             if not selected.complete:
