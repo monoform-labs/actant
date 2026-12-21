@@ -8,7 +8,7 @@ from enum import Enum, auto
 from pydantic import StrictInt, TypeAdapter, ValidationError
 
 from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState, prepare
-from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.receipts import Receipt, read_many
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
@@ -131,7 +131,10 @@ async def identify(
 async def read(
     tx: LockedThread, kind: str, key: str, *, position: int | None = None
 ) -> Parent | None:
-    row = await tx.receipts.get(kind, key)
+    return _decode(await tx.receipts.get(kind, key), position=position)
+
+
+def _decode(row: Receipt | None, *, position: int | None) -> Parent | None:
     if row is None:
         return None
     if position is not None and row.position != position:
@@ -267,11 +270,12 @@ async def _attach(
                 raise LineageConflict("a different parent owns the active run")
 
     pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
-    for row in pending:
-        if row.key != receipt.request_id:
-            other = await read(tx, "parent", row.key, position=row.position)
-            if other is not None and not await _same_delegation(parent, other, related):
-                raise LineageConflict("queued work belongs to a different parent")
+    earlier = [row for row in pending if row.key != receipt.request_id]
+    parents = await read_many(tx.receipts, "parent", [row.key for row in earlier])
+    for row in earlier:
+        other = _decode(parents.get(row.key), position=row.position)
+        if other is not None and not await _same_delegation(parent, other, related):
+            raise LineageConflict("queued work belongs to a different parent")
     link = Receipt(
         "parent",
         receipt.request_id,

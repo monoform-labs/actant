@@ -35,8 +35,8 @@ async def test_cost_of_queueing_one_thread(size: int):
                 receipt, acquire_ms, hold_ms = await admit(size - 1)
         assert total.transactions == size
         assert last.transactions == 1
-        assert 0 < last.statements <= size + 12
-        assert total.statements <= size * (size - 1) // 2 + size * 12
+        assert 0 < last.statements <= 12
+        assert total.statements <= size * 12
 
         with measure(stores) as retry:
             assert (await admit(size - 1))[0] == receipt

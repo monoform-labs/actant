@@ -79,3 +79,26 @@ async def test_independent_locks_cannot_establish_a_link(stores):
     with pytest.raises(lineage.LineageConflict, match="locked"):
         async with stores.thread_transaction("a", "child") as tx:
             await runtime.admit_message(tx, "late", parent_thread_id="parent", parent=old)
+
+
+@pytest.mark.parametrize(
+    ("position", "data", "error"),
+    [
+        (3, {"thread_id": None}, "position"),
+        (2, {"thread_id": "other"}, "different parent"),
+        (2, {"thread_id": None, "generation": 1.0}, "invalid parent link"),
+        (2, {"thread_id": None, "generation": 0}, "invalid parent generation"),
+    ],
+)
+async def test_queued_links_are_checked_in_inbox_order(stores, position, data, error):
+    from actant.runtime.interfaces.receipts import Receipt
+
+    runtime = AgentRuntime(client=Mock(), stores=stores)
+    async with stores.thread_transaction("a", "t") as tx:
+        for i in range(1, 4):
+            await tx.receipts.put(Receipt("inbox", str(4 - i), {}, state="accepted", position=i))
+        # Missing legacy parent, then the first bad link, then a different error.
+        await tx.receipts.put(Receipt("parent", "1", {}, position=3))
+        await tx.receipts.put(Receipt("parent", "2", data, position=position))
+        with pytest.raises(lineage.LineageConflict, match=error):
+            await runtime.admit_message(tx, "another", key="next")

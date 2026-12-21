@@ -1,7 +1,8 @@
 """Thread-bound operations. A due scan is advisory. Re-read under the thread lock."""
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,3 +33,20 @@ class ReceiptStore(Protocol):
     async def put(self, receipt: Receipt) -> None: ...
 
     async def ordered(self, kind: str, *, state: str | None = None) -> list[Receipt]: ...
+
+
+@runtime_checkable
+class _BatchReader(Protocol):
+    async def get_many(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]: ...
+
+
+async def read_many(store: ReceiptStore, kind: str, keys: Sequence[str]) -> dict[str, Receipt]:
+    """Fetch existing rows. The caller's ordered input determines validation order."""
+    if isinstance(store, _BatchReader):
+        return await store.get_many(kind, keys)
+    rows: dict[str, Receipt] = {}
+    for key in dict.fromkeys(keys):
+        row = await store.get(kind, key)
+        if row is not None:
+            rows[key] = row
+    return rows

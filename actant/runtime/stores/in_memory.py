@@ -525,6 +525,14 @@ class _Receipts:
         self.scope.check()
         return deepcopy(self.rows.get((kind, key)))
 
+    async def get_many(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]:
+        self.scope.check()
+        return {
+            key: deepcopy(row)
+            for key in dict.fromkeys(keys)
+            if (row := self.rows.get((kind, key))) is not None
+        }
+
     async def put(self, receipt: Receipt) -> None:
         with _write(self.scope):
             self.rows[receipt.kind, receipt.key] = deepcopy(receipt)

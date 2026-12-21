@@ -71,3 +71,27 @@ async def test_application_checkpoint_shares_rollback_and_cannot_replace_owner(s
     async with stores.thread_transaction("a", "t") as tx:
         assert await current_run_id(tx) == "first"
         assert await read_checkpoint(tx, "current") == "begun"
+
+
+async def test_batch_reads_keep_the_transaction_and_exact_scope(stores: RuntimeStores):
+    from actant.runtime.interfaces.receipts import read_many
+
+    keys = [str(i) for i in range(1000)]
+    async with stores.thread_transaction("b", "t") as other:
+        await other.receipts.put(Receipt("link", "1", {}))
+    async with stores.thread_transaction("a", "different") as other:
+        await other.receipts.put(Receipt("link", "2", {}))
+    async with stores.thread_transaction("a", "t") as tx:
+        left = Receipt("link", keys[0], {"owner": 1})
+        right = Receipt("link", keys[-1], {"owner": 2})
+        for row in [right, left, Receipt("job", "3", {})]:
+            await tx.receipts.put(row)
+        assert await read_many(tx.receipts, "link", []) == {}
+        found = await read_many(tx.receipts, "link", [*keys, keys[0]])
+        assert found == {left.key: left, right.key: right}
+        found[left.key].data["owner"] = 3
+        assert await tx.receipts.get(left.kind, left.key) == left
+        with pytest.raises(RuntimeError, match="owning task"):
+            await asyncio.create_task(read_many(tx.receipts, "link", keys))
+    with pytest.raises(RuntimeError, match="transaction"):
+        await read_many(tx.receipts, "link", [])

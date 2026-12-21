@@ -689,6 +689,26 @@ class _Receipts:
             )
             return _read_receipt(row) if row is not None else None
 
+    async def get_many(self, kind: str, keys: Sequence[str]) -> dict[str, Receipt]:
+        async with self._view.use() as session:
+            m = ActantReceiptModel
+            requested = list(dict.fromkeys(keys))
+            found: dict[str, Receipt] = {}
+            # Leave room for the scope predicates on drivers with a 999-bind limit.
+            for start in range(0, len(requested), 900):
+                rows = await session.scalars(
+                    select(m)
+                    .where(
+                        m.agent_id == self.agent_id,
+                        m.thread_id == self.thread_id,
+                        m.kind == kind,
+                        m.key.in_(requested[start : start + 900]),
+                    )
+                    .execution_options(populate_existing=True)
+                )
+                found.update((row.key, _read_receipt(row)) for row in rows)
+            return found
+
     async def put(self, receipt: Receipt) -> None:
         async with self._view.use(write=True) as session:
             receipt = deepcopy(receipt)
