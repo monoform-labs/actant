@@ -166,7 +166,7 @@ SQLite adapters serialize writes across a database file.
 Custom `RuntimeStores` implementations need the same transaction boundary
 and consistent message order. Direct transcript appends must wait for
 pending writes on the same agent and thread. Upgrade writers that share
-threads together. The built-in stores need no schema migration for this.
+threads together. Apply the schema changes below before enabling these writers.
 
 Serialize `append_tool_result` lookup and insertion even outside a larger
 transaction. Return the stored message ID on retries. `tool_result_ids`
@@ -175,10 +175,31 @@ hidden by compaction. Cleanup can then repair only the missing pairs.
 
 ## Migrating the schema
 
-Actant owns the five tables its SQLAlchemy stores read and write, so it ships
-their migrations: an Alembic branch labelled `actant`, whose revision files
-live in the installed package. Upgrading Actant brings the DDL with it, rather
-than leaving the application to notice that a dependency changed shape.
+Actant ships the Alembic branch `actant` alongside its SQLAlchemy stores.
+Upgrade a restored copy first. Run the migrations on PostgreSQL before
+starting the new writers. Local SQLite stores add missing runtime fields
+when opened for writing. Upgrade a copy before using a read-only store.
+
+| Revision | What must survive |
+| --- | --- |
+| `69db1792b415` | Accepted requests, decisions and outstanding deliveries |
+| `58c735c8432f` | The exact sandbox allocation and unfinished provider changes |
+| `e6cf01ec67c1` | The order in which messages were appended |
+| `962b5b472b9e` | The order in which runs acquired the thread |
+
+The first revision in this table follows `2c17f5c373e8`. Existing messages
+and runs have null positions. Their previous timestamp and ID order is kept
+as a prefix. A legacy writer that continues appending after cutover can
+put new messages at the front. Drain old writers for each affected thread
+before enabling new writers. Keep workers capable of replaying existing
+workflow histories until they finish.
+
+To pause a rollout, stop admitting new work to that cohort. Keep the
+schema, drain accepted work with compatible workers and preserve pending
+obligations. These four downgrades take an exclusive table lock and refuse
+to remove populated fields or receipts. They require a fresh snapshot
+after waiting for writes. Plan lock timeouts and rehearse recovery on a
+copy. Restoring a database alone cannot undo external tool effects.
 
 An application keeps its own revisions on its own branch and embeds Actant's
 as a second `version_locations` entry. Alembic resolves that while building
@@ -225,16 +246,14 @@ exclude them from its autogenerate with `include_object`. A table present in
 the database but absent from the metadata reads as "drop this table", and a
 table in both branches gets migrated twice.
 
-**Adopting this on a database that already has the tables** -- created by
-`create_all`, or by the application's own migrations before Actant shipped
-these -- means stamping the branch once rather than running it:
-
-```python
-command.stamp(config, "actant@head")
-```
-
-That records it as applied without re-issuing the DDL. Later Actant revisions
-apply normally.
+**Adopting existing tables.** Stamping a revision records an assertion
+about the database. It runs no DDL. Verify the tables, columns, keys and
+indexes against a clean migration to that exact revision. Record only the
+verified revision, then apply later changes. For example, a layout verified
+at `2c17f5c373e8` must start from that revision, even if the installed
+package includes newer revisions. If a revision is already tracked, follow
+the normal upgrade path. Check the runtime schema separately from the
+application's autogeneration.
 
 ## Run a worker
 

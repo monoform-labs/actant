@@ -38,4 +38,17 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Take the DDL lock before reading. A writer may still be committing.
+    op.execute("LOCK TABLE actant_receipts IN ACCESS EXCLUSIVE MODE")
+    op.execute("""
+        DO $$
+        BEGIN
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'Require a fresh snapshot before downgrade';
+            END IF;
+            IF EXISTS (SELECT 1 FROM actant_receipts) THEN
+                RAISE EXCEPTION 'Preserve durable decisions and pending delivery records before downgrade';
+            END IF;
+        END $$
+    """)
     op.drop_table("actant_receipts")

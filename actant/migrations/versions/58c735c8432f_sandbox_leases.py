@@ -21,5 +21,19 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # Take the DDL lock before reading. A writer may still be committing.
+    op.execute("LOCK TABLE actant_sandboxes IN ACCESS EXCLUSIVE MODE")
+    op.execute("""
+        DO $$
+        BEGIN
+            IF current_setting('transaction_isolation') NOT IN ('read committed', 'read uncommitted') THEN
+                RAISE EXCEPTION 'Require a fresh snapshot before downgrade';
+            END IF;
+            IF EXISTS (SELECT 1 FROM actant_sandboxes
+                       WHERE owner_id IS NOT NULL OR lease_id IS NOT NULL OR transition IS NOT NULL) THEN
+                RAISE EXCEPTION 'Reconcile sandbox ownership and unfinished transitions before downgrade';
+            END IF;
+        END $$
+    """)
     for name in ("transition", "lease_id", "owner_id"):
         op.drop_column("actant_sandboxes", name)
