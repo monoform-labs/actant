@@ -45,8 +45,8 @@ from actant.runtime.notifications import (
 from actant.runtime.gate import TurnStart
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
-from actant.runtime.temporal.activities import summary_jobs
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.activities.summary_jobs as summary_jobs
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.ownership import can_replace
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import (
