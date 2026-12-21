@@ -24,6 +24,7 @@ from actant.runtime.stores import InMemoryRuntimeStores
 from actant.runtime.stores.postgres.conversion import set_thread_access, thread_access
 from actant.runtime.stores.postgres.models import ActantThreadModel
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.tool_grants import offered
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.activities.tools import ToolActivities
 from actant.runtime.temporal.types import FinalizeRunInput, StartRunInput
@@ -337,8 +338,11 @@ async def _context_access(
     monkeypatch.setattr(context, "borrow_sandbox", sandbox_for)
     record = ToolCallRecord(f"tc-{owner}", "g", owner, "author", thread_id, "t", 1, "tool", {})
     await stores.tool_calls.save(record)
+    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+        grant = await offered(tx, record)
+    assert grant is not None
     tool = SimpleNamespace(needs_sandbox=True)
-    ctx = await ToolActivities(context)._call_context(agent, tool, record)
+    ctx = await ToolActivities(context)._call_context(agent, tool, record, grant=grant)
     assert ctx is not None
     return ctx.sandbox_access
 
