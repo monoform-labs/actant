@@ -82,7 +82,15 @@ async def save(
             ready_at=time.time() + RETRY_AFTER if schedule and not stop.terminal else None,
         )
     )
+    if stop.state == CancellationState.CONFIRMED and stop.run_id and await owns(tx, stop):
+        await _verdict(tx, stop.operation_id, stop.run_id)
     return stop
+
+
+async def _verdict(tx: LockedThread, operation: str, owner: str | None) -> None:
+    await tx.receipts.put(
+        Receipt("verdict", "cancelled", {"operation": operation, "owner": owner})
+    )
 
 
 async def select(
@@ -132,6 +140,7 @@ async def select(
                 ):
                     thread.status = ThreadStatus.CANCELLED
                     await tx.threads.update(thread)
+                    await _verdict(tx, operation_id, await generations.latest_run_id(tx, thread))
             return await save(
                 tx,
                 replace(

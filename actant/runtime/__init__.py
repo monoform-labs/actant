@@ -17,6 +17,14 @@ if TYPE_CHECKING:
     from actant.runtime.local import LocalRun, LocalThreadRuntime
 from actant.runtime.runtime import AgentRuntime
 from actant.runtime.checkpoints import current_run_id, read_checkpoint, write_checkpoint
+from actant.runtime.notes import (
+    Note,
+    admitted_note,
+    pending_notes,
+    post_note,
+    read_note,
+    record_notes,
+)
 from actant.runtime.admission import (
     accepted_message,
     MessageAlreadyAccepted,
@@ -26,6 +34,7 @@ from actant.runtime.admission import (
 )
 from actant.runtime.dispatch import DeliveryPending
 from actant.runtime.stops import CancellationReceipt, CancellationState
+from actant.runtime.snapshot import ThreadSnapshot, thread_snapshot
 from actant.runtime.effects import EffectState, ToolEffect
 from actant.runtime.reconciliation import (
     reconcile_sandbox_absence,
@@ -40,8 +49,16 @@ __all__ = [
     "current_run_id",
     "read_checkpoint",
     "write_checkpoint",
+    "Note",
+    "admitted_note",
+    "pending_notes",
+    "post_note",
+    "read_note",
+    "record_notes",
     "CancellationReceipt",
     "CancellationState",
+    "ThreadSnapshot",
+    "thread_snapshot",
     "EffectState",
     "ToolEffect",
     "reconcile_tool_effect",

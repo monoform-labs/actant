@@ -6,6 +6,7 @@ import asyncio
 import logging
 import time
 from collections.abc import Mapping
+from dataclasses import replace
 from datetime import timedelta
 from uuid import UUID, uuid4
 import temporalio.client
@@ -27,6 +28,7 @@ from actant.runtime.exceptions import (
     ToolCallNotWaitingError,
 )
 import actant.runtime.admission as admission
+import actant.runtime.notes as notes
 import actant.runtime.descendants as descendants
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
@@ -354,6 +356,7 @@ class AgentRuntime:
         *,
         parent_thread_id: str | None = None,
         parent: LockedThread | None = None,
+        activate_note: bool = False,
         parent_run_id: str | None = None,
         parent_turn_id: str | None = None,
         parent_tool_call_id: str | None = None,
@@ -367,10 +370,13 @@ class AgentRuntime:
         settings = self._thread_input(
             tx.agent_id, tx.thread_id, parent_thread_id, sandbox_id, sandbox_access
         )
+        message = _inbound(content, tag, key)
+        if activate_note:
+            message = replace(message, source=notes.SOURCE)
         receipt, created = await admission.accept(
             tx,
             settings,
-            _inbound(content, tag, key),
+            message,
             scope=self._scope,
             workflow_id=self._workflow_id(tx.agent_id, tx.thread_id),
         )

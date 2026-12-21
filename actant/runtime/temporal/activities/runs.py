@@ -20,6 +20,7 @@ from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message
 from actant.runtime.cancellation import repair_calls
 import actant.runtime.admission as admission
+import actant.runtime.notes as notes
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 from actant.runtime.compaction import (
@@ -302,7 +303,7 @@ class RunActivities:
         """
         async with heartbeating():
             try:
-                if (saved := await self._decision(payload)) is not None:
+                if (saved := await self._decision(payload, opening=True)) is not None:
                     return saved
                 stored = (
                     await self.context.stores.messages.list_for_turn(
@@ -343,7 +344,9 @@ class RunActivities:
                     str(error), type=type(error).__name__, non_retryable=True
                 ) from error
 
-    async def _decision(self, payload: RunTurnInput) -> TurnResult | None:
+    async def _decision(
+        self, payload: RunTurnInput, *, opening: bool = False
+    ) -> TurnResult | None:
         async with self.context.stores.thread_transaction(
             payload.agent_id, payload.thread_id
         ) as tx:
@@ -354,7 +357,15 @@ class RunActivities:
                 payload.turn_index,
             ):
                 return _stale_turn(payload)
-            return await decision(tx, payload)
+            saved = await decision(tx, payload)
+            if (
+                opening
+                and saved is None
+                and not payload.new_messages
+                and _can_start(payload, thread, run)
+            ):
+                await notes.flush(tx)
+            return saved
 
     async def _run_turn(self, payload: RunTurnInput, stored: list[Message]) -> TurnResult:
         """The turn, after any inbound messages an earlier attempt ``stored``."""
@@ -1046,7 +1057,7 @@ class RunActivities:
             pending = inbound[len(users) :]
             for incoming, written in zip(inbound, users, strict=False):
                 incoming.id = written.id
-            for message in pending:
+            for index, message in enumerate(pending, start=len(users)):
                 appended = await tx.messages.append_user(
                     payload.agent_id,
                     payload.thread_id,
@@ -1055,6 +1066,11 @@ class RunActivities:
                     turn_id=payload.turn_id,
                 )
                 message.id = appended.id
+                await notes.projected(tx, payload.new_messages[index], appended.id)
+            if inbound:
+                # Keep the opening before any later passive updates. Measuring
+                # turns recheck the context and remeasure before the model call.
+                await notes.flush(tx)
             if refusal is not None:
                 # Finalization still owns the status transition and callbacks.
                 run.stop_reason = refusal

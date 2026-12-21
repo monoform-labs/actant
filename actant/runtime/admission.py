@@ -11,6 +11,7 @@ from uuid import uuid4
 
 from pydantic import TypeAdapter
 
+import actant.runtime.notes as notes
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
@@ -145,6 +146,8 @@ async def accept(
             raise MessageConflict(saved.receipt)
         return saved.receipt, False
 
+    if message.source == notes.SOURCE:
+        await notes.bind(tx, message, request_id)
     head = await tx.receipts.get("sequence", "inbox")
     position = 1 if head is None else head.position + 1
     await tx.receipts.put(Receipt("sequence", "inbox", {}, position=position))
@@ -263,6 +266,7 @@ async def finish(tx: LockedThread, run_id: str, outcome: str, reason: str | None
         if outcome == "completed" and item.receipt.turn_id is None:
             await release(tx, run_id, [item.message])
             continue
+        await notes.withdrawn(tx, item.message)
         receipt = replace(item.receipt, state=SubmissionState(outcome), reason=reason)
         await tx.receipts.put(encode(replace(item, receipt=receipt), scope=row.scope))
 
@@ -275,6 +279,7 @@ async def cancel_pending(tx: LockedThread, request_id: str) -> MessageReceipt:
     item = decode(row)
     if item.receipt.state != SubmissionState.ACCEPTED:
         return item.receipt
+    await notes.withdrawn(tx, item.message)
     receipt = replace(
         item.receipt, state=SubmissionState.CANCELLED, reason="cancelled before claim"
     )
