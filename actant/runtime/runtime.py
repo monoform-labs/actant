@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import time
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import timedelta
@@ -38,10 +37,10 @@ import actant.runtime.reports as reports
 from actant.tools.base import CallContext
 import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
+import actant.runtime.recovery as recovery
 from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import recover_wake, wake
 from actant.runtime.dispatch import RETRY_AFTER as WAKE_RETRY
-from actant.runtime.recovery import defer_failure
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
@@ -141,12 +140,12 @@ class AgentRuntime:
                     seconds=self.config.graceful_shutdown_timeout_seconds
                 ),
             )
-            recovery = asyncio.create_task(self._recover_pending())
+            pollers = asyncio.create_task(self._recover_pending())
             try:
                 await self._worker.run()
             finally:
-                recovery.cancel()
-                await asyncio.gather(recovery, return_exceptions=True)
+                pollers.cancel()
+                await asyncio.gather(pollers, return_exceptions=True)
         finally:
             self._worker = None
             self._running = False
@@ -159,164 +158,122 @@ class AgentRuntime:
             self.config.task_queue,
         )
 
+    def _scans(self) -> dict[str, recovery.Scan]:
+        return {
+            "inbox": self._wake_pending,
+            "completion": self._notify_pending,
+            stops.CANCELLATION_NOTICE: self._notify_confirmations,
+            "stop": self._stop_pending,
+            "retirement": self._retire_pending,
+            "owner": self._check_owners,
+        }
+
     async def _recover_pending(self) -> None:
-        while True:
-            try:
-                await self.reconcile_pending()
-            except Exception:
-                logger.exception("actant.recovery.scan_failed")
-            await asyncio.sleep(10)
+        await recovery.poll(self._scans())
 
     async def reconcile_pending(self, *, limit: int = 32) -> int:
         """Check due work on this namespace and task queue. Never hold a lock across delivery."""
-        return sum(
-            await asyncio.gather(
-                self._wake_pending(limit),
-                self._notify_pending(limit),
-                self._notify_confirmations(limit),
-                self._stop_pending(limit),
-                self._retire_pending(limit),
-                self._check_owners(limit),
-            )
-        )
+        return await recovery.once(self._scans(), limit)
 
     async def _check_owners(self, limit: int) -> int:
-        before = time.time()
-        due = await self.stores.due_receipts("owner", self._scope, before=before, limit=limit)
-        count = 0
-        for item in due:
-            try:
-                async with asyncio.timeout(20):
-                    count += int(
-                        await abandoned.check(
-                            self.stores, self.client, item, scope=self._scope, due_by=before
-                        )
-                    )
-            except Exception as error:
-                await defer_failure(
-                    self.stores,
-                    "owner",
-                    item,
-                    error,
-                    scope=self._scope,
-                    due_by=before,
-                    delay=CHECK_INTERVAL,
-                )
-        return count
+        scope = self._scope
+
+        async def check(item: Due, before: float) -> bool:
+            return await abandoned.check(
+                self.stores, self.client, item, scope=scope, due_by=before
+            )
+
+        return await recovery.sweep(
+            self.stores, "owner", scope, limit, check, timeout=20, delay=CHECK_INTERVAL
+        )
 
     async def _notify_confirmations(self, limit: int) -> int:
         handler = self.cancellation_handler
         if handler is None:
             return 0
-        before = time.time()
-        due = await self.stores.due_receipts(
-            stops.CANCELLATION_NOTICE, self._scope, before=before, limit=limit
-        )
-        count = 0
+        scope = self._scope
         timeout = self.config.activity_timeouts.tool_s
-        for item in due:
-            try:
-                async with asyncio.timeout(timeout):
-                    delivered = await stops.notify(
-                        self.stores,
-                        item,
-                        handler,
-                        scope=self._scope,
-                        due_by=before,
-                        lease=timeout + 5,
-                    )
-                count += int(delivered)
-            except Exception:
-                logger.exception("actant.recovery.confirmation_failed thread=%s", item.thread_id)
-        return count
+
+        async def confirm(item: Due, before: float) -> bool:
+            return await stops.notify(
+                self.stores, item, handler, scope=scope, due_by=before, lease=timeout + 5
+            )
+
+        return await recovery.sweep(
+            self.stores, stops.CANCELLATION_NOTICE, scope, limit, confirm, timeout=timeout
+        )
 
     async def _retire_pending(self, limit: int) -> int:
-        before = time.time()
-        due = await self.stores.due_receipts("retirement", self._scope, before=before, limit=limit)
-        count = 0
-        for item in due:
-            try:
-                async with asyncio.timeout(self.config.activity_timeouts.tool_s):
-                    count += int(
-                        await resources.retire(
-                            self.stores,
-                            self._context.sandboxes,
-                            item,
-                            scope=self._scope,
-                            due_by=before,
-                        )
-                    )
-            except Exception:
-                logger.exception("actant.recovery.release_failed run=%s", item.key)
-        return count
+        scope = self._scope
+
+        async def retire(item: Due, before: float) -> bool:
+            return await resources.retire(
+                self.stores, self._context.sandboxes, item, scope=scope, due_by=before
+            )
+
+        return await recovery.sweep(
+            self.stores,
+            "retirement",
+            scope,
+            limit,
+            retire,
+            timeout=self.config.activity_timeouts.tool_s,
+        )
 
     async def _stop_pending(self, limit: int) -> int:
-        before = time.time()
-        due = await self.stores.due_receipts("stop", self._scope, before=before, limit=limit)
-        count = 0
-        for item in due:
-            try:
-                async with asyncio.timeout(20):
-                    async with self.stores.thread_transaction(item.agent_id, item.thread_id) as tx:
-                        _, claimed = await stops.claim(
-                            tx, item.key, scope=self._scope, due_by=before
-                        )
-                    if claimed:
-                        await self._finish_stop(claimed)
-                        count += 1
-            except Exception:
-                logger.exception("actant.recovery.stop_failed thread=%s", item.thread_id)
-        return count
+        scope = self._scope
+
+        async def stop(item: Due, before: float) -> bool:
+            async with self.stores.thread_transaction(item.agent_id, item.thread_id) as tx:
+                _, claimed = await stops.claim(tx, item.key, scope=scope, due_by=before)
+            if claimed is None:
+                return False
+            await self._finish_stop(claimed)
+            return True
+
+        return await recovery.sweep(self.stores, "stop", scope, limit, stop, timeout=20)
 
     async def _wake_pending(self, limit: int) -> int:
-        before = time.time()
-        due = await self.stores.due_receipts("inbox", self._scope, before=before, limit=limit)
-        count = 0
-        for target in due:
-            try:
-                async with asyncio.timeout(20):
-                    handled = await recover_wake(
-                        self.stores,
-                        self.client,
-                        target,
-                        scope=self._scope,
-                        queue=self.config.task_queue,
-                        due_by=before,
-                    )
-                count += int(handled)
-            except Exception as error:
-                await defer_failure(
-                    self.stores,
-                    "inbox",
-                    target,
-                    error,
-                    scope=self._scope,
-                    due_by=before,
-                    delay=WAKE_RETRY,
-                )
-        return count
+        scope = self._scope
+
+        async def dispatch(item: Due, before: float) -> bool:
+            return await recover_wake(
+                self.stores,
+                self.client,
+                item,
+                scope=scope,
+                queue=self.config.task_queue,
+                due_by=before,
+            )
+
+        return await recovery.sweep(
+            self.stores, "inbox", scope, limit, dispatch, timeout=20, delay=WAKE_RETRY
+        )
 
     async def _notify_pending(self, limit: int) -> int:
         if self._context.run_completion_handler is None:
             return 0
-        before = time.time()
-        due = await self.stores.due_receipts("completion", self._scope, before=before, limit=limit)
         runs = RunActivities(self._context)
-        count = 0
-        for target in due:
-            try:
-                async with asyncio.timeout(self.config.activity_timeouts.tool_s):
-                    delivered = await runs.deliver_completion(
-                        target.agent_id,
-                        target.thread_id,
-                        target.key,
-                        scope=self._scope,
-                        due_by=before,
-                    )
-                count += int(delivered)
-            except Exception:
-                logger.exception("actant.recovery.completion_failed run=%s", target.key)
-        return count
+        scope = self._scope
+
+        async def notify(item: Due, before: float) -> bool:
+            return await runs.deliver_completion(
+                item.agent_id,
+                item.thread_id,
+                item.key,
+                scope=scope,
+                due_by=before,
+                delivery_timeout=self.config.activity_timeouts.tool_s,
+            )
+
+        return await recovery.sweep(
+            self.stores,
+            "completion",
+            scope,
+            limit,
+            notify,
+            timeout=self.config.activity_timeouts.tool_s,
+        )
 
     async def shutdown(self) -> None:
         """Stop polling and await activity shutdown; does not drain whole workflows.
@@ -477,7 +434,7 @@ class AgentRuntime:
                 )
             except Exception:
                 raise exc from None
-            logger.warning("Recovering accepted delegation %s", saved.request_id, exc_info=True)
+            logger.warning("actant.delegation.recovered error=%s", type(exc).__name__)
             return saved
 
     async def admit_message(

@@ -8,6 +8,7 @@ dataclasses) and no live runtime objects (stores, hooks, agents).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
@@ -15,6 +16,19 @@ from actant.infra.sandbox.access import SandboxAccess
 
 
 # === Configuration ===
+
+
+def positive_duration(seconds: float) -> timedelta:
+    """The worker and the durable lease both need a representable positive timeout."""
+    if type(seconds) not in (float, int):
+        raise ValueError("expected a numeric timeout in seconds")
+    try:
+        value = timedelta(seconds=seconds)
+    except (ValueError, OverflowError) as error:
+        raise ValueError("timeout is outside the supported duration range") from error
+    if value <= timedelta(0):
+        raise ValueError("activity timeouts must be positive")
+    return value
 
 
 @dataclass(frozen=True)
@@ -37,8 +51,8 @@ class ActivityTimeouts:
 
     def __post_init__(self) -> None:
         limits = (self.turn_s, self.compact_s, self.tool_s)
-        if min(*limits, self.tool_heartbeat_s, self.turn_heartbeat_s) <= 0:
-            raise ValueError("activity timeouts must be positive")
+        for seconds in (*limits, self.tool_heartbeat_s, self.turn_heartbeat_s):
+            positive_duration(seconds)
 
 
 #: The ``ApplicationError`` type a thread fails with when ``CompactionConfig.summarizer``

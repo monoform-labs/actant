@@ -43,7 +43,7 @@ from actant.runtime.completion import RunCompletion
 from actant.runtime.addresses import delivery_scope
 from actant.runtime.notifications import (
     claim_delivery,
-    read_completion,
+    verified_completion,
     record_completion,
     publish_claim,
 )
@@ -1378,6 +1378,7 @@ class RunActivities:
         legacy: FinalizeRunInput | None = None,
         due_by: float | None = None,
         scope: str | None = None,
+        delivery_timeout: float | None = None,
     ) -> bool:
         """Claim a pending notification and acknowledge only the claiming attempt."""
         handler = self.context.run_completion_handler
@@ -1386,16 +1387,25 @@ class RunActivities:
         stores = self.context.stores
         info = activity.info() if activity.in_activity() else None
         timeout = info.start_to_close_timeout if info else None
-        lease = timeout.total_seconds() + 5 if timeout else 605.0
+        if delivery_timeout is None:
+            delivery_timeout = timeout.total_seconds() if timeout else 600.0
+        lease = delivery_timeout + 5
         async with stores.thread_transaction(agent_id, thread_id) as tx:
+            owner = await generations.generation(tx, run_id)
+            # The direct workflow callback belongs to its original execution.
+            # A later scoped recovery may run after that execution has closed.
+            if scope is None and owner and not owns_execution(owner):
+                return False
             event = await tx.receipts.get("completion", run_id)
-            if event is None and legacy is not None:
+            try:
+                run = await tx.runs.get(run_id)
+            except KeyError:
+                run = None
+            if run and (run.agent_id, run.thread_id) != (agent_id, thread_id):
+                return False
+            if event is None and legacy is not None and owner is None:
                 # A notification scheduled by a worker before receipt storage.
-                try:
-                    run = await tx.runs.get(run_id)
-                except KeyError:
-                    return False
-                if (run.agent_id, run.thread_id) != (agent_id, thread_id):
+                if run is None or legacy.outcome not in set(RunOutcome):
                     return False
                 outcome = legacy.outcome
                 if run.status == RunStatus.CANCELLED:
@@ -1405,12 +1415,19 @@ class RunActivities:
                 event = await record_completion(tx, run_id, outcome, run.stop_reason, notify=True)
             if event is None or (scope is not None and event.scope != scope):
                 return False
+            payload = verified_completion(tx, event, owner)
+            if payload is None or (run is None and owner is None):
+                return False
+            if run is not None and (
+                run.status != _run_status(payload.outcome)
+                or run.stop_reason != payload.stop_reason
+            ):
+                return False
             claim = await claim_delivery(tx, event, lease_seconds=lease, due_by=due_by)
             if claim is None:
                 return False
             thread = await tx.threads.get(agent_id, thread_id)
-        payload = read_completion(claim)
-        if not await publish_claim(stores, agent_id, thread_id, claim, handler(payload)):
+        if not await publish_claim(stores, agent_id, thread_id, claim, lambda: handler(payload)):
             return False
         await self._on_complete(thread, payload)
         return True

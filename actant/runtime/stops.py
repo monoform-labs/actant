@@ -105,13 +105,42 @@ async def save(
                 Receipt(
                     CANCELLATION_NOTICE,
                     stop.operation_id,
-                    {},
+                    {"event": _STOP.dump_python(stop, mode="json")},
                     state="pending",
+                    position=stop.generation or 0,
                     scope=stop.scope,
                     ready_at=time.time(),
                 )
             )
     return stop
+
+
+async def _confirms(tx: LockedThread, notice: Receipt, stop: CancellationReceipt) -> bool:
+    """A notice proves one immutable terminal decision, including its targeted inputs."""
+    if not stop.cleanup_complete or not stop.descendants_complete or stop.unresolved_calls:
+        return False
+    if "event" in notice.data:
+        return (
+            notice.position == (stop.generation or 0)
+            and _STOP.validate_python(notice.data["event"]) == stop
+        )
+    # Older workers stored just the key. Require independent evidence of
+    # the same cancelled run or the single withdrawn input.
+    if stop.run_id is not None:
+        return stop.acknowledged and await _outcome(tx, stop) == "cancelled"
+    if len(stop.targeted_requests) != 1 or stop.active:
+        return False
+    key = stop.targeted_requests[0]
+    row = await tx.receipts.get("inbox", key)
+    if row is None or row.scope != stop.scope or stop.request_id not in (None, key):
+        return False
+    message = admission.subject(tx, row)
+    return (
+        message.workflow_id == stop.workflow_id
+        and message.run_id is None
+        and message.state == SubmissionState.CANCELLED
+        and message.reason == stop.reason
+    )
 
 
 async def notify(
@@ -131,10 +160,14 @@ async def notify(
         stop = await lookup(tx, target.key)
         if stop is None or stop.state != CancellationState.CONFIRMED or stop.scope != scope:
             raise ValueError("missing confirmation for a cancellation notice")
+        if not await _confirms(tx, notice, stop):
+            return False
         claim = await claim_delivery(tx, notice, lease_seconds=lease, due_by=due_by)
         if claim is None:
             return False
-    return await publish_claim(stores, target.agent_id, target.thread_id, claim, handler(stop))
+    return await publish_claim(
+        stores, target.agent_id, target.thread_id, claim, lambda: handler(stop)
+    )
 
 
 async def _verdict(tx: LockedThread, operation: str, owner: str | None) -> None:

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from uuid import uuid4
 
@@ -14,11 +16,12 @@ from actant.runtime.completion import RunCompletion
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal.generations import Generation, disarm, generation
-from actant.runtime.temporal.types import RunOutcome
+from actant.runtime.temporal.types import RunOutcome, positive_duration
 from actant.tools.base import MetadataKey
 
 _COMPLETION = TypeAdapter(RunCompletion)
 RETRY_AFTER = 30.0
+logger = logging.getLogger(__name__)
 
 
 def read_completion(row: Receipt) -> RunCompletion:
@@ -94,20 +97,34 @@ async def claim_delivery(
         return None
     if row.state == "sending" and row.ready_at is not None and row.ready_at > now:
         return None
+    deadline = now + positive_duration(lease_seconds).total_seconds()
     data = {**row.data, "attempt": uuid4().hex}
-    claim = replace(row, state="sending", ready_at=now + lease_seconds, data=data)
+    claim = replace(row, state="sending", ready_at=deadline, data=data)
     await tx.receipts.put(claim)
     return claim
 
 
 async def publish_claim(
-    stores: RuntimeStores, agent_id: str, thread_id: str, claim: Receipt, delivery: Awaitable[None]
+    stores: RuntimeStores,
+    agent_id: str,
+    thread_id: str,
+    claim: Receipt,
+    delivery: Callable[[], Awaitable[None]],
 ) -> bool:
     """Publish outside storage locks. A lost or late reply cannot settle another attempt."""
     try:
-        await delivery
-    except Exception:
-        await _settle(stores, agent_id, thread_id, claim, delivered=False)
+        await delivery()
+    except (Exception, asyncio.CancelledError):
+        # The durable lease still expires if shutdown interrupts this write.
+        # A synchronous callback error and a cancellation both end the attempt.
+        try:
+            await _settle(stores, agent_id, thread_id, claim, delivered=False)
+        except Exception as error:
+            logger.warning(
+                "actant.notification.retry_failed kind=%s error=%s",
+                claim.kind,
+                type(error).__name__,
+            )
         raise
     return await _settle(stores, agent_id, thread_id, claim, delivered=True)
 
