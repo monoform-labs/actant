@@ -9,7 +9,7 @@ import actant.runtime.admission as admission
 import actant.runtime.effects as effects
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, MessageStore
-from actant.runtime.temporal.activities import tool_groups
+import actant.runtime.temporal.activities.tool_groups as tool_groups
 from actant.runtime.temporal.types import RunTurnInput, TurnResult
 
 _RESULT = TypeAdapter(TurnResult)
