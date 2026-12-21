@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from enum import Enum, auto
 
 from pydantic import TypeAdapter
 
@@ -44,12 +45,24 @@ async def first_owner(tx: LockedThread, owner: generations.Generation) -> int:
     return chain.position if chain else owner.number
 
 
-async def owns(parent: LockedThread, run_id: str | None, number: int | None, link: Parent) -> bool:
-    """Only a verified automatic continuation can inherit an older child."""
+class Relation(Enum):
+    OWNED = auto()
+    INDEPENDENT = auto()
+    UNKNOWN = auto()
+
+
+async def relation(
+    parent: LockedThread, run_id: str | None, number: int | None, link: Parent
+) -> Relation:
+    """A contradictory link neither authorizes work nor proves it is unrelated."""
+    if link.thread_id is None:
+        return Relation.INDEPENDENT
+    if not link.agent_id:
+        return Relation.UNKNOWN
     if (parent.agent_id, parent.thread_id) != (link.agent_id, link.thread_id):
-        return False
+        return Relation.INDEPENDENT
     if (run_id, number) == (link.run_id, link.generation):
-        return True
+        return Relation.OWNED
     if (
         not link.run_id
         or not link.generation
@@ -57,16 +70,24 @@ async def owns(parent: LockedThread, run_id: str | None, number: int | None, lin
         or not number
         or link.generation >= number
     ):
-        return False
+        return Relation.UNKNOWN
     owner = await generations.current(parent)
+    original = await generations.generation(parent, link.run_id)
     if (
         not owner
         or (owner.run_id, owner.number) != (run_id, number)
-        or link.generation < await first_owner(parent, owner)
+        or original is None
+        or (original.run_id, original.number) != (link.run_id, link.generation)
     ):
-        return False
-    original = await generations.generation(parent, link.run_id)
-    return original is not None and original.number == link.generation
+        return Relation.UNKNOWN
+    if link.generation < await first_owner(parent, owner):
+        return Relation.INDEPENDENT
+    return Relation.OWNED
+
+
+async def owns(parent: LockedThread, run_id: str | None, number: int | None, link: Parent) -> bool:
+    """Only a verified automatic continuation can inherit an older child."""
+    return await relation(parent, run_id, number, link) == Relation.OWNED
 
 
 async def _same_delegation(
@@ -103,8 +124,12 @@ async def identify(
     return (matches[0].agent_id, thread_id) if matches else None
 
 
-async def read(tx: LockedThread, kind: str, key: str) -> Parent | None:
+async def read(
+    tx: LockedThread, kind: str, key: str, *, position: int | None = None
+) -> Parent | None:
     row = await tx.receipts.get(kind, key)
+    if row and position is not None and row.position != position:
+        return None
     return _PARENT.validate_python(row.data) if row else None
 
 

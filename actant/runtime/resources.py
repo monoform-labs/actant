@@ -15,6 +15,7 @@ from actant.infra.sandbox.registry import AllocationClaimed, SandboxRegistry
 from actant.infra.sandbox.store import SandboxRecord, spec_to_json
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.interfaces.receipts import Due, Receipt
+from actant.runtime.notifications import verified_completion
 import actant.runtime.temporal.generations as generations
 import actant.runtime.stops as stops
 from actant.runtime.types.threads import ThreadStatus
@@ -204,12 +205,35 @@ async def reached_cleanup(tx: LockedThread, run_id: str) -> bool:
     if owner is None or owner.run_id != run_id:
         return False
     await tx.receipts.put(_witness(owner))
-    row = await tx.receipts.get("retirement", run_id)
+    return _released(await tx.receipts.get("retirement", run_id), owner)
+
+
+def _released(row: Receipt | None, owner: generations.Generation) -> bool:
     return (
         row is not None
+        and row.key == owner.run_id
         and row.state in ("released", "external")
         and (row.scope, row.position) == (owner.scope, owner.number)
     )
+
+
+async def cleanup_complete(tx: LockedThread, run_id: str) -> bool:
+    """A separate stop may have closed this child before its parent found it."""
+    owner = await generations.generation(tx, run_id)
+    event = await tx.receipts.get("completion", run_id)
+    if owner is None or event is None or owner != await generations.current(tx):
+        return False
+    terminal = verified_completion(tx, event, owner)
+    if terminal is None:
+        return False
+    retirement = await tx.receipts.get("retirement", run_id)
+    if retirement is None:
+        # A withdrawal may change thread status without cancelling the
+        # earlier run. Only an actual cancellation creates a retirement.
+        return terminal.outcome != "cancelled"
+    return _released(retirement, owner) and await tx.receipts.get(
+        "worker_cleanup", run_id
+    ) == _witness(owner)
 
 
 async def request_release(tx: LockedThread, run_id: str) -> None:

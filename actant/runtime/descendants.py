@@ -1,4 +1,4 @@
-"""Acquire each cancellation edge under the root, parent and child locks."""
+"""Revalidate each path under ordered thread locks before extending a stop."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ from collections.abc import Awaitable, Callable
 import actant.runtime.admission as admission
 import actant.runtime.effects as effects
 import actant.runtime.lineage as lineage
+import actant.runtime.resources as resources
 import actant.runtime.stops as stops
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
@@ -23,6 +24,9 @@ class Owner:
     run_id: str | None
     generation: int | None
     status: ThreadStatus
+    projection: tuple[str | None, str | None, str | None]
+    link: lineage.Parent | None
+    execution: tuple[str | None, str | None, str] | None
 
     @property
     def key(self) -> tuple[str, str]:
@@ -38,18 +42,33 @@ class Selection:
 
 async def observe(tx: LockedThread, thread: AgentThread) -> Owner:
     head = await generations.current(tx)
+    run_id = head.run_id if head else await generations.latest_run_id(tx, thread)
     return Owner(
         thread.agent_id,
         thread.id,
-        await generations.latest_run_id(tx, thread),
+        run_id,
         head.number if head else None,
         thread.status,
+        (thread.parent_thread_id, thread.parent_turn_id, thread.parent_tool_call_id),
+        await lineage.read(tx, "lineage", run_id, position=head.number if head else None)
+        if run_id
+        else None,
+        (head.workflow_id, head.execution_id, head.scope) if head else None,
     )
 
 
 async def matches(tx: LockedThread, owner: Owner) -> bool:
     thread = await tx.threads.get(*owner.key)
-    return thread.active_run_id is None and await observe(tx, thread) == owner
+    if thread.active_run_id is not None or await observe(tx, thread) != owner:
+        return False
+    if owner.generation is None or owner.run_id is None:
+        return True
+    original = await generations.generation(tx, owner.run_id)
+    return (
+        original is not None
+        and (original.run_id, original.number) == (owner.run_id, owner.generation)
+        and (original.workflow_id, original.execution_id, original.scope) == owner.execution
+    )
 
 
 def _same_link(before: AgentThread, after: AgentThread) -> bool:
@@ -73,24 +92,28 @@ async def _withdraw(
     pending = await tx.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
     complete = True
     for row in pending:
-        link = await lineage.read(tx, "parent", row.key)
-        if link is None or (link.thread_id is not None and not link.agent_id):
+        link = await lineage.read(tx, "parent", row.key, position=row.position)
+        if link is None:
             complete = False
-        elif await lineage.owns(source, parent.run_id, parent.generation, link):
-            if (
-                not link.matches(thread)
-                or row.scope != scope
-                or admission.decode(row).receipt.workflow_id != workflow_id
-            ):
-                complete = False
-                continue
-            await stops.select(
-                tx,
-                operation_id="withdraw-" + row.key,
-                request_id=row.key,
-                scope=scope,
-                workflow_id=workflow_id,
-            )
+            continue
+        relation = await lineage.relation(source, parent.run_id, parent.generation, link)
+        if relation == lineage.Relation.INDEPENDENT:
+            continue
+        if (
+            relation == lineage.Relation.UNKNOWN
+            or not link.matches(thread)
+            or row.scope != scope
+            or admission.decode(row).receipt.workflow_id != workflow_id
+        ):
+            complete = False
+            continue
+        await stops.select(
+            tx,
+            operation_id="withdraw-" + row.key,
+            request_id=row.key,
+            scope=scope,
+            workflow_id=workflow_id,
+        )
     return complete
 
 
@@ -104,14 +127,16 @@ async def select_child(
     workflow_id: str,
     unique_parent: bool,
     legacy_id: str | None = None,
+    visited: bool = False,
+    ancestors: tuple[Owner, ...] = (),
 ) -> Selection:
     """A naturally completed child can still own active descendants."""
     key = (selected.agent_id, selected.id)
-    async with stores.thread_transactions([root.key, parent.key, key]) as group:
-        if not await matches(group[root.key], root) or not await matches(
-            group[parent.key], parent
-        ):
-            return Selection(complete=False)
+    path = dict.fromkeys((root, *ancestors, parent))
+    async with stores.thread_transactions([*(node.key for node in path), key]) as group:
+        for node in path:
+            if not await matches(group[node.key], node):
+                return Selection(complete=False)
         tx = group[key]
         thread = await tx.threads.get(*key)
         if not _same_link(selected, thread) or thread.parent_thread_id != parent.thread_id:
@@ -119,6 +144,10 @@ async def select_child(
         complete = await _withdraw(
             tx, thread, parent, group[parent.key], scope=scope, workflow_id=workflow_id
         )
+        if visited:
+            # The run can belong to a different parent from a queued opening.
+            # Examine every edge once, but traverse and stop the run only once.
+            return Selection(complete=complete)
         thread = await tx.threads.get(*key)
         child = await observe(tx, thread)
         if child.run_id is None and await tx.receipts.get("sequence", "inbox"):
@@ -127,14 +156,15 @@ async def select_child(
             return Selection(complete=False)
         if thread.active_run_id not in (None, child.run_id):
             return Selection(complete=False)
-        link = await lineage.read(tx, "lineage", child.run_id) if child.run_id else None
+        link = child.link
         if link is not None:
-            if link.thread_id is None:
-                return Selection(complete=complete)  # a separate direct request
-            if link.agent_id is None or not link.matches(thread):
-                return Selection(complete=False)
-            if not await lineage.owns(group[parent.key], parent.run_id, parent.generation, link):
+            relation = await lineage.relation(
+                group[parent.key], parent.run_id, parent.generation, link
+            )
+            if relation == lineage.Relation.INDEPENDENT:
                 return Selection(complete=complete)
+            if relation == lineage.Relation.UNKNOWN or not link.matches(thread):
+                return Selection(complete=False)
         elif (
             not unique_parent
             or child.generation is not None
@@ -166,6 +196,14 @@ async def select_child(
         return Selection(replace(child, status=ThreadStatus.CANCELLED), claimed, complete)
 
 
+def _ancestors(parent: Owner, previous: dict[Owner, Owner]) -> tuple[Owner, ...]:
+    chain = []
+    while parent in previous:
+        parent = previous[parent]
+        chain.append(parent)
+    return tuple(reversed(chain))
+
+
 async def walk(
     stores: RuntimeStores,
     target: ApplyThreadCancellationInput,
@@ -183,6 +221,7 @@ async def walk(
             return False
     seen = {root.key}
     parents = [root]
+    previous: dict[Owner, Owner] = {}
     children: dict[Owner, list[Owner]] = {}
     complete: dict[Owner, bool] = {root: True}
     # Appending to this work list gives breadth-first traversal without recursive RPCs.
@@ -192,10 +231,9 @@ async def walk(
         if not candidates:
             continue
         unique = len(await stores.threads.list_named(parent.thread_id)) == 1
+        ancestors = _ancestors(parent, previous)
         for snapshot in candidates:
             key = (snapshot.agent_id, snapshot.id)
-            if key in seen:
-                continue
             selected = await select_child(
                 stores,
                 root,
@@ -205,6 +243,8 @@ async def walk(
                 workflow_id=workflow_id(*key),
                 legacy_id=legacy_id(*key) if legacy_id else None,
                 unique_parent=unique,
+                visited=key in seen,
+                ancestors=ancestors,
             )
             if not selected.complete:
                 complete[parent] = False
@@ -218,6 +258,7 @@ async def walk(
                     complete[parent] = False
                     continue
             seen.add(key)
+            previous[child] = parent
             complete[child] = True
             parents.append(child)
             children[parent].append(child)
@@ -232,6 +273,8 @@ async def walk(
                 key = "descendant-" + admission.operation_id(*node.key, node.run_id)
                 stop = await stops.lookup(tx, key)
                 if stop is not None and not stop.terminal:
+                    done = False
+                if not await resources.cleanup_complete(tx, node.run_id):
                     done = False
             if node != root and node.run_id and await effects.unresolved(tx, node.run_id):
                 done = False
