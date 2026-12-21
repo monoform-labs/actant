@@ -8,17 +8,47 @@ from dataclasses import dataclass, replace
 from typing import Protocol
 from uuid import uuid4
 
-from pydantic import TypeAdapter
+from pydantic import StrictInt, TypeAdapter
 
+from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import Sandbox, SandboxSpec
 from actant.infra.sandbox.registry import AllocationClaimed, SandboxRegistry
-from actant.infra.sandbox.store import SandboxRecord, spec_to_json
+from actant.infra.sandbox.store import SandboxRecord, snapshot, spec_key
+import actant.runtime.effects as effects
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.interfaces.receipts import Due, Receipt
 from actant.runtime.notifications import verified_completion
 import actant.runtime.temporal.generations as generations
 import actant.runtime.stops as stops
-from actant.runtime.types.threads import ThreadStatus
+from actant.runtime.temporal.ownership import worker_owns_run
+from actant.runtime.types.threads import RunStatus, ThreadStatus
+
+
+async def eligible(
+    tx: LockedThread, run_id: str, sandbox_id: str | None, access: SandboxAccess | None
+) -> bool:
+    """The request, run and worker must all still own the same sandbox grant."""
+    try:
+        thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+        run = await tx.runs.get(run_id)
+    except KeyError:
+        return False
+    original = await generations.generation(tx, run_id)
+    return (
+        (
+            not original
+            or original.sandbox is None
+            or original.sandbox == generations.SandboxGrant.of(thread)
+        )
+        and thread.status == ThreadStatus.ACTIVE
+        and thread.active_run_id == run_id
+        and (thread.sandbox_id, thread.sandbox_access) == (sandbox_id, access)
+        and (run.agent_id, run.thread_id, run.id) == (tx.agent_id, tx.thread_id, run_id)
+        and run.status == RunStatus.ACTIVE
+        and await worker_owns_run(tx, run_id)
+        and await tx.receipts.get("closing", run_id) is None
+        and await tx.receipts.get("retirement", run_id) is None
+    )
 
 
 @dataclass(frozen=True)
@@ -26,20 +56,16 @@ class Owner:
     agent_id: str
     thread_id: str
     run_id: str
-    generation: int
+    generation: StrictInt
 
     @property
     def id(self) -> str:
         return _OWNER.dump_json(self).decode()
 
-    async def active(self, stores: RuntimeStores) -> bool:
+    async def active(self, stores: RuntimeStores, access: SandboxAccess | None = None) -> bool:
         async with stores.thread_transaction(self.agent_id, self.thread_id) as tx:
-            thread = await tx.threads.get(self.agent_id, self.thread_id)
-            return (
-                thread.status == ThreadStatus.ACTIVE
-                and thread.active_run_id == self.run_id
-                and thread.sandbox_id is None
-                and await owner_for(tx, self.run_id) == self
+            return await owner_for(tx, self.run_id) == self and await eligible(
+                tx, self.run_id, None, access
             )
 
 
@@ -57,18 +83,53 @@ class SandboxUnavailable(RuntimeError):
     """The observed owner cannot safely open or use this resource."""
 
 
-def _transferable(previous: SandboxRecord, owner: Owner, spec: SandboxSpec) -> None:
+async def _transferable(
+    stores: RuntimeStores,
+    previous: SandboxRecord,
+    owner: Owner,
+    spec: SandboxSpec,
+    access: SandboxAccess | None,
+) -> None:
     if previous.owner_id is None:
         raise SandboxUnavailable("unowned or application-managed sandbox")
-    prior = _OWNER.validate_json(previous.owner_id)
+    # An attached backend still runs with the configuration used at launch.
+    if spec_key(previous.spec) != spec_key(spec):
+        raise SandboxUnavailable("retire the managed sandbox before changing its specification")
+    try:
+        prior = _OWNER.validate_json(previous.owner_id)
+    except ValueError:
+        raise SandboxUnavailable("invalid sandbox owner") from None
     if (
-        prior.agent_id != owner.agent_id
+        not previous.lease_id
+        or previous.sandbox_id != owner.thread_id
+        or prior.id != previous.owner_id
+        or prior.generation < 1
+        or prior.agent_id != owner.agent_id
         or prior.thread_id != owner.thread_id
         or prior.generation > owner.generation
         or (prior.generation == owner.generation and prior.run_id != owner.run_id)
-        or previous.spec.backend != spec.backend
     ):
-        raise SandboxUnavailable("another owner or backend controls this sandbox")
+        raise SandboxUnavailable("another owner controls this sandbox")
+    if prior == owner:
+        return
+    # A smaller number alone does not prove that the previous worker has
+    # stopped writing. Cancellation requires retirement, never inheritance.
+    async with stores.thread_transaction(owner.agent_id, owner.thread_id) as tx:
+        original = await generations.generation(tx, prior.run_id)
+        completion = await tx.receipts.get("completion", prior.run_id)
+        if (
+            not original
+            or original.run_id != prior.run_id
+            or original.number != prior.generation
+            or (original.sandbox and original.sandbox != generations.SandboxGrant(None, access))
+            or not completion
+            or not (event := verified_completion(tx, completion, original))
+            or event.outcome == "cancelled"
+            or await tx.receipts.get("retirement", prior.run_id)
+            or await effects.open_attempts(tx, prior.run_id)
+            or await effects.unresolved(tx, prior.run_id)
+        ):
+            raise SandboxUnavailable("the previous sandbox owner has not settled")
 
 
 async def acquire(
@@ -76,19 +137,29 @@ async def acquire(
     registry: SandboxRegistry,
     owner: Owner,
     spec: SandboxSpec,
+    *,
+    access: SandboxAccess | None = None,
 ) -> Sandbox:
     """A second worker may attach after publication. No provider work holds a store lock."""
+    spec = snapshot(spec)
     registry.provider(spec.backend)
     delay = 0.01
     deadline = time.monotonic() + spec.restore_timeout_s
 
     async def active() -> bool:
-        return await owner.active(stores)
+        return await owner.active(stores, access)
+
+    async def require_change(previous: SandboxRecord | None) -> None:
+        current = await stores.sandboxes.get(owner.thread_id)
+        if current is previous or (current and previous and current.same_lease(previous)):
+            # Retrying this exact comparison can spin until the restore deadline.
+            raise SandboxUnavailable("store rejected an unchanged sandbox lease")
 
     async def provision(reserved: SandboxRecord) -> Sandbox | None:
         try:
             ready = await registry.provision(reserved, active)
         except AllocationClaimed:
+            await require_change(reserved)
             return None
         handle = await registry.use(ready)
         if handle is None:
@@ -103,13 +174,12 @@ async def acquire(
             raise SandboxUnavailable("allocation still awaiting reconciliation")
         previous = await stores.sandboxes.get(owner.thread_id)
         if previous is not None:
-            _transferable(previous, owner, spec)
+            await _transferable(stores, previous, owner, spec, access)
             if previous.transition == "opening":
                 # No provider request until provision claims this exact reservation.
-                if previous.owner_id != owner.id or spec_to_json(previous.spec) != spec_to_json(
-                    spec
-                ):
-                    await stores.sandboxes.forget_if(previous)
+                if previous.owner_id != owner.id:
+                    if not await stores.sandboxes.forget_if(previous):
+                        await require_change(previous)
                     continue
                 if (live := await provision(replace(previous, spec=spec))) is not None:
                     return live
@@ -120,12 +190,13 @@ async def acquire(
                 continue
             if previous.transition:
                 raise SandboxUnavailable(f"sandbox requires reconciliation: {previous.transition}")
-            if previous.owner_id != owner.id or spec_to_json(previous.spec) != spec_to_json(spec):
+            if previous.owner_id != owner.id:
                 # Transfer the durable workspace without changing its backend handle.
-                replacement = replace(previous, owner_id=owner.id, lease_id=uuid4().hex, spec=spec)
+                replacement = replace(previous, owner_id=owner.id, lease_id=uuid4().hex)
                 if not await active():
                     break
                 if not await stores.sandboxes.exchange(previous, replacement):
+                    await require_change(previous)
                     continue
                 registry.discard(previous)
                 previous = replacement
@@ -145,6 +216,7 @@ async def acquire(
         if not await active():
             break
         if not await stores.sandboxes.exchange(previous, reserved):
+            await require_change(previous)
             continue
         if (live := await provision(reserved)) is not None:
             return live
@@ -213,6 +285,10 @@ def _released(row: Receipt | None, owner: generations.Generation) -> bool:
         row is not None
         and row.key == owner.run_id
         and row.state in ("released", "external")
+        and (
+            owner.sandbox is None
+            or (row.state == "external") == (owner.sandbox.sandbox_id is not None)
+        )
         and (row.scope, row.position) == (owner.scope, owner.number)
     )
 
@@ -242,7 +318,8 @@ async def request_release(tx: LockedThread, run_id: str) -> None:
     if owner is None or await tx.receipts.get("retirement", run_id):
         return
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
-    external = thread.sandbox_id is not None
+    grant = owner.sandbox or generations.SandboxGrant.of(thread)
+    external = grant.sandbox_id is not None
     await tx.receipts.put(
         Receipt(
             "retirement",
@@ -278,7 +355,9 @@ async def retire(
         ):
             return False
         if row.state in ("released", "external"):
-            return due_by is None
+            return due_by is None and _released(row, subject)
+        if subject.sandbox and subject.sandbox.sandbox_id is not None:
+            return False
         if due_by is not None and (row.ready_at is None or row.ready_at > due_by):
             return False
         if row.state not in ("pending", "releasing"):

@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Mapping
@@ -25,7 +24,7 @@ from typing import Protocol, runtime_checkable
 from uuid import uuid4
 
 from actant.infra.sandbox.base import Sandbox, SandboxProvider, SandboxSpec
-from actant.infra.sandbox.store import SandboxRecord, SandboxStore, spec_to_json
+from actant.infra.sandbox.store import SandboxRecord, SandboxStore, snapshot, spec_key
 
 # How long a verified handle is served without asking the backend again. A
 # backend reclaims a sandbox after minutes idle, so one verified seconds ago
@@ -84,7 +83,8 @@ class SandboxRegistry:
         it: a live sandbox keeps running as it was opened, and ``spec`` is what it reopens
         with if its backend reclaims it.
         """
-        wanted = _json(spec)
+        spec = snapshot(spec)
+        wanted = spec_key(spec)
         if (
             self._recorded.get(sandbox_id) == wanted
             and (live := await self._verified(sandbox_id)) is not None
@@ -147,9 +147,12 @@ class SandboxRegistry:
         if warm:
             handle = warm.sandbox
         else:
+            before = await self._store.get(record.sandbox_id)
+            if before is None or not before.same_lease(record):
+                raise RuntimeError("sandbox ownership changed before attaching")
             provider = self.provider(record.spec.backend)
             try:
-                handle = await provider.attach(record.spec, record.provider_id)
+                handle = await provider.attach(snapshot(record.spec), record.provider_id)
             except KeyError:
                 self.discard(record)
                 return None
@@ -169,6 +172,7 @@ class SandboxRegistry:
             or reservation.provider_id
         ):
             raise ValueError("expected an empty owned reservation")
+        reservation = replace(reservation, spec=snapshot(reservation.spec))
         task = asyncio.create_task(self._provision(reservation, valid))
         self._allocations.add(task)
         task.add_done_callback(self._provisioned)
@@ -196,12 +200,14 @@ class SandboxRegistry:
             if isinstance(provider, _TaggedProvider):
                 assert reservation.lease_id
                 opened = await provider.open_for_lease(
-                    reservation.spec,
+                    snapshot(reservation.spec),
                     sandbox_id=reservation.sandbox_id,
                     lease_id=reservation.lease_id,
                 )
             else:
-                opened = await provider.open(reservation.spec, sandbox_id=reservation.sandbox_id)
+                opened = await provider.open(
+                    snapshot(reservation.spec), sandbox_id=reservation.sandbox_id
+                )
             if not opened.id:
                 raise RuntimeError("provider did not return an allocation ID")
         except BaseException:
@@ -286,9 +292,9 @@ class SandboxRegistry:
             sandbox = None
             if record is not None:
                 with contextlib.suppress(KeyError):
-                    sandbox = await provider.attach(use, record.provider_id)
+                    sandbox = await provider.attach(snapshot(use), record.provider_id)
             if sandbox is not None and record is not None:
-                if spec is not None and _json(spec) != _json(record.spec):
+                if spec is not None and spec_key(spec) != spec_key(record.spec):
                     updated = replace(record, spec=spec, lease_id=uuid4().hex)
                     if not await self._store.exchange(record, updated):
                         raise RuntimeError(f"sandbox {sandbox_id!r} changed while attaching")
@@ -299,7 +305,7 @@ class SandboxRegistry:
                 if not current.same_lease(record):
                     continue
                 return self._keep(record, sandbox)
-            opened = await provider.open(use, sandbox_id=sandbox_id)
+            opened = await provider.open(snapshot(use), sandbox_id=sandbox_id)
             candidate = SandboxRecord(sandbox_id, opened.id, use, lease_id=uuid4().hex)
             try:
                 published = await self._store.exchange(record, candidate)
@@ -311,6 +317,8 @@ class SandboxRegistry:
                 held = await self._discard_opened(candidate, opened)
                 if held is None:
                     raise KeyError(f"sandbox {sandbox_id} was closed while it was reopened")
+                if record is not None and held.same_lease(record):
+                    raise RuntimeError("store rejected an unchanged sandbox lease")
                 continue
             return self._keep(candidate, opened)
 
@@ -325,7 +333,7 @@ class SandboxRegistry:
 
     def _keep(self, record: SandboxRecord, sandbox: Sandbox) -> Sandbox:
         self._live[record.sandbox_id] = _Verified(sandbox, time.monotonic(), record)
-        self._recorded[record.sandbox_id] = _json(record.spec)
+        self._recorded[record.sandbox_id] = spec_key(record.spec)
         return sandbox
 
     async def close(self, sandbox_id: str) -> None:
@@ -365,7 +373,7 @@ class SandboxRegistry:
             if handle is None:
                 provider = self.provider(closing.spec.backend)
                 try:
-                    handle = await provider.attach(closing.spec, closing.provider_id)
+                    handle = await provider.attach(snapshot(closing.spec), closing.provider_id)
                 except KeyError:
                     return await self._store.forget_if(closing)  # already reclaimed
             if handle.id != closing.provider_id:
@@ -382,7 +390,3 @@ class SandboxRegistry:
             await self._store.exchange(closing, replace(closing, transition="release"))
             return False
         return await self._store.forget_if(closing)
-
-
-def _json(spec: SandboxSpec) -> str:
-    return json.dumps(spec_to_json(spec), sort_keys=True)

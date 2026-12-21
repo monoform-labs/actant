@@ -303,6 +303,7 @@ class RunActivities:
             started,
             scope=delivery_scope(info.namespace, info.task_queue) if info else "",
             notify=self.context.run_completion_handler is not None,
+            sandbox=generations.SandboxGrant.of(thread),
         )
         await lineage.assign(tx, owner, selected.parent)
         await replies.inherit(tx, owner, batch)

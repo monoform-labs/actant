@@ -4,16 +4,17 @@ create it alongside the runtime's tables."""
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from uuid import uuid4
 
-from sqlalchemy import DateTime, MetaData, Text, delete, func, select, update
+from sqlalchemy import DateTime, MetaData, Text, cast, delete, false, func, select, update
 from sqlalchemy.dialects.postgresql import JSONB, insert
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from actant.infra.sandbox.base import SandboxSpec
-from actant.infra.sandbox.store import SandboxRecord, spec_from_json, spec_to_json
+from actant.infra.sandbox.store import SandboxRecord, spec_from_json, spec_to_json, spec_key
 
 
 class SandboxBase(DeclarativeBase):
@@ -73,7 +74,7 @@ class SQLAlchemySandboxStore:
             else:
                 statement = (
                     update(model)
-                    .where(_matches(expected))
+                    .where(await _matches(session, expected))
                     .values(**values, updated_at=datetime.now(UTC))
                 )
             return await session.scalar(statement.returning(model.sandbox_id)) is not None
@@ -83,7 +84,9 @@ class SQLAlchemySandboxStore:
         async with self.session_factory.begin() as session:
             return (
                 await session.scalar(
-                    delete(model).where(_matches(expected)).returning(model.sandbox_id)
+                    delete(model)
+                    .where(await _matches(session, expected))
+                    .returning(model.sandbox_id)
                 )
                 is not None
             )
@@ -128,10 +131,23 @@ class SQLAlchemySandboxStore:
                 )
 
 
-def _matches(record: SandboxRecord):
+async def _matches(session: AsyncSession, record: SandboxRecord):
     model = ActantSandboxModel
+    # Older rows omit fields whose defaults the reader fills in. Decode the
+    # original first, then require the same exact wire value in the final CAS.
+    # This works with both PostgreSQL JSONB and a local SQLite JSON column.
+    wire = cast(model.spec, Text)
+    raw = await session.scalar(select(wire).where(model.sandbox_id == record.sandbox_id))
+    if raw is None:
+        return false()
+    data = json.loads(raw)
+    if data.keys() - spec_to_json(record.spec).keys() or spec_key(
+        spec_from_json(data)
+    ) != spec_key(record.spec):
+        return false()
     return (
         (model.sandbox_id == record.sandbox_id)
+        & (wire == raw)
         & (model.provider_id == record.provider_id)
         & (model.owner_id == record.owner_id)
         & (model.lease_id == record.lease_id)

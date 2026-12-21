@@ -7,11 +7,24 @@ from dataclasses import dataclass, replace
 
 from pydantic import TypeAdapter
 from actant.runtime.temporal.binding import bound_activity
+from actant.infra.sandbox.access import SandboxAccess
 
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.temporal.types import ActivityName, StartedRun
 from actant.runtime.types.threads import AgentThread
+
+
+@dataclass(frozen=True)
+class SandboxGrant:
+    """The selection the thread opened with, retained for access and cleanup."""
+
+    sandbox_id: str | None
+    access: SandboxAccess | None
+
+    @classmethod
+    def of(cls, thread: AgentThread) -> SandboxGrant:
+        return cls(thread.sandbox_id, thread.sandbox_access)
 
 
 @dataclass(frozen=True)
@@ -23,6 +36,7 @@ class Generation:
     started: StartedRun
     scope: str = ""
     notify: bool = False
+    sandbox: SandboxGrant | None = None
 
 
 _GENERATION = TypeAdapter(Generation)
@@ -58,7 +72,13 @@ async def latest_run_id(tx: LockedThread, thread: AgentThread) -> str | None:
 
 
 async def acquire(
-    tx: LockedThread, run_id: str, started: StartedRun, *, scope: str, notify: bool
+    tx: LockedThread,
+    run_id: str,
+    started: StartedRun,
+    *,
+    scope: str,
+    notify: bool,
+    sandbox: SandboxGrant,
 ) -> Generation:
     previous = await current(tx)
     number = previous.number + 1 if previous is not None else 1
@@ -73,6 +93,7 @@ async def acquire(
         started,
         scope,
         notify,
+        sandbox,
     )
     data = _GENERATION.dump_python(owner, mode="json")
     await tx.receipts.put(Receipt("generation", run_id, data, position=number))

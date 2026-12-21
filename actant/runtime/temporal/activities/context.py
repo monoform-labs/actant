@@ -95,10 +95,16 @@ class ActivityContext:
         if not expected or expected != thread.active_run_id or agent.id != thread.agent_id:
             raise resources.SandboxUnavailable("sandbox request belongs to another run")
         if thread.sandbox_id is not None:
-            live = await self.sandboxes.attach(thread.sandbox_id)
-            current = await self.stores.threads.get(thread.agent_id, thread.id)
-            if current.active_run_id != expected or current.sandbox_id != thread.sandbox_id:
-                raise resources.SandboxUnavailable("external sandbox changed owners")
+            sandbox_id, access = thread.sandbox_id, thread.sandbox_access
+
+            async def check() -> None:
+                async with self.stores.thread_transaction(thread.agent_id, thread.id) as tx:
+                    if not await resources.eligible(tx, expected, sandbox_id, access):
+                        raise resources.SandboxUnavailable("external sandbox changed owners")
+
+            await check()
+            live = await self.sandboxes.attach(sandbox_id)
+            await check()
             return live
         if agent.sandbox is None:
             raise ApplicationError(
@@ -110,7 +116,9 @@ class ActivityContext:
             owner = await resources.owner_for(tx, expected)
         if owner is None:
             raise resources.SandboxUnavailable("unknown generation for sandbox request")
-        return await resources.acquire(self.stores, self.sandboxes, owner, agent.sandbox)
+        return await resources.acquire(
+            self.stores, self.sandboxes, owner, agent.sandbox, access=thread.sandbox_access
+        )
 
     def events(
         self,

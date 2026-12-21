@@ -44,6 +44,7 @@ class SandboxRecord:
             and self.owner_id == other.owner_id
             and self.lease_id == other.lease_id
             and self.transition == other.transition
+            and spec_key(self.spec) == spec_key(other.spec)
         )
 
 
@@ -105,6 +106,20 @@ def spec_from_json(data: Mapping[str, Any]) -> SandboxSpec:
     return SandboxSpec(**args)
 
 
+def spec_key(spec: SandboxSpec) -> str:
+    """Retain wire types. Plain dictionary equality considers 1 equal to True."""
+    return json.dumps(spec_to_json(spec), sort_keys=True, allow_nan=False)
+
+
+def snapshot(spec: SandboxSpec) -> SandboxSpec:
+    """Copy the durable configuration while retaining the opaque provider image."""
+    return replace(spec_from_json(spec_to_json(spec)), image=spec.image)
+
+
+def _stored(record: SandboxRecord) -> SandboxRecord:
+    return replace(record, spec=spec_from_json(spec_to_json(record.spec)))
+
+
 def _plain(value: object) -> object:
     if isinstance(value, Mapping):
         return dict(value)
@@ -123,7 +138,8 @@ class InMemorySandboxStore:
         self._records: dict[str, SandboxRecord] = {}
 
     async def get(self, sandbox_id: str) -> SandboxRecord | None:
-        return self._records.get(sandbox_id)
+        record = self._records.get(sandbox_id)
+        return _stored(record) if record else None
 
     async def exchange(self, expected: SandboxRecord | None, new: SandboxRecord) -> bool:
         if not new.lease_id or (expected and expected.sandbox_id != new.sandbox_id):
@@ -134,7 +150,7 @@ class InMemorySandboxStore:
                 return False
         elif expected is None or not current.same_lease(expected):
             return False
-        self._records[new.sandbox_id] = replace(new, spec=replace(new.spec, image=None))
+        self._records[new.sandbox_id] = _stored(new)
         return True
 
     async def forget_if(self, expected: SandboxRecord) -> bool:
@@ -149,12 +165,12 @@ class InMemorySandboxStore:
     ) -> SandboxRecord | None:
         current = self._records.get(sandbox_id)
         if current and (current.owner_id or current.transition):
-            return current
+            return _stored(current)
         if (current.provider_id if current is not None else None) == expected:
             await self.exchange(
                 current, SandboxRecord(sandbox_id, provider_id, spec, lease_id=uuid4().hex)
             )
-        return self._records.get(sandbox_id)
+        return await self.get(sandbox_id)
 
     async def forget(self, sandbox_id: str) -> None:
         current = self._records.get(sandbox_id)

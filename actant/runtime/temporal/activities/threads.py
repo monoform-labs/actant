@@ -102,17 +102,15 @@ class ThreadActivities:
             if owner:
                 await resources.reached_cleanup(tx, owner.run_id)
                 await stops.acknowledge(tx, owner.run_id, descendants=descendants)
-        released = True
-        if thread.sandbox_id is None:
-            if owner is not None:
-                released = await resources.retire(
-                    stores,
-                    self.context.sandboxes,
-                    Due(payload.agent_id, payload.thread_id, owner.run_id),
-                )
-            else:
-                released = await resources.release(
-                    stores, self.context.sandboxes, payload.thread_id, None
-                )
+        if owner is not None:
+            released = await resources.retire(
+                stores,
+                self.context.sandboxes,
+                Due(payload.agent_id, payload.thread_id, owner.run_id),
+            )
+        else:
+            released = thread.sandbox_id is not None or await resources.release(
+                stores, self.context.sandboxes, payload.thread_id, None
+            )
         async with stores.thread_transaction(payload.agent_id, payload.thread_id) as tx:
             await stops.acknowledge(tx, payload.run_id, cleanup=released, descendants=descendants)

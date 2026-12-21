@@ -143,6 +143,28 @@ async def test_validate_blocks_reports_only_the_rows_that_do_not_validate(
     assert "image.source.type" in errors
 
 
+async def test_sandbox_compare_handles_a_legacy_spec_without_discarding_unknown_fields(
+    stores: SQLAlchemyRuntimeStores,
+) -> None:
+    from dataclasses import replace
+    from actant.infra.sandbox.postgres import ActantSandboxModel
+
+    async with stores.messages.session_factory() as session, session.begin():
+        for key, spec in [
+            ("legacy", {"backend": "test"}),
+            ("future", {"backend": "test", "future": True}),
+        ]:
+            session.add(ActantSandboxModel(sandbox_id=key, provider_id="one", spec=spec))
+    for key in ("legacy", "future"):
+        current = await stores.sandboxes.get(key)
+        assert current
+        held = replace(current, lease_id="lease")
+        assert await stores.sandboxes.exchange(current, held) == (key == "legacy")
+        assert await stores.sandboxes.forget_if(held if key == "legacy" else current) == (
+            key == "legacy"
+        )
+
+
 async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:

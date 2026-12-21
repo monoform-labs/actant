@@ -147,14 +147,23 @@ async def test_worker_retires_a_failed_close_without_repeating_the_stop(stores):
     provider = create_autospec(SandboxProvider, instance=True)
     live = SimpleNamespace(id="id", close=AsyncMock(side_effect=[TimeoutError, None]))
     provider.open.return_value = provider.attach.return_value = live
-    model = PausedModel()
+
+    class WithSandbox(PausedModel):
+        async def complete(self, *args, **kwargs):
+            assert await ctx.sandbox_for(agent, await stores.threads.get("a", "t")) is live
+            return await super().complete(*args, **kwargs)
+
+    model = WithSandbox()
     ctx = context(stores, model, sandboxes=SandboxRegistry({"test": provider}, stores.sandboxes))
     agent = replace(await ctx.agent("a", "t"), sandbox=SandboxSpec(backend="test"))
     async with worker(ctx) as (runtime, send):
         try:
             first = await send("start")
             await wait(model.entered[0])
-            await ctx.sandbox_for(agent, await stores.threads.get("a", "t"))
+            # This test driver does not own the worker's execution.
+            with pytest.raises(resources.SandboxUnavailable):
+                await ctx.sandbox_for(agent, await stores.threads.get("a", "t"))
+            provider.open.assert_awaited_once()
             stop = await runtime.cancel_thread("a", "t", operation_id="stable")
             assert await terminal(first) == "cancelled"
             incomplete = await runtime.cancellation_receipt("a", "t", "stable")
