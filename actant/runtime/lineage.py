@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 from pydantic import StrictInt, TypeAdapter, ValidationError
 
@@ -285,9 +285,8 @@ async def _attach(
     await tx.receipts.put(link)
 
 
-@runtime_checkable
 class _ParentProbe(Protocol):
-    async def queued_parents_match(self, link: Receipt, *, state: str) -> bool: ...
+    async def __call__(self, link: Receipt, *, state: str) -> bool: ...
 
 
 async def _check_pending(
@@ -295,15 +294,14 @@ async def _check_pending(
 ) -> None:
     # Only exact equality to a known valid encoding can prove agreement. Older encodings,
     # damaged positions and automatic continuations all go through the ordered decoder.
-    if isinstance(tx.receipts, _ParentProbe):
-        if _decode(
-            link, position=link.position
-        ) == related and await tx.receipts.queued_parents_match(
-            link, state=SubmissionState.ACCEPTED
-        ):
+    probe: _ParentProbe | None = getattr(tx.receipts, "queued_parents_match", None)
+    if probe is not None and _decode(link, position=link.position) == related:
+        if await probe(link, state=SubmissionState.ACCEPTED) is True:
             return
     pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
     earlier = [row for row in pending if row.key != link.key]
+    if not earlier:
+        return
     parents = await read_many(tx.receipts, "parent", [row.key for row in earlier])
     for row in earlier:
         other = _decode(parents.get(row.key), position=row.position)
