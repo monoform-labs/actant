@@ -158,8 +158,9 @@ async def test_replacement_while_resolving_legacy_execution_aborts_cancel(
 
 
 @pytest.mark.parametrize("when", ["before_check", "before_rpc"])
+@pytest.mark.parametrize("descendants", [False, True])
 async def test_cancel_cannot_follow_a_queued_message_into_another_logical_run(
-    runtime_stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch, when: str
+    runtime_stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch, when: str, descendants: bool
 ) -> None:
     entered, ready = [asyncio.Event(), asyncio.Event()], [asyncio.Event(), asyncio.Event()]
     waiting, proceed = asyncio.Event(), asyncio.Event()
@@ -196,6 +197,8 @@ async def test_cancel_cannot_follow_a_queued_message_into_another_logical_run(
     agent = _agent(Paused([FakeResponse(text="one"), FakeResponse(text="two")]))
     ctx = ActivityContext(stores=runtime_stores, resolve_agent=static_agents({agent.id: agent}))
     async with running_runtime(ctx) as runtime:
+        if descendants:
+            ctx.cancel_descendants = runtime._cancel_descendants
         key = await runtime.send_message(agent.id, "t", "first")
         handle = runtime.client.get_workflow_handle(key)
         await asyncio.wait_for(entered[0].wait(), 10)
@@ -208,14 +211,24 @@ async def test_cancel_cannot_follow_a_queued_message_into_another_logical_run(
             await asyncio.wait_for(entered[1].wait(), 10)
             current = (await handle.describe()).run_id
             proceed.set()
-            await asyncio.wait_for(request, 10)
+            stopped = await asyncio.wait_for(request, 10)
             ready[1].set()
             assert await asyncio.wait_for(handle.result(), 10) == "stopped"
             assert cancelled == ([first] if when == "before_rpc" else [])
-            assert (current != first) == (when == "before_rpc")
+            # The durable stop is visible before either delayed RPC. The
+            # selected run hands off without committing its late answer.
+            assert current != first
+            assert stopped.execution_id == first and stopped.acknowledged
+            assert stopped.cleanup_complete and stopped.descendants_complete == descendants
+            assert stopped.state == ("confirmed" if descendants else "accepted")
+            queued = await runtime.message_receipt(agent.id, "t", key="queued")
+            assert queued and queued.execution_id == current and queued.state == "completed"
+            assert queued.run_id and stopped.run_id and queued.run_id != stopped.run_id
+            assert (await runtime_stores.runs.get(stopped.run_id)).status == RunStatus.CANCELLED
+            assert (await runtime_stores.runs.get(queued.run_id)).status == RunStatus.IDLE
             assert (await runtime_stores.threads.get(agent.id, "t")).status == ThreadStatus.IDLE
             rows = await runtime_stores.messages.list_for_thread(agent.id, "t")
-            assert [m.content for m in rows] == ["first", "one", "second", "two"]
+            assert [m.content for m in rows] == ["first", "second", "two"]
             first_history = await runtime.client.get_workflow_handle(
                 key, run_id=first
             ).fetch_history()
