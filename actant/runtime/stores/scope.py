@@ -4,9 +4,8 @@ import asyncio
 from collections.abc import AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 
+from actant.runtime.interfaces.stores import Identity as Identity
 from actant.tools.calls import ToolCallRecord
-
-Identity = tuple[str, str]
 
 
 class LockOrder:
