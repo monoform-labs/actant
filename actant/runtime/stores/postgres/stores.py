@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, and_, case, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -106,6 +106,11 @@ class SQLAlchemyThreadStore(ProjectionStore):
             return [thread_from_row(row) for row in rows.scalars().all()]
 
 
+def _run_order():
+    m = ActantRunModel
+    return m.position.desc().nulls_last(), m.created_at.desc(), m.run_id.desc()
+
+
 class SQLAlchemyRunStore(ProjectionStore):
     async def create(
         self, agent_id: str, thread_id: str, *, run_id: str, max_turns: int
@@ -116,7 +121,8 @@ class SQLAlchemyRunStore(ProjectionStore):
             await session.execute(
                 insert(ActantRunModel)
                 .values(
-                    # Keep the operator-facing timeline in acquisition order.
+                    # Positions order retained rows. Generations remain the durable owner.
+                    position=_after_history(ActantRunModel, agent_id, thread_id),
                     # PostgreSQL now() predates a wait for the owner lock.
                     created_at=datetime.now(UTC)
                     if session.get_bind().dialect.name == "sqlite"
@@ -144,7 +150,7 @@ class SQLAlchemyRunStore(ProjectionStore):
             return await session.scalar(
                 select(ActantRunModel.run_id)
                 .where(ActantRunModel.agent_id == agent_id, ActantRunModel.thread_id == thread_id)
-                .order_by(ActantRunModel.created_at.desc())
+                .order_by(*_run_order())
                 .limit(1)
             )
 
@@ -170,7 +176,7 @@ class SQLAlchemyRunStore(ProjectionStore):
                     ActantRunModel.agent_id == agent_id,
                     ActantRunModel.thread_id == thread_id,
                 )
-                .order_by(ActantRunModel.created_at.desc())
+                .order_by(*_run_order())
             )
             return [run_from_row(row) for row in rows.scalars()]
 
@@ -195,6 +201,17 @@ class SQLAlchemyRunStore(ProjectionStore):
             model.updated_at = datetime.now(UTC)
 
 
+def _after_history(
+    model: type[ActantMessageModel] | type[ActantRunModel], agent_id: str, thread_id: str
+):
+    """The owner lock serializes this read with every append."""
+    return (
+        select(func.coalesce(func.max(model.position), 0) + 1)
+        .where(model.agent_id == agent_id, model.thread_id == thread_id)
+        .scalar_subquery()
+    )
+
+
 async def _next_position(session: AsyncSession, agent_id: str, thread_id: str) -> int:
     """Advance the transcript cursor with its append, even after history retention."""
     model = ActantReceiptModel
@@ -203,14 +220,19 @@ async def _next_position(session: AsyncSession, agent_id: str, thread_id: str) -
         thread_id=thread_id,
         kind="sequence",
         key="messages",
-        position=1,
+        position=_after_history(ActantMessageModel, agent_id, thread_id),
         state="",
         data={},
         scope="",
     )
     statement = create.on_conflict_do_update(
         index_elements=["agent_id", "thread_id", "kind", "key"],
-        set_={"position": model.position + 1},
+        set_={
+            "position": case(
+                (model.position < create.excluded.position, create.excluded.position),
+                else_=model.position + 1,
+            )
+        },
     )
     return (await session.execute(statement.returning(model.position))).scalar_one()
 

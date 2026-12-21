@@ -92,13 +92,15 @@ def _upgrade_sqlite(connection: Connection) -> None:
         for name in ("owner_id", "lease_id", "transition"):
             if name not in fields:
                 connection.exec_driver_sql(f"ALTER TABLE actant_sandboxes ADD COLUMN {name} TEXT")
-    messages = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(actant_messages)")}
-    if messages:
-        if "position" not in messages:
-            connection.exec_driver_sql("ALTER TABLE actant_messages ADD COLUMN position BIGINT")
+    for table in ("actant_messages", "actant_runs"):
+        columns = {row[1] for row in connection.exec_driver_sql(f"PRAGMA table_info({table})")}
+        if not columns:
+            continue
+        if "position" not in columns:
+            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN position BIGINT")
         connection.exec_driver_sql(
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_actant_messages_position "
-            "ON actant_messages (agent_id, thread_id, position)"
+            f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{table}_position "
+            f"ON {table} (agent_id, thread_id, position)"
         )
 
 
@@ -128,6 +130,11 @@ class ActantThreadModel(ActantRuntimeBase):
 
 class ActantRunModel(ActantRuntimeBase):
     __tablename__ = "actant_runs"
+    __table_args__ = (
+        Index("ux_actant_runs_position", "agent_id", "thread_id", "position", unique=True),
+    )
+
+    position: Mapped[int | None] = mapped_column(BigInteger)
 
     run_id: Mapped[str] = mapped_column(Text, primary_key=True)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
