@@ -95,6 +95,10 @@ jobs:
           if-no-files-found: warn
 
   package:
+    outputs:
+      rehearsal: ${{ steps.release.outputs.changed }}
+      package-id: ${{ steps.package.outputs.artifact-id }}
+      manifest: ${{ steps.files.outputs.manifest }}
     runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
@@ -166,25 +170,26 @@ jobs:
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Record the checked distributions
+        if: steps.release.outputs.changed == 'true'
+        id: files
+        run: |
+          {
+            echo 'manifest<<END_FILES'
+            sha256sum dist/*.whl dist/*.tar.gz
+            echo 'END_FILES'
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.release.outputs.changed == 'true'
         id: package
         with:
           name: rehearsal-${{ github.run_attempt }}
-          path: dist/
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
           if-no-files-found: error
           retention-days: 1
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        if: steps.release.outputs.changed == 'true'
-        with:
-          artifact-ids: ${{ steps.package.outputs.artifact-id }}
-          path: ${{ runner.temp }}/distributions
-          digest-mismatch: error
-
-      - name: Compare downloaded distributions with the checked files
-        if: steps.release.outputs.changed == 'true'
-        run: diff --recursive --brief dist/ "$RUNNER_TEMP/distributions/"
 
   demo:
     runs-on: ubuntu-26.04
@@ -298,3 +303,27 @@ jobs:
             echo "docs job did not succeed"
             exit 1
           fi
+
+      # Exercise the same cross-job transfer as the release workflow.
+      - name: Require the rehearsal artifact
+        if: needs.package.outputs.rehearsal == 'true'
+        env:
+          PACKAGE_ID: ${{ needs.package.outputs.package-id }}
+        run: test -n "$PACKAGE_ID"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.package.outputs.rehearsal == 'true'
+        with:
+          artifact-ids: ${{ needs.package.outputs.package-id }}
+          path: dist/
+          digest-mismatch: error
+
+      - name: Verify downloaded files against the build
+        if: needs.package.outputs.rehearsal == 'true'
+        env:
+          MANIFEST: ${{ needs.package.outputs.manifest }}
+        run: |
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          test "${#files[@]}" = 2
+          sha256sum --strict --check - <<< "$MANIFEST"

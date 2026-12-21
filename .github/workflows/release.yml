@@ -11,6 +11,7 @@ jobs:
       contents: read
     outputs:
       package-id: ${{ steps.package.outputs.artifact-id }}
+      manifest: ${{ steps.files.outputs.manifest }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -36,11 +37,22 @@ jobs:
       - name: Check distribution metadata
         run: uvx twine==7.0.0 check dist/*
 
+      - name: Record the checked distributions
+        id: files
+        run: |
+          {
+            echo 'manifest<<END_FILES'
+            sha256sum dist/*.whl dist/*.tar.gz
+            echo 'END_FILES'
+          } >> "$GITHUB_OUTPUT"
+
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         id: package
         with:
           name: python-package-distributions-${{ github.run_attempt }}
-          path: dist/
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
           if-no-files-found: error
 
   publish:
@@ -63,5 +75,14 @@ jobs:
           artifact-ids: ${{ needs.build.outputs.package-id }}
           path: dist/
           digest-mismatch: error
+
+      - name: Verify downloaded files against the build
+        env:
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+        run: |
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          test "${#files[@]}" = 2
+          sha256sum --strict --check - <<< "$MANIFEST"
 
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
