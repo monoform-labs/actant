@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -168,17 +167,25 @@ async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(tmp_path: 
 
 @pytest.mark.asyncio
 async def test_registry_keys_never_wait_on_each_other(tmp_path: Path) -> None:
-    provider = _Recording(tmp_path, latency_s=0.05)
+    keys = [f"t{i}" for i in range(100)]
+    arrived = asyncio.Barrier(len(keys))
+
+    class ConcurrentProvider(_Recording):
+        async def attach(self, spec: SandboxSpec, provider_id: str) -> Sandbox:
+            # No attach can finish until every independent key has reached the provider.
+            await arrived.wait()
+            return await super().attach(spec, provider_id)
+
+    provider = ConcurrentProvider(tmp_path)
     spec = SandboxSpec(backend="fake")
     registry = SandboxRegistry({"fake": provider}, InMemorySandboxStore())
-    keys = [f"t{i}" for i in range(100)]
-    await asyncio.gather(*(registry.open(k, spec) for k in keys))
+    opened = await asyncio.gather(*(registry.open(k, spec) for k in keys))
     _expire(registry)
 
-    started = time.monotonic()
-    await asyncio.gather(*(registry.attach(k) for k in keys))
-    assert len(provider.attached) == 100
-    assert time.monotonic() - started < 0.5  # serialized, it would take 5 s
+    async with asyncio.timeout(10):
+        attached = await asyncio.gather(*(registry.attach(k) for k in keys))
+    assert [handle.id for handle in attached] == [handle.id for handle in opened]
+    assert len(provider.attached) == len(keys)
 
 
 @pytest.mark.asyncio
