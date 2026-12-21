@@ -10,6 +10,7 @@ import actant.runtime.admission as admission
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, MessageStore
 from actant.runtime.temporal.types import RunTurnInput, TurnResult
+from actant.tools.calls import ToolCallRecord
 
 _RESULT = TypeAdapter(TurnResult)
 
@@ -102,7 +103,7 @@ async def _reserve(
     return True
 
 
-async def _select(tx: LockedThread, payload: RunTurnInput) -> None:
+async def select_turn(tx: LockedThread, payload: RunTurnInput) -> None:
     """A run can advance the slot, but two turn IDs cannot compete for it."""
     selected = await tx.receipts.get("turn_head", payload.run_id)
     if selected is not None and selected.position >= payload.turn_index:
@@ -123,7 +124,7 @@ async def decision(
     if row is None or row.state == "preparing":
         if starting:
             await admission.verify_batch(tx, payload.run_id, payload.new_messages)
-            await _select(tx, payload)
+            await select_turn(tx, payload)
             if not await _reserve(tx, payload, row, count):
                 raise ValueError("a pending turn cannot shorten its input batch")
         return None
@@ -148,11 +149,41 @@ async def _return_suffix(
         return
     # A new suffix is possible during compaction, before the workflow
     # advances. A later turn owns any newly claimed messages after that.
-    await _select(tx, payload)
+    await select_turn(tx, payload)
     extra = payload.new_messages[count + len(previous) :]
     await admission.verify_inputs(tx, payload.run_id, extra)
     await admission.release(tx, payload.run_id, extra)
     await tx.receipts.put(replace(row, data={**row.data, "released": released}))
+
+
+async def offered(tx: LockedThread, record: ToolCallRecord) -> bool:
+    """A resolver reload cannot retroactively grant a tool the model never saw."""
+    row = await tx.receipts.get("turn", record.turn_id)
+    if row is None:
+        return True  # Standalone calls and legacy workers have no turn receipt.
+    if (
+        row.state != "answered"
+        or row.data["run_id"] != record.run_id
+        or row.position != record.turn_index
+    ):
+        return False
+    if "permitted" in row.data:
+        permitted = row.data["permitted"]
+        if not isinstance(permitted, list) or record.id not in permitted:
+            return False
+    result = _RESULT.validate_python(row.data["result"])
+    return any(
+        (call.id, call.name, call.group_id, call.run_id, call.turn_id, call.turn_index)
+        == (
+            record.id,
+            record.name,
+            record.group_id,
+            record.run_id,
+            record.turn_id,
+            record.turn_index,
+        )
+        for call in result.tool_calls
+    )
 
 
 async def decide(
@@ -162,6 +193,7 @@ async def decide(
     *,
     ordinal: int,
     revision: str | None = None,
+    offered_names: frozenset[str] | None = None,
     unconsumed: int = 0,
 ) -> None:
     """The caller holds the same lock for writing the transcript and counters."""
@@ -176,6 +208,9 @@ async def decide(
     )
     await admission.release(tx, payload.run_id, payload.new_messages[count:])
     fingerprints = _inputs(payload)
+    grants = {}
+    if offered_names is not None and result.tool_calls:
+        grants["permitted"] = [call.id for call in result.tool_calls if call.name in offered_names]
     await tx.receipts.put(
         Receipt(
             "turn",
@@ -189,6 +224,7 @@ async def decide(
                 "revision": revision,
                 "ordinal": ordinal,
                 "result": _RESULT.dump_python(result, mode="json"),
+                **grants,
             },
             state="held" if result.held else "answered",
             position=payload.turn_index,

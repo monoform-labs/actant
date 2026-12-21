@@ -16,6 +16,7 @@ from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.temporal.activities.decisions import offered
 from actant.runtime.temporal.types import (
     ActivityName,
     AdmitDecision,
@@ -64,8 +65,9 @@ class ToolActivities:
             return AdmitOutcome(record.id, AdmitDecision.DENY)
         if record.status != ToolCallStatus.REQUESTED:
             return _admission_from_record(record)
+        permitted = await self._offered(record)
         try:
-            outcome = await self._classify(payload, record)
+            outcome = await self._classify(payload, record, permitted)
         except Exception as exc:  # noqa: BLE001 -- application code
             outcome = AdmitOutcome(record.id, AdmitDecision.DENY, f"admission_error: {exc}")
 
@@ -108,14 +110,28 @@ class ToolActivities:
             )
         return outcome
 
-    async def _classify(self, payload: AdmitInput, record: ToolCallRecord) -> AdmitOutcome:
-        agent = await self.context.agent(payload.agent_id, payload.thread_id)
+    async def _offered(self, record: ToolCallRecord) -> bool:
+        async with self.context.stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+            return await offered(tx, record)
+
+    async def _resolve(
+        self, record: ToolCallRecord, permitted: bool
+    ) -> tuple[AgentDefinition, Tool]:
+        if not permitted:
+            raise ValueError("Tool was not offered for this request")
+        agent = await self.context.agent(record.agent_id, record.thread_id)
+        tool = agent.allowed_tool(record.name)
+        if tool is None:
+            raise ValueError(f"Tool {record.name} not found")
+        return agent, tool
+
+    async def _classify(
+        self, payload: AdmitInput, record: ToolCallRecord, permitted: bool
+    ) -> AdmitOutcome:
+        agent, tool = await self._resolve(record, permitted)
         latest = await self.context.stores.tool_calls.get(record.id)
         if latest != record:
             return _admission_from_record(latest)
-        tool = agent.tools.get(record.name)
-        if tool is None:
-            return AdmitOutcome(record.id, AdmitDecision.DENY, f"Tool {record.name} not found")
         try:
             invocation = await tool.build(
                 record.args, await self._call_context(agent, tool, record)
@@ -165,11 +181,9 @@ class ToolActivities:
             return ExecuteOutcome(record.id, ExecuteStatus.FAILED)
 
         async with heartbeating():
+            permitted = await self._offered(record)
             try:
-                agent = await self.context.agent(payload.agent_id, payload.thread_id)
-                tool = agent.tools.get(record.name)
-                if tool is None:
-                    raise ValueError(f"Tool {record.name} not found")
+                agent, tool = await self._resolve(record, permitted)
             except Exception as exc:  # noqa: BLE001 -- application resolver
                 setup = await self._claim(record, retry_safe=False)
                 if not setup:
@@ -368,6 +382,7 @@ class ToolActivities:
             else None
         )
         # A setup retry must carry the same decision. A timeout cannot replace an approval.
+        permitted = await self._offered(record)
         decision = json.dumps(resolution.to_dict() if resolution else None, sort_keys=True)
         setup = await self._claim(
             record, retry_safe=False, decision_id=sha256(decision.encode()).hexdigest()
@@ -379,10 +394,7 @@ class ToolActivities:
                 record, setup, ToolResult.fail("Deferred tool resolution timed out")
             )
         try:
-            agent = await self.context.agent(record.agent_id, record.thread_id)
-            tool = agent.tools.get(record.name)
-            if tool is None:
-                raise ValueError(f"Tool {record.name} not found")
+            agent, tool = await self._resolve(record, permitted)
             callback = getattr(tool, "on_resolve", None)
             ctx = (
                 await self._call_context(agent, tool, record, invocation_token=setup.token)

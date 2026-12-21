@@ -11,7 +11,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError, is_cancelled_exception
 
 from actant.agents import AgentDefinition
-from actant.infra.blocks import BLOCKS, Block, CompactionBlock
+from actant.infra.blocks import Block, CompactionBlock
 from actant.infra.assets import AssetContext
 from actant.llm.assets import prepare_messages
 from actant.infra.temporal import heartbeating
@@ -49,6 +49,7 @@ from actant.runtime.notifications import (
 )
 from actant.runtime.gate import TurnStart
 import actant.runtime.temporal.activities.budgets as budgets
+import actant.runtime.temporal.activities.turn_inputs as turn_inputs
 from actant.runtime.interfaces.stores import LockedThread, RunIdReserved, ThreadProjections
 import actant.runtime.temporal.activities.summary_jobs as summary_jobs
 import actant.runtime.temporal.generations as generations
@@ -63,6 +64,7 @@ from actant.runtime.temporal.activities.decisions import (
     preparing,
     require_revision,
     reserve_inputs,
+    select_turn,
 )
 from actant.runtime.temporal.types import (
     ActivityName,
@@ -435,16 +437,7 @@ class RunActivities:
         # A compacting thread measures before storing new messages, so that when
         # it compacts they land after the compaction row.
         measuring = compaction is not None and not payload.compacted
-        inbound = [
-            Message(
-                role="user",
-                content=list(BLOCKS.validate_python(msg.content))
-                if isinstance(msg.content, list)
-                else msg.content,
-                tag=msg.tag,
-            )
-            for msg in payload.new_messages
-        ]
+        inbound = turn_inputs.messages(payload)
         if not measuring:
             if not await self._append_inbound(payload, inbound, events):
                 return await self._finish_turn(payload, agent, events)
@@ -572,13 +565,22 @@ class RunActivities:
         phases.end("events")
         phases.log(payload.agent_id, payload.turn_index)
         attempt.stream = events
+        offered_names = frozenset(agent.tools.names_for(agent.tool_allowlist))
         assistant = await agent.complete(
             context.messages,
             events,
             final_turn=budgets.next_ordinal(payload, run) >= run.max_turns,
         )
 
-        return await self._finish_turn(payload, agent, events, assistant, ahead, revision=revision)
+        return await self._finish_turn(
+            payload,
+            agent,
+            events,
+            assistant,
+            ahead,
+            revision=revision,
+            offered_names=offered_names,
+        )
 
     async def _still_pending(self, payload: RunTurnInput, *, revision: str | None = None) -> bool:
         async with self.context.stores.thread_transaction(
@@ -606,6 +608,7 @@ class RunActivities:
         ahead: CompactionTrigger | None = None,
         *,
         revision: str | None = None,
+        offered_names: frozenset[str] | None = None,
     ) -> TurnResult:
         """Commit a fresh answer or recover the one that already won this turn."""
         reminded = False
@@ -638,7 +641,7 @@ class RunActivities:
                     stored = await tx.messages.list_for_turn(
                         payload.agent_id, payload.thread_id, payload.turn_id
                     )
-                    unconsumed = _unconsumed(payload, stored)
+                    unconsumed = turn_inputs.unconsumed(payload, stored)
                 return TurnResult(
                     payload.turn_id,
                     payload.turn_index,
@@ -657,8 +660,10 @@ class RunActivities:
                 )
                 if answer < 0:
                     return _stale_turn(payload)
+                await admission.verify_batch(tx, payload.run_id, payload.new_messages)
+                await select_turn(tx, payload)
                 records = await stored_calls(tx, payload, stored[answer])
-                unconsumed = _unconsumed(payload, stored[:answer])
+                unconsumed = turn_inputs.unconsumed(payload, stored[:answer])
                 reminded = any(
                     m.role == "user" and m.content == FINISH_REMINDER for m in stored[answer + 1 :]
                 )
@@ -680,6 +685,7 @@ class RunActivities:
                 result,
                 ordinal=run.turn_count,
                 revision=revision,
+                offered_names=offered_names if assistant is not None else None,
                 unconsumed=unconsumed,
             )
 
@@ -1132,12 +1138,7 @@ class RunActivities:
                 return False
             if not await reserve_inputs(tx, payload):
                 return False
-            users = [m for m in stored if m.role == "user"]
-            if len(users) > len(inbound) or any(
-                (m.content, m.tag) != (incoming.content, incoming.tag)
-                for m, incoming in zip(users, inbound, strict=False)
-            ):
-                raise ValueError("stored messages do not match the turn input")
+            users = turn_inputs.prefix(stored, inbound)
             pending = inbound[len(users) :]
             for incoming, written in zip(inbound, users, strict=False):
                 incoming.id = written.id
@@ -1461,13 +1462,6 @@ def _can_start(
         and run.stop_reason is None
         and thread.turn_count == payload.turn_index - 1
     )
-
-
-def _unconsumed(payload: RunTurnInput, stored: list[Message]) -> int:
-    """Only a post-summary batch can grow after the first attempt."""
-    if not (payload.compacted or payload.admitted):
-        return 0
-    return max(0, len(payload.new_messages) - sum(m.role == "user" for m in stored))
 
 
 def _cancelled_turn(payload: RunTurnInput) -> TurnResult:
