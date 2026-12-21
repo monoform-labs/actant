@@ -17,8 +17,9 @@ from actant.runtime.stores.postgres import (
 
 
 def test_sqlalchemy_metadata_declares_runtime_tables() -> None:
-    """Schema is projection-only — coordination tables removed."""
+    """Runtime projections include per-thread admission and recovery receipts."""
     assert set(ACTANT_RUNTIME_METADATA.tables) == {
+        "actant_receipts",
         "actant_threads",
         "actant_runs",
         "actant_messages",
