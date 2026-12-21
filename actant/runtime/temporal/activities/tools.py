@@ -182,7 +182,9 @@ class ToolActivities:
             if not setup:
                 return await self._observed(record)
             try:
-                ctx = await self._call_context(agent, tool, record, payload.context)
+                ctx = await self._call_context(
+                    agent, tool, record, payload.context, invocation_token=setup.token
+                )
                 with calling(ctx):
                     invocation = await tool.build(record.args, ctx)
             except Exception as exc:  # noqa: BLE001
@@ -269,6 +271,8 @@ class ToolActivities:
         tool: object,
         record: ToolCallRecord,
         context: Mapping[str, Any] | None = None,
+        *,
+        invocation_token: str | None = None,
     ) -> CallContext:
         """What the tool is being built for. The sandbox is opened only for tools
         that declared they need it, so a plain tool never waits on one."""
@@ -283,6 +287,7 @@ class ToolActivities:
             tool_call_id=record.id,
             turn_id=record.turn_id,
             operation_id=effects.operation_id(record),
+            invocation_token=invocation_token,
             sandbox=sandbox,
             sandbox_access=None
             if sandbox is None
@@ -379,7 +384,11 @@ class ToolActivities:
             if tool is None:
                 raise ValueError(f"Tool {record.name} not found")
             callback = getattr(tool, "on_resolve", None)
-            ctx = await self._call_context(agent, tool, record) if callable(callback) else None
+            ctx = (
+                await self._call_context(agent, tool, record, invocation_token=setup.token)
+                if callable(callback)
+                else None
+            )
         except Exception as exc:  # noqa: BLE001 -- setup failed before the callback
             return await self._settle(record, setup, ToolResult.fail(f"on_resolve failed: {exc}"))
 

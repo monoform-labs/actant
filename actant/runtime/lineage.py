@@ -134,7 +134,13 @@ async def read(
 
 
 async def _resolve(
-    tx: LockedThread, parent: LockedThread | None, thread_id: str | None, run_id: str | None
+    tx: LockedThread,
+    parent: LockedThread | None,
+    thread_id: str | None,
+    run_id: str | None,
+    *,
+    scope: str,
+    parent_workflows: tuple[str, ...],
 ) -> Parent:
     if parent is None:
         if run_id is not None:
@@ -146,6 +152,12 @@ async def _resolve(
         raise LineageConflict("a thread cannot be its own parent")
     thread = await parent.threads.get(parent.agent_id, parent.thread_id)
     owner = await generations.current(parent)
+    if owner and (
+        owner != await generations.generation(parent, owner.run_id)
+        or (owner.scope and owner.scope != scope)
+        or (owner.workflow_id and owner.workflow_id not in parent_workflows)
+    ):
+        raise LineageConflict("the parent owner cannot supervise this child on this route")
     current = await generations.latest_run_id(parent, thread)
     if current is None and await parent.receipts.get("sequence", "inbox"):
         raise LineageConflict("a queued parent has no owning run yet")
@@ -168,48 +180,55 @@ async def admit(
     scope: str,
     workflow_id: str,
     parent: LockedThread | None = None,
+    parent_workflows: tuple[str, ...] = (),
     run_id: str | None = None,
     turn_id: str | None = None,
     tool_call_id: str | None = None,
 ) -> tuple[MessageReceipt, bool]:
     pending = await prepare(tx, settings, message, scope=scope, workflow_id=workflow_id)
-    await _attach(
+    receipt = pending.receipt
+    if not pending.rows:
+        saved = await read(tx, "parent", receipt.request_id, position=receipt.position)
+        if saved is None and (
+            parent is not None
+            or run_id is not None
+            or turn_id is not None
+            or tool_call_id is not None
+        ):
+            raise MessageConflict(receipt)
+        if saved and (
+            saved.thread_id != settings.parent_thread_id
+            or (parent is not None and saved.agent_id != parent.agent_id)
+            or (run_id is not None and run_id != saved.run_id)
+            or (turn_id is not None and turn_id != saved.turn_id)
+            or (tool_call_id is not None and tool_call_id != saved.tool_call_id)
+        ):
+            raise MessageConflict(receipt)
+        return receipt, False
+
+    related = await _resolve(
         tx,
-        pending.receipt,
-        created=bool(pending.rows),
-        thread_id=settings.parent_thread_id,
-        parent=parent,
-        run_id=run_id,
-        turn_id=turn_id,
-        tool_call_id=tool_call_id,
+        parent,
+        settings.parent_thread_id,
+        run_id,
+        scope=scope,
+        parent_workflows=parent_workflows,
     )
+    await _attach(tx, receipt, related, parent=parent, turn_id=turn_id, tool_call_id=tool_call_id)
     return await pending.publish()
 
 
 async def _attach(
     tx: LockedThread,
     receipt: MessageReceipt,
+    related: Parent,
     *,
-    created: bool,
-    thread_id: str | None,
     parent: LockedThread | None,
-    run_id: str | None,
     turn_id: str | None,
     tool_call_id: str | None,
 ) -> None:
-    """Attach the opening while both writers are locked. Never rebind a retry."""
-    if not created:
-        saved = await read(tx, "parent", receipt.request_id)
-        if saved and (
-            (parent is not None and saved.agent_id != parent.agent_id)
-            or (run_id is not None and run_id != saved.run_id)
-            or (turn_id is not None and turn_id != saved.turn_id)
-            or (tool_call_id is not None and tool_call_id != saved.tool_call_id)
-        ):
-            raise MessageConflict(receipt)
-        return
-
-    related = await _resolve(tx, parent, thread_id, run_id)
+    """Attach a new opening while both writers are locked."""
+    thread_id = related.thread_id
     thread = await tx.threads.get(tx.agent_id, tx.thread_id)
     if tool_call_id is not None:
         if parent is None:
@@ -255,20 +274,50 @@ async def _attach(
     await tx.receipts.put(link)
 
 
-async def assign(
-    tx: LockedThread, owner: generations.Generation, opening: list[InboundMessage]
-) -> None:
+@dataclass(frozen=True)
+class Opening:
+    """Only a contiguous prefix with the same parent can share a run."""
+
+    messages: list[InboundMessage]
+    parent: Parent | None
+    deferred: list[InboundMessage]
+
+    async def may_interleave(
+        self, tx: LockedThread, thread: AgentThread, owner: generations.Generation
+    ) -> bool:
+        if self.deferred:
+            return False
+        if not any(message.request_id is not None for message in self.messages):
+            return True
+        active = await read(tx, "lineage", owner.run_id, position=owner.number)
+        if active is None and thread.parent_thread_id is not None:
+            return False
+        return (self.parent or Parent(None)) == (active or Parent(None))
+
+
+async def partition(tx: LockedThread, batch: list[InboundMessage]) -> Opening:
+    # An unread claim can return to the head of an otherwise homogeneous
+    # queue after the checks at admission. Keep the entire suffix in order.
+    first = True
+    link = None
+    for index, message in enumerate(batch):
+        if message.request_id is None:
+            continue
+        requested = await read(tx, "parent", message.request_id, position=message.position)
+        if not first and requested != link:
+            return Opening(batch[:index], link, batch[index:])
+        first, link = False, requested
+    return Opening(batch, link, [])
+
+
+async def assign(tx: LockedThread, owner: generations.Generation, link: Parent | None) -> None:
     """Bind the child generation to its exact opening, even across a workflow restart."""
-    for message in opening:
-        if message.request_id is not None:
-            link = await read(tx, "parent", message.request_id)
-            if link is not None:
-                await tx.receipts.put(
-                    Receipt(
-                        "lineage",
-                        owner.run_id,
-                        _PARENT.dump_python(link, mode="json"),
-                        position=owner.number,
-                    )
-                )
-                return
+    if link is not None:
+        await tx.receipts.put(
+            Receipt(
+                "lineage",
+                owner.run_id,
+                _PARENT.dump_python(link, mode="json"),
+                position=owner.number,
+            )
+        )

@@ -127,7 +127,7 @@ class AgentThreadWorkflow:
         self._cancelled = False
         self._turn_count_total = 0
         self._run_number = 0
-        self._cancel_reserved = False
+        self._handoff_required = False
         self._claim_interleaved = False
         self._closing = False
         self._driver: asyncio.Task | None = None
@@ -169,7 +169,7 @@ class AgentThreadWorkflow:
         """Keep a pending cancellation RPC from following a logical successor."""
         if (self._current_run_id or self._last_run_id) != run_id:
             return False
-        self._cancel_reserved = True
+        self._handoff_required = True
         return True
 
     @workflow.signal
@@ -177,7 +177,7 @@ class AgentThreadWorkflow:
         """A worker that was offline can process the targeted signal on return."""
         if (self._current_run_id or self._last_run_id) != run_id:
             return
-        self._cancel_reserved = True
+        self._handoff_required = True
         if not self._closing and self._driver is not None and not self._driver.cancelling():
             self._driver.cancel()
 
@@ -230,7 +230,7 @@ class AgentThreadWorkflow:
                 if self._cancelled:
                     break
                 outcome = await self._run_next_agent_run(payload)
-                if (not self._inbox or self._cancel_reserved) and self._summary_ready is not None:
+                if (not self._inbox or self._handoff_required) and self._summary_ready is not None:
                     await self._store_ready_summary(payload)
                 if not self._inbox:
                     # Nothing left to do, so stop rather than sit open. The
@@ -254,7 +254,7 @@ class AgentThreadWorkflow:
                 raise
             self._closing = True
             await self._record_cancellation(payload)
-            if self._cancel_reserved and self._inbox:
+            if self._handoff_required and self._inbox:
                 # Signals may arrive during finalization or the completion callback.
                 # The receiver rechecks every durable request before claiming it.
                 self._continue(payload)
@@ -303,7 +303,9 @@ class AgentThreadWorkflow:
                 non_retryable=True,
             )
         new_messages = started.opening if started.opening is not None else self._inbox[:opening]
-        del self._inbox[:opening]
+        self._inbox[:opening] = started.deferred
+        if started.deferred:
+            self._handoff_required = True
         if started.skipped:
             self._current_run_id = None
             return ThreadOutcome.CANCELLED if started.cancelled else ThreadOutcome.STOPPED
@@ -361,7 +363,7 @@ class AgentThreadWorkflow:
         text_only_turns = 0
 
         while turns_remaining > 0 and not self._cancelled:
-            if payload.interleave_inbox and self._inbox and not self._cancel_reserved:
+            if payload.interleave_inbox and self._inbox and not self._handoff_required:
                 # Messages that arrived while the last turn's tools ran. The
                 # previous group is finalized by now, so run_turn appends
                 # them after its tool results and ahead of this model call.
@@ -401,7 +403,7 @@ class AgentThreadWorkflow:
                     # measure the same turn again.
                     summary = await self._take_summary()
                     if summary is not None:
-                        if payload.interleave_inbox and self._inbox and not self._cancel_reserved:
+                        if payload.interleave_inbox and self._inbox and not self._handoff_required:
                             new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                         turn_input = replace(
                             turn_input, new_messages=new_messages, summary=summary, admitted=True
@@ -442,7 +444,7 @@ class AgentThreadWorkflow:
                     )
                     # A competing summary invalidates the old measurement.
                     # Recheck the enlarged request without running the gate again.
-                    if payload.interleave_inbox and self._inbox and not self._cancel_reserved:
+                    if payload.interleave_inbox and self._inbox and not self._handoff_required:
                         new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                     turn = await workflow.execute_activity_method(
                         RunActivities.run_turn,
@@ -777,7 +779,7 @@ class AgentThreadWorkflow:
         Not model-context compaction: the model's request is built from the
         stores, so rotating never changes what the model sees.
         """
-        if not self._cancel_reserved:
+        if not self._handoff_required:
             if workflow.info().get_current_history_length() <= _history_rotation_threshold(
                 payload
             ):
@@ -787,7 +789,7 @@ class AgentThreadWorkflow:
         self._continue(payload)
 
     def _continue(self, payload: ThreadInput) -> None:
-        """A reserved execution can never start another logical run."""
+        """Carry a deferred batch to a fresh execution before opening another run."""
         workflow.continue_as_new(
             replace(
                 payload,
@@ -809,9 +811,9 @@ class AgentThreadWorkflow:
                 start_to_close_timeout=_PROJECTION_TIMEOUT,
             )
             if batch is None:
-                # Selection won the admission lock before its RPC reached us.
+                # A stop selected this run or the batch has a different parent.
                 # Keep even legacy signals in the workflow for the handoff.
-                self._cancel_reserved = True
+                self._handoff_required = True
                 return []
         del self._inbox[: len(msgs)]
         return batch

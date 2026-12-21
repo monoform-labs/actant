@@ -518,6 +518,12 @@ class AgentRuntime:
             scope=self._scope,
             workflow_id=workflow_id,
             parent=parent,
+            parent_workflows=(
+                self._workflow_id(parent.agent_id, parent.thread_id),
+                self._legacy_workflow_id(parent.agent_id, parent.thread_id),
+            )
+            if parent
+            else (),
             run_id=parent_run_id,
             turn_id=parent_turn_id,
             tool_call_id=parent_tool_call_id,

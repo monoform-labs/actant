@@ -229,3 +229,66 @@ async def test_automatic_continuation_retains_responsibility_for_queued_children
     async with stores.thread_transaction("a", "other") as tx:
         pending = await tx.receipts.ordered("inbox", state="accepted")
         assert len(pending) == int(independent)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "completion_position",
+        "completion_scope",
+        "link",
+        "admission",
+        "child_owner",
+        "parent_owner",
+        "child_generation",
+        "parent_generation",
+        "projection",
+        "parent_active",
+    ],
+)
+async def test_unverified_report_does_not_disclose_or_publish_an_answer(stores, family, change):
+    runtime, _, event = family
+    subject = "parent" if change.startswith("parent_") else "child"
+    run = "owner" if subject == "parent" else "child-run"
+    async with stores.thread_transaction("a", subject) as tx:
+        if change in {"projection", "parent_active"}:
+            thread = await tx.threads.get("a", subject)
+            if change == "projection":
+                thread.parent_tool_call_id = "another"
+            else:
+                thread.active_run_id = "another"
+            await tx.threads.update(thread)
+        elif change == "admission":
+            [original] = await tx.receipts.ordered("parent")
+            await tx.receipts.put(
+                replace(original, data={**original.data, "agent_id": "unrelated"})
+            )
+        elif change in {"completion_position", "completion_scope", "link"}:
+            row = await tx.receipts.get("lineage" if change == "link" else "completion", run)
+            assert row
+            await tx.receipts.put(
+                replace(row, scope="other")
+                if change == "completion_scope"
+                else replace(row, position=row.position + 1)
+            )
+        else:
+            current = change.endswith("_owner")
+            row = (
+                await tx.receipts.get("owner", "current")
+                if current
+                else await tx.receipts.get("generation", run)
+            )
+            assert row
+            await tx.receipts.put(replace(row, data={**row.data, "execution_id": "other"}))
+    report = await runtime.child_report("a", "parent", event)
+    assert report.state == ReportState.UNVERIFIED and not report.summary
+    assert (
+        await runtime.report_child("a", "parent", event, "unexpected", tag="report")
+        == ReportState.UNVERIFIED
+    )
+    async with stores.thread_transaction("a", "parent") as tx:
+        assert not await tx.receipts.ordered("note")
+        assert not await tx.receipts.ordered("inbox")
+    async with stores.thread_transaction("a", "child") as tx:
+        assert not await tx.receipts.ordered("report")
+    runtime.dispatch_message.assert_not_awaited()

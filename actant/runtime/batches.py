@@ -5,9 +5,23 @@ from pydantic import TypeAdapter
 from actant.runtime.admission import decode
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
+from actant.runtime.temporal.generations import Generation
 from actant.runtime.temporal.types import InboundMessage
 
 _LEGACY = TypeAdapter(list[tuple[int, InboundMessage]])
+
+
+async def opening_key(tx: LockedThread, owner: Generation) -> str | None:
+    """First durable member, whether the opening was expanded or stored by reference."""
+    if owner.started.opening is not None:
+        return next((m.request_id for m in owner.started.opening if m.request_id), None)
+    row = await tx.receipts.get("opening", owner.run_id)
+    if row is None or row.data.get("run_id") != owner.run_id:
+        return None
+    keys = row.data.get("requests")
+    if not isinstance(keys, list) or not keys or not isinstance(keys[0], str):
+        return None
+    return keys[0]
 
 
 def selection(kind: str, key: str, run_id: str, messages: list[InboundMessage]) -> Receipt:

@@ -241,7 +241,9 @@ class RunActivities:
         *,
         retire: generations.Generation | None = None,
     ) -> StartedRun:
-        batch = await admission.available(tx, payload.opening) if payload.opening else []
+        available = await admission.available(tx, payload.opening) if payload.opening else []
+        selected = await lineage.partition(tx, available)
+        batch = selected.messages
         opening = await admission.opening_settings(tx, batch) or payload
         try:
             run = await tx.runs.create(
@@ -275,6 +277,7 @@ class RunActivities:
             error,
             opening=batch if payload.opening is not None and batch != payload.opening else None,
             claim_interleaved=True,
+            deferred=selected.deferred,
         )
         info = activity.info() if activity.in_activity() else None
         owner = await generations.acquire(
@@ -284,7 +287,7 @@ class RunActivities:
             scope=delivery_scope(info.namespace, info.task_queue) if info else "",
             notify=self.context.run_completion_handler is not None,
         )
-        await lineage.assign(tx, owner, batch)
+        await lineage.assign(tx, owner, selected.parent)
         await replies.inherit(tx, owner, batch)
         await admission.claim(
             tx,

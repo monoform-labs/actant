@@ -6,6 +6,7 @@ from temporalio import activity
 
 import actant.runtime.admission as admission
 import actant.runtime.batches as batches
+import actant.runtime.lineage as lineage
 import actant.runtime.resources as resources
 import actant.runtime.stops as stops
 from actant.runtime.cancellation import record_cancelled
@@ -47,6 +48,9 @@ class ThreadActivities:
             if saved is not None:
                 return await batches.restore(tx, saved, owner.run_id, payload.messages)
             batch = await admission.available(tx, payload.messages)
+            opening = await lineage.partition(tx, batch)
+            if not await opening.may_interleave(tx, thread, owner):
+                return None
             await admission.claim(
                 tx,
                 batch,

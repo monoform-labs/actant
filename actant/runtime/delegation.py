@@ -10,7 +10,7 @@ import actant.runtime.effects as effects
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.lineage import LineageConflict, read
-from actant.runtime.temporal.generations import current
+from actant.runtime.temporal.generations import current, generation
 from actant.tools.base import CallContext
 
 
@@ -37,15 +37,52 @@ async def _authorize(tx: LockedThread, ctx: CallContext) -> None:
     if (
         not effect
         or effect.operation_id != ctx.operation_id
+        or effect.token != ctx.invocation_token
+        or effect.call_id != ctx.tool_call_id
         or effect.run_id != ctx.run_id
         or effect.state != effects.EffectState.INVOKING
     ):
         raise LineageConflict("the delegating tool no longer owns this operation")
     record = await tx.tool_calls.get(ctx.tool_call_id)
-    if (record.run_id, record.turn_id) != (ctx.run_id, ctx.turn_id) or not await effects.writable(
-        tx, record, effect.expected
+    owner = await current(tx)
+    if (
+        owner is None
+        or owner.run_id != ctx.run_id
+        or owner != await generation(tx, ctx.run_id)
+        or (record.run_id, record.turn_id) != (ctx.run_id, ctx.turn_id)
+        or effects.operation_id(record) != ctx.operation_id
+        or not await effects.writable(tx, record, effect.expected)
     ):
         raise LineageConflict("the delegating turn is no longer active")
+
+
+async def _new_binding(parent: LockedThread, child: LockedThread, ctx: CallContext) -> bool:
+    """An explicit follow-up may reopen a verified idle child under a new call."""
+    thread = await child.threads.get(child.agent_id, child.thread_id)
+    if thread.parent_thread_id != ctx.thread_id:
+        raise LineageConflict("a follow-up requires a child of the caller")
+    owner = await current(child)
+    pending = await child.receipts.ordered("inbox", state=admission.SubmissionState.ACCEPTED)
+    if owner is not None and owner != await generation(child, owner.run_id):
+        raise LineageConflict("inconsistent child generation")
+    if thread.active_run_id is not None or not pending:
+        if owner is None or thread.active_run_id not in (None, owner.run_id):
+            raise LineageConflict("missing child generation")
+        link = await read(child, "lineage", owner.run_id, position=owner.number)
+    else:
+        link = await read(child, "parent", pending[0].key, position=pending[0].position)
+    if (
+        link is None
+        or not link.matches(thread)
+        or (link.agent_id, link.thread_id) != (ctx.agent_id, ctx.thread_id)
+        or not link.run_id
+        or link.generation is None
+    ):
+        raise LineageConflict("unverified parent of the previous delegation")
+    original = await generation(parent, link.run_id)
+    if original is None or (original.run_id, original.number) != (link.run_id, link.generation):
+        raise LineageConflict("unverified delegation generation")
+    return thread.active_run_id is None and not pending and link.run_id != ctx.run_id
 
 
 async def admit(
@@ -76,35 +113,39 @@ async def admit(
             "call": ctx.tool_call_id,
         }
         accepted = await admission.accepted_message(child, key)
+        bind_call = opening
         if previous:
             if previous.data != identity or accepted is None:
                 raise LineageConflict("delegation already targets another child or request")
+            saved = accepted[0]
+            link = await read(child, "parent", saved.request_id, position=saved.position)
+            if (
+                link is None
+                or (link.agent_id, link.thread_id, link.run_id) != (*source, ctx.run_id)
+                or (
+                    opening
+                    and (link.turn_id, link.tool_call_id) != (ctx.turn_id, ctx.tool_call_id)
+                )
+            ):
+                raise LineageConflict("unverified child admission")
         else:
             if recover:
                 raise LineageConflict("no committed delegation")
             await _authorize(parent, ctx)
             if accepted is not None:
                 raise admission.MessageConflict(accepted[0])
-            thread = await child.threads.get(*dest)
-            owner = await current(child)
             if opening:
+                thread = await child.threads.get(*dest)
                 if (
                     thread.parent_thread_id
                     or thread.active_run_id
-                    or owner is not None
+                    or await current(child) is not None
                     or await child.runs.latest_id(*dest) is not None
                     or await child.receipts.get("sequence", "inbox")
                 ):
                     raise LineageConflict("a new delegation requires an unused child")
             else:
-                if thread.parent_thread_id != ctx.thread_id:
-                    raise LineageConflict("a follow-up requires a child of the caller")
-                if owner:
-                    link = await read(child, "lineage", owner.run_id)
-                    if not link or (link.agent_id, link.thread_id) != source:
-                        raise LineageConflict("unverified parent of the previous delegation")
-                elif not await child.receipts.ordered("inbox", state="accepted"):
-                    raise LineageConflict("unknown delegation")
+                bind_call = await _new_binding(parent, child, ctx)
             await parent.receipts.put(Receipt("delegation", ctx.operation_id, identity))
 
         return await runtime.admit_message(
@@ -114,6 +155,6 @@ async def admit(
             parent=parent,
             parent_thread_id=ctx.thread_id,
             parent_run_id=ctx.run_id,
-            parent_turn_id=ctx.turn_id if opening else None,
-            parent_tool_call_id=ctx.tool_call_id if opening else None,
+            parent_turn_id=ctx.turn_id if bind_call else None,
+            parent_tool_call_id=ctx.tool_call_id if bind_call else None,
         )

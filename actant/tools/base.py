@@ -125,6 +125,8 @@ class CallContext:
     asset_store: AssetStore | None = None
     #: Stable for all attempts of a runtime call. Pass to providers that accept idempotency keys.
     operation_id: str | None = None
+    #: Identifies this invocation to the runtime. Never send it to a provider.
+    invocation_token: str | None = field(default=None, repr=False, compare=False)
 
 
 _CURRENT: ContextVar[CallContext | None] = ContextVar("actant_current_call", default=None)

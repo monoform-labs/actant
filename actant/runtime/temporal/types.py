@@ -362,6 +362,8 @@ class StartedRun:
     cancelled: bool = False
     # Earlier histories drained legacy signals without scheduling a claim.
     claim_interleaved: bool = False
+    # A released input can precede independent work covered by the same wake.
+    deferred: list[InboundMessage] = field(default_factory=list)
 
 
 @dataclass(frozen=True)

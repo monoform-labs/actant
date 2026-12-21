@@ -7,15 +7,16 @@ from enum import StrEnum
 
 import actant.runtime.lineage as lineage
 import actant.runtime.admission as admission
+import actant.runtime.batches as batches
 import actant.runtime.notes as notes
 import actant.runtime.replies as replies
 from actant.runtime.completion import RunCompletion
 from actant.runtime.temporal.types import ThreadInput
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
-from actant.runtime.notifications import read_completion
+from actant.runtime.notifications import read_completion, verified_completion
 from actant.runtime.snapshot import thread_snapshot
-from actant.runtime.temporal.generations import current
+from actant.runtime.temporal.generations import Generation, current, generation
 from actant.runtime.types.threads import ThreadStatus
 
 
@@ -51,6 +52,20 @@ async def _answer(child: LockedThread, run_id: str) -> str:
     return ""
 
 
+async def _matches_opening(child: LockedThread, owner: Generation, link: lineage.Parent) -> bool:
+    key = await batches.opening_key(child, owner)
+    opening = await child.receipts.get("inbox", key) if key else None
+    if opening is None:
+        return False
+    receipt = admission.subject(child, opening)
+    return (
+        (receipt.run_id, receipt.generation, receipt.execution_id)
+        == (owner.run_id, owner.number, owner.execution_id)
+        and link == await lineage.read(child, "parent", opening.key, position=opening.position)
+        and link.matches(await child.threads.get(child.agent_id, child.thread_id))
+    )
+
+
 async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletion) -> ChildReport:
     """Preflight for an expensive harvest. Check again before issuing any wake."""
     if (
@@ -62,7 +77,10 @@ async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletio
     row = await child.receipts.get("completion", event.run_id)
     if not row or read_completion(row) != event:
         raise ValueError("child report requires the recorded outcome")
-    link = await lineage.read(child, "lineage", event.run_id)
+    owner = await generation(child, event.run_id)
+    if owner is None or verified_completion(child, row, owner) != event:
+        return ChildReport(ReportState.UNVERIFIED)
+    link = await lineage.read(child, "lineage", event.run_id, position=owner.number)
     if link is None or link.agent_id is None or not link.run_id or link.generation is None:
         return ChildReport(ReportState.UNVERIFIED)
     if (link.agent_id, link.thread_id) != (parent.agent_id, parent.thread_id):
@@ -73,10 +91,16 @@ async def inspect(parent: LockedThread, child: LockedThread, event: RunCompletio
     outcome = await thread_snapshot(child)
     if outcome.busy or outcome.run_id != event.run_id:
         return ChildReport(ReportState.SUPERSEDED)
+    if await current(child) != owner or not await _matches_opening(child, owner, link):
+        return ChildReport(ReportState.UNVERIFIED)
     head = await current(parent)
     if not head or not await lineage.owns(parent, head.run_id, head.number, link):
         return ChildReport(ReportState.SUPERSEDED)
     thread = await parent.threads.get(parent.agent_id, parent.thread_id)
+    if thread.active_run_id not in (None, head.run_id) or head != await generation(
+        parent, head.run_id
+    ):
+        return ChildReport(ReportState.UNVERIFIED)
     if (
         thread.status == ThreadStatus.CANCELLED
         or await parent.receipts.get("closing", head.run_id)
@@ -108,6 +132,9 @@ async def route(
 ) -> tuple[ReportState, admission.MessageReceipt | None]:
     """First report wins. Its disposition and any wake are published together."""
     result = await inspect(parent, child, event)
+    if result.state == ReportState.UNVERIFIED:
+        # No authority to publish a final disposition. A restored link can be retried.
+        return result.state, None
     if result.state != ReportState.READY:
         await record(child, event, result.state)
         return result.state, None
