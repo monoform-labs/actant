@@ -177,6 +177,7 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
     from temporalio.testing import WorkflowEnvironment
 
     from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
+    from actant.runtime import effects as claims
     from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 
     effects = tmp_path / "effects.txt"
@@ -227,6 +228,9 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
                 results = [m for m in messages if m.role == "tool"]
                 assert len(results) == 1 and results[0].tool_call_id == "effect"
                 assert TOOL_INTERRUPTED in str(results[0].content)
+                async with stores.thread_transaction("a", "t") as tx:
+                    claim = await claims.lookup(tx, "effect")
+                    assert claim and claim.state == claims.EffectState.UNRESOLVED
                 assert messages[-1].content == "recovered"
                 assert effects.read_text().splitlines() == ["effect"]
             finally:

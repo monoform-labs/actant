@@ -106,7 +106,7 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
     """A timed-out worker can survive and finish after another worker repairs its run."""
     from actant.llm.messages import Message
     from actant.core import JSONObject
-    from actant.runtime.temporal.types import FinalizeRunInput
+    from actant.runtime.temporal.types import FinalizeRunInput, StartRunInput
     from actant.tools.calls import ToolCallRecord
 
     started, release = asyncio.Event(), asyncio.Event()
@@ -136,8 +136,7 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
             event_sink=Sink(),
         )
     )
-    await stores.threads.get_or_create("a", "t")
-    await stores.runs.create("a", "t", run_id="r", max_turns=1)
+    await activities.runs.start_run(StartRunInput("a", "t", "r", 1))
     record = ToolCallRecord(
         id="c",
         group_id="g",

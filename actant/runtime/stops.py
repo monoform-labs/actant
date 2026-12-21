@@ -8,7 +8,7 @@ from enum import StrEnum
 
 from pydantic import TypeAdapter
 
-from actant.runtime import admission
+from actant.runtime import admission, effects
 from actant.runtime.admission import SubmissionState
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
@@ -45,6 +45,7 @@ class CancellationReceipt:
     acknowledged: bool = False
     cleanup_complete: bool = False
     descendants_complete: bool = False
+    unresolved_calls: tuple[str, ...] = ()
 
     @property
     def terminal(self) -> bool:
@@ -218,6 +219,8 @@ async def claim(
     stop = decode(row)
     if stop.terminal or (due_by is not None and (row.ready_at is None or row.ready_at > due_by)):
         return stop, False
+    if stop.unresolved_calls and stop.cleanup_complete and stop.descendants_complete:
+        return stop, False  # only external evidence can settle this obligation
     if row.data.get("inflight") and (row.ready_at or 0) > time.time():
         return stop, False
     if not stop.run_id or not await owns(tx, stop):
@@ -261,6 +264,7 @@ async def acknowledge(
         return
     event = await tx.receipts.get("completion", run_id)
     outcome = read_completion(event).outcome if event else None
+    unknown = await effects.unresolved(tx, run_id)
     for row in candidates:
         target = decode(row)
         if target.run_id != run_id or not await owns(tx, target):
@@ -270,11 +274,15 @@ async def acknowledge(
             acknowledged=True,
             cleanup_complete=target.cleanup_complete or cleanup is True,
             descendants_complete=target.descendants_complete or descendants is True,
+            unresolved_calls=unknown,
         )
         status = CancellationState.ACCEPTED
         reason = None
         if resolved.cleanup_complete and resolved.descendants_complete:
-            if outcome is None:
+            if unknown:
+                status = CancellationState.UNRESOLVED
+                reason = "unresolved tool effects"
+            elif outcome is None:
                 status = CancellationState.UNRESOLVED
                 reason = "missing completion evidence"
             elif outcome == "cancelled":
@@ -292,4 +300,41 @@ async def acknowledge(
         ):
             status = CancellationState.UNRESOLVED
             reason = "resource cleanup incomplete"
-        await save(tx, replace(resolved, state=status, reason=reason))
+        await save(
+            tx,
+            replace(resolved, state=status, reason=reason),
+            schedule=not (unknown and resolved.cleanup_complete and resolved.descendants_complete),
+        )
+
+
+async def refresh_verdicts(tx: LockedThread, run_id: str) -> None:
+    """An old stop can settle from its own evidence after a successor has started."""
+    unknown = await effects.unresolved(tx, run_id)
+    event = await tx.receipts.get("completion", run_id)
+    for status in (CancellationState.ACCEPTED, CancellationState.UNRESOLVED):
+        for row in await tx.receipts.ordered("stop", state=status):
+            old = decode(row)
+            if old.run_id != run_id or not old.acknowledged or not old.unresolved_calls:
+                continue
+            current = replace(old, unresolved_calls=unknown)
+            if not (old.cleanup_complete and old.descendants_complete):
+                await tx.receipts.put(
+                    replace(row, data={**row.data, "unresolved_calls": list(unknown)})
+                )
+            elif unknown:
+                await save(tx, current, schedule=False)
+            elif event is None:
+                await save(tx, replace(current, reason="missing completion evidence"))
+            else:
+                outcome = read_completion(event).outcome
+                cancelled = outcome == "cancelled"
+                await save(
+                    tx,
+                    replace(
+                        current,
+                        state=CancellationState.CONFIRMED
+                        if cancelled
+                        else CancellationState.ALREADY_FINISHED,
+                        reason=None if cancelled else outcome,
+                    ),
+                )

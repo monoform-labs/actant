@@ -244,6 +244,7 @@ class ExecuteStatus(StrEnum):
 
     COMPLETED = "completed"
     FAILED = "failed"
+    PENDING = "pending"
 
 
 # === Workflow input ===
@@ -537,9 +538,10 @@ class AdmitInput:
 
 @dataclass(frozen=True)
 class AdmitOutcome:
-    """Structured output of ``admit_tool``. Activity is infallible —
-    any unexpected exception is mapped to ``decision=BLOCK`` with the
-    exception text in ``reason``."""
+    """The winning admission. Application errors are stored as denials.
+
+    Storage errors propagate so the workflow can repair the whole group.
+    """
 
     tool_call_id: str
     decision: str  # AdmitDecision value
@@ -561,10 +563,10 @@ class ExecuteInput:
 
 @dataclass(frozen=True)
 class ExecuteOutcome:
-    """Structured output of ``execute_tool`` and ``resolve_tool``.
-    Activities are infallible — any
-    unexpected exception is mapped to ``status=FAILED`` with the
-    error captured in ``result``."""
+    """The saved outcome, or PENDING for a concurrent direct caller during invocation.
+
+    User code failures become results. Infrastructure failures can trigger activity retries.
+    """
 
     tool_call_id: str
     status: str  # ExecuteStatus value

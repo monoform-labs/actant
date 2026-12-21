@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from collections.abc import Awaitable, Callable
 
-from actant.runtime import admission, lineage, stops
+from actant.runtime import admission, effects, lineage, stops
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.temporal import generations
@@ -216,5 +216,7 @@ async def walk(
                 stop = await stops.lookup(tx, key)
                 if stop is not None and not stop.terminal:
                     done = False
+            if node != root and node.run_id and await effects.unresolved(tx, node.run_id):
+                done = False
         complete[node] = done
     return complete[root]

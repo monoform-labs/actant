@@ -5,8 +5,8 @@ from __future__ import annotations
 from types import EllipsisType
 
 from actant.runtime.interfaces.receipts import Receipt
-from actant.runtime import resources
-from actant.runtime.interfaces.stores import RuntimeStores, ThreadProjections
+from actant.runtime import effects, resources
+from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import record_completion
 from actant.runtime.temporal.generations import current, latest_run_id
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
@@ -17,7 +17,7 @@ CANCELLED_RESULT = {"status": "cancelled", "reason": "session_cancelled"}
 
 
 async def repair_calls(
-    tx: ThreadProjections,
+    tx: LockedThread,
     thread: AgentThread,
     records: list[ToolCallRecord],
     *,
@@ -33,12 +33,22 @@ async def repair_calls(
         if (record.agent_id, record.thread_id) != (thread.agent_id, thread.id):
             continue
         if record.status not in terminal:
+            unknown = await effects.interrupt(tx, record)
+            result: dict[str, object] = (
+                dict(CANCELLED_RESULT)
+                if cancelled
+                else {"error": f"run failed; tool outcome uncertain: {reason or 'unknown'}"}
+            )
+            if unknown:
+                result["metadata"] = {
+                    "effect": unknown.state.value,
+                    "operation_id": unknown.operation_id,
+                }
+                result.setdefault("error", "External effect unknown. Verify before repeating.")
             await tx.tool_calls.update_status(
                 record.id,
                 ToolCallStatus.COMPLETED if cancelled else ToolCallStatus.FAILED,
-                result=dict(CANCELLED_RESULT)
-                if cancelled
-                else {"error": f"run failed; tool outcome uncertain: {reason or 'unknown'}"},
+                result=result,
             )
             # A surviving worker may have finished while we were closing this call.
             record = await tx.tool_calls.get(record.id)

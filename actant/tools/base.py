@@ -123,6 +123,8 @@ class CallContext:
     #: The worker's :class:`~actant.infra.assets.AssetStore` (``AgentRuntime(asset_store=...)``):
     #: where a tool stores media it returns, so results carry keys instead of bytes.
     asset_store: AssetStore | None = None
+    #: Stable for all attempts of a runtime call. Pass to providers that accept idempotency keys.
+    operation_id: str | None = None
 
 
 _CURRENT: ContextVar[CallContext | None] = ContextVar("actant_current_call", default=None)
