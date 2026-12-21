@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from temporalio import activity
 
-from actant.runtime import admission
+import actant.runtime.admission as admission
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.temporal.generations import current, latest_run_id

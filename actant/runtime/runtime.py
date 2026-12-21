@@ -27,7 +27,7 @@ from actant.runtime.exceptions import (
     ToolCallNotFoundError,
     ToolCallNotWaitingError,
 )
-from actant.runtime import admission
+import actant.runtime.admission as admission
 from actant.runtime.admission import MessageReceipt
 from actant.runtime.dispatch import wake
 from actant.runtime.interfaces.receipts import Due
