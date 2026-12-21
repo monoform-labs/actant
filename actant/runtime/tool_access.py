@@ -8,7 +8,7 @@ from actant.infra.json_values import fingerprint
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread
 from actant.runtime.stores.scope import Identity
-from actant.runtime.temporal import generations
+import actant.runtime.temporal.generations as generations
 from actant.runtime.temporal.ownership import is_active_run, worker_matches
 from actant.runtime.tool_grants import Grant, offered_for_head
 from actant.runtime.types.threads import AgentRun, AgentThread

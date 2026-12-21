@@ -508,8 +508,8 @@ class ToolActivities:
         record: ToolCallRecord,
         context: Mapping[str, Any] | None = None,
         *,
+        grant: Grant | None,
         invocation_token: str | None = None,
-        grant: Grant | None = None,
     ) -> PreparedCall | None:
         """What the tool is being built for. The sandbox is opened only for tools
         that declared they need it, so a plain tool never waits on one."""

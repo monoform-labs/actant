@@ -12,6 +12,7 @@ handle it can supervise instead of stopping until the subagent is done.
 from __future__ import annotations
 
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.tool_grants import offered
 from runtime_fixtures import static_agents
 
 from dataclasses import dataclass, field
@@ -259,7 +260,10 @@ async def test_the_runtime_hands_a_tool_its_call_context() -> None:
         StartRunInput("demo", record.thread_id, record.run_id, 5)
     )
     await stores.tool_calls.save(record)
-    ctx = await ToolActivities(context)._call_context(agent, tool, record)
+    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+        grant = await offered(tx, record)
+    assert grant is not None
+    ctx = await ToolActivities(context)._call_context(agent, tool, record, grant=grant)
     assert ctx is not None
     invocation = await tool.build(record.args, ctx)
     result = await invocation.execute()
@@ -301,9 +305,12 @@ async def test_the_parent_passed_at_thread_start_reaches_the_call_context() -> N
     )
     record = ToolCallRecord("tc-9", "g", "r1", "demo", "child", "turn", 1, "task", {})
     await stores.tool_calls.save(record)
+    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
+        grant = await offered(tx, record)
+    assert grant is not None
     ctx = await ToolActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({}))
-    )._call_context(agent, TaskTool(spawner=_CapturingSpawner()), record)
+    )._call_context(agent, TaskTool(spawner=_CapturingSpawner()), record, grant=grant)
     assert ctx and ctx.parent_thread_id == "root"
     with pytest.raises(ValueError, match="cannot spawn"):
         await TaskTool(spawner=_CapturingSpawner()).build({"name": "x", "message": "y"}, ctx)
