@@ -16,6 +16,7 @@ if TYPE_CHECKING:
     from actant.runtime.thread import ThreadHandle
     from actant.runtime.local import LocalRun, LocalThreadRuntime
 from actant.runtime.runtime import AgentRuntime
+from actant.runtime.drains import thread_drained
 from actant.runtime.checkpoints import current_run_id, read_checkpoint, write_checkpoint
 from actant.runtime.notes import (
     Note,
@@ -49,6 +50,7 @@ __all__ = [
     "LocalRun",
     "LocalThreadRuntime",
     "AgentRuntime",
+    "thread_drained",
     "current_run_id",
     "read_checkpoint",
     "write_checkpoint",

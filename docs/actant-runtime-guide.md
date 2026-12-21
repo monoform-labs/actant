@@ -299,6 +299,40 @@ State reads persisted projections, including total turns, current run, and cance
 Inbox size is unknown because a completed workflow may have left Temporal retention. Projection stores provide richer readable
 history. Cancellation is durable and projection cleanup is idempotent.
 
+### Stopping a group of application-owned threads
+
+An application that closes a room or batch can fence its own writers, then select
+the active run and **every** unclaimed message in each member. Use a fresh operation
+ID per closure. The operation is scoped to one agent and thread. Retain the exact
+membership and operation ID in the application transaction. Abort on any exception.
+In this sketch the application supplies the two ownership checks and membership storage.
+
+```python
+from actant.runtime import thread_drained, write_checkpoint
+
+async with stores.thread_transactions([root, *members]) as locked:
+    await app.verify_and_record_closure(locked, owner, operation, members)
+    for member in members:
+        await runtime.stage_thread_stop(locked[member], operation_id=operation)
+
+for agent, thread in members:
+    await runtime.dispatch_thread_stop(agent, thread, operation_id=operation)
+
+async with stores.thread_transactions([root, *members]) as locked:
+    await app.require_same_closure(locked, owner, operation, members)
+    ready = [await thread_drained(locked[key], operation_id=operation) for key in members]
+    if all(ready):
+        await write_checkpoint(locked[root], "drained", operation)
+```
+
+Dispatch joins the same lease on retry. A recovery worker may already have attempted it.
+`thread_drained` checks pending messages, calls, uncertain effects and cleanup evidence.
+Pass the operation ID to also require the selection, its terminal receipts and unchanged
+owner and inbox position. A newer admission invalidates the old observation even if already
+closed. Missing or mismatched proof can raise. Keep the fence until proof succeeds, including
+on timeout or interrupted delivery. These checks cover work recorded by Actant. Adapters must
+also account for any writers outside the thread protocol and quiesce pre-upgrade workers.
+
 ## Resolve deferred tools
 
 ```python

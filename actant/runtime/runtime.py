@@ -20,6 +20,7 @@ import actant.runtime.abandoned as abandoned
 from actant.runtime.temporal.generations import CHECK_INTERVAL
 from actant.runtime.resolutions import waiting_workflow
 import actant.runtime.stops as stops
+import actant.runtime.drains as drains
 from actant.runtime.stops import CancellationReceipt
 from actant.runtime.snapshot import ThreadSnapshot, observe
 from actant.runtime.temporal.stop_delivery import deliver
@@ -652,6 +653,39 @@ class AgentRuntime:
             return None
         async with self.stores.thread_transaction(agent_id, thread_id) as tx:
             return await stops.lookup(tx, operation_id)
+
+    async def stage_thread_stop(
+        self, tx: LockedThread, *, operation_id: str
+    ) -> tuple[CancellationReceipt, ...]:
+        """Select all current work under the caller's lock, including unclaimed messages.
+
+        Persist the application fence against later admissions in this transaction.
+        Leave on any error. Retrying the same ID never extends its selection.
+        """
+        return await drains.stage(
+            tx,
+            operation_id,
+            workflow=self._workflow_id(tx.agent_id, tx.thread_id),
+            legacy=self._legacy_workflow_id(tx.agent_id, tx.thread_id),
+            scope=self._scope,
+        )
+
+    async def dispatch_thread_stop(
+        self, agent_id: str, thread_id: str, *, operation_id: str
+    ) -> tuple[CancellationReceipt, ...]:
+        """Attempt delivery of the original selection after commit, even after a lost reply."""
+        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+            batch = await drains.read(tx, operation_id)
+            if batch is None:
+                raise KeyError(operation_id)
+            drains.require_route(batch, self._workflow_id(agent_id, thread_id), self._scope)
+            targets = await drains.targets(tx, batch)
+            if batch.active is None:
+                return targets
+            current, claimed = await stops.claim(tx, batch.active, scope=self._scope)
+        if claimed:
+            current = await self._finish_stop(claimed)
+        return (current, *targets[1:])
 
     async def cancel_thread(
         self,

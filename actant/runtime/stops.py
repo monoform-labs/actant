@@ -176,6 +176,16 @@ async def _verdict(tx: LockedThread, operation: str, owner: str | None) -> None:
     )
 
 
+def validate_operation(operation_id: str) -> None:
+    if (
+        not isinstance(operation_id, str)
+        or not operation_id
+        or "\0" in operation_id
+        or len(operation_id.encode()) > 256
+    ):
+        raise ValueError("a cancellation operation ID must be 1–256 bytes")
+
+
 async def select(
     tx: LockedThread,
     *,
@@ -186,13 +196,7 @@ async def select(
     legacy_id: str | None = None,
 ) -> CancellationReceipt:
     """Prefer the active run, then the oldest pending input, then the closed owner."""
-    if (
-        not isinstance(operation_id, str)
-        or not operation_id
-        or "\0" in operation_id
-        or len(operation_id.encode()) > 256
-    ):
-        raise ValueError("a cancellation operation ID must be 1–256 bytes")
+    validate_operation(operation_id)
     stop = CancellationReceipt(
         tx.agent_id, tx.thread_id, operation_id, workflow_id, request_id, scope
     )
@@ -430,8 +434,12 @@ async def claim(
     return stop, delivery
 
 
+async def awaiting_cleanup(tx: LockedThread) -> bool:
+    return any(stop.active or stop.acknowledged for _, stop in await _pending_stops(tx, None))
+
+
 async def _pending_stops(
-    tx: LockedThread, run_id: str
+    tx: LockedThread, run_id: str | None
 ) -> list[tuple[Receipt, CancellationReceipt]]:
     result = []
     for state in (
@@ -441,7 +449,7 @@ async def _pending_stops(
     ):
         for row in await tx.receipts.ordered("stop", state=state):
             target = _decode(tx, row)
-            if target.run_id == run_id:
+            if run_id is None or target.run_id == run_id:
                 result.append((row, target))
     return result
 
