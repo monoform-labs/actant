@@ -51,9 +51,11 @@ from actant.runtime.temporal import generations
 from actant.runtime.temporal.ownership import can_replace
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import (
+    ContextChanged,
     decide,
     decision,
     fingerprint,
+    require_revision,
     reserve_inputs,
 )
 from actant.runtime.temporal.types import (
@@ -309,7 +311,18 @@ class RunActivities:
                     else []
                 )
                 try:
-                    return await self._run_turn(payload, stored)
+                    for _ in range(3):
+                        try:
+                            return await self._run_turn(payload, stored)
+                        except ContextChanged:
+                            # No assistant, tool, reminder or charge was committed. Rebuild
+                            # the request without charging the gate or storing a summary twice.
+                            if (saved := await self._decision(payload)) is not None:
+                                return saved
+                            payload = replace(
+                                payload, admitted=True, compacted=False, summary=None
+                            )
+                    raise RuntimeError("context kept changing during the turn")
                 except StreamCancelled as error:
                     raise ApplicationError("turn cancelled", non_retryable=True) from error
                 except Exception as error:
@@ -418,6 +431,7 @@ class RunActivities:
             phases.end("gate")
 
         model_view: ModelView | None = None
+        deferred: list[Message] = []
         if compaction is None:
             # Exactly as before compaction existed; a compaction row, left by an
             # earlier setting, is never sent.
@@ -425,11 +439,13 @@ class RunActivities:
                 payload.agent_id, payload.thread_id
             )
             view = [m for m in history if m.kind == "message"]
+            source_ids = [m.id for m in view]
         else:
             rows = await self.context.stores.messages.list_for_model(
                 payload.agent_id, payload.thread_id
             )
             model_view = build_view(rows)
+            source_ids = [m.id for m in rows]
             view = model_view.messages
             if measuring and inbound:
                 # An overlapping attempt may have written some inputs since
@@ -441,7 +457,8 @@ class RunActivities:
                     return await self._finish_turn(payload, agent, events)
                 visible = {m.id for m in rows}
                 written = sum(m.role == "user" and m.id in visible for m in current)
-                view = view + inbound[written:]
+                deferred = inbound[written:]
+                view = view + deferred
         phases.end("history")
         messages = await self._prepare(
             view,
@@ -489,6 +506,8 @@ class RunActivities:
             turn_index=payload.turn_index,
         )
 
+        revision = fingerprint([*source_ids, *(m.id for m in deferred)])
+        await require_revision(self.context.stores.messages, payload, revision)
         await events.on_turn_start(payload.turn_index, payload.turn_id)
         # A retry can finish during a slow gate, asset lookup or event callback.
         # Check again before spending another model request. A request already
@@ -503,9 +522,7 @@ class RunActivities:
             final_turn=_next_ordinal(payload, run) >= run.max_turns,
         )
 
-        return await self._finish_turn(
-            payload, agent, events, assistant, ahead, revision=fingerprint([m.id for m in view])
-        )
+        return await self._finish_turn(payload, agent, events, assistant, ahead, revision=revision)
 
     async def _still_pending(self, payload: RunTurnInput, run: AgentRun) -> bool:
         thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
@@ -574,6 +591,9 @@ class RunActivities:
                 assistant = None
                 ahead = None
             else:
+                if revision is None:
+                    raise ValueError("missing model input revision")
+                await require_revision(tx.messages, payload, revision)
                 records = _new_calls(payload, assistant)
                 await tx.messages.append_assistant_with_tool_calls(
                     payload.agent_id, payload.thread_id, payload.turn_id, assistant, records
@@ -1023,14 +1043,17 @@ class RunActivities:
             ):
                 raise ValueError("stored messages do not match the turn input")
             pending = inbound[len(users) :]
+            for incoming, written in zip(inbound, users, strict=False):
+                incoming.id = written.id
             for message in pending:
-                await tx.messages.append_user(
+                appended = await tx.messages.append_user(
                     payload.agent_id,
                     payload.thread_id,
                     cast(str | list[Block], message.content),
                     tag=message.tag,
                     turn_id=payload.turn_id,
                 )
+                message.id = appended.id
             if refusal is not None:
                 # Finalization still owns the status transition and callbacks.
                 run.stop_reason = refusal

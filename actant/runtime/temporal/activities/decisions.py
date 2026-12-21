@@ -8,7 +8,7 @@ from pydantic import TypeAdapter
 
 from actant.runtime import admission
 from actant.runtime.interfaces.receipts import Receipt
-from actant.runtime.interfaces.stores import LockedThread
+from actant.runtime.interfaces.stores import LockedThread, MessageStore
 from actant.runtime.temporal.types import RunTurnInput, TurnResult
 
 _RESULT = TypeAdapter(TurnResult)
@@ -16,6 +16,18 @@ _RESULT = TypeAdapter(TurnResult)
 
 def fingerprint(value: object) -> str:
     return sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+class ContextChanged(Exception):
+    """Another writer changed which rows would be sent to the model."""
+
+
+async def require_revision(messages: MessageStore, payload: RunTurnInput, expected: str) -> None:
+    current = await messages.context_ids(
+        payload.agent_id, payload.thread_id, compact=payload.context_compaction is not None
+    )
+    if fingerprint(current) != expected:
+        raise ContextChanged
 
 
 def _inputs(payload: RunTurnInput) -> list[str]:
@@ -96,6 +108,7 @@ async def decide(
             {
                 "run_id": payload.run_id,
                 "inputs": _inputs(payload)[:count],
+                "requests": [item.request_id for item in payload.new_messages[:count]],
                 "revision": revision,
                 "ordinal": ordinal,
                 "result": _RESULT.dump_python(result, mode="json"),

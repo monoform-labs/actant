@@ -145,6 +145,10 @@ class MessageStore(Protocol):
         compacted returns every row."""
         ...
 
+    async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
+        """The ordered immutable rows used by an ordinary or compacting model request."""
+        ...
+
 
 class ToolCallStore(Protocol):
     async def save(self, tc: ToolCallRecord) -> None: ...

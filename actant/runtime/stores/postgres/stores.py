@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import cast
 
-from sqlalchemy import func, literal, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, and_, func, literal, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import Connection, CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -191,6 +191,61 @@ class SQLAlchemyRunStore:
                 model.updated_at = datetime.now(UTC)
 
 
+async def _next_position(session: AsyncSession, agent_id: str, thread_id: str) -> int:
+    """Advance the transcript cursor with its append, even after history retention."""
+    model = ActantReceiptModel
+    create = insert(model).values(
+        agent_id=agent_id,
+        thread_id=thread_id,
+        kind="sequence",
+        key="messages",
+        position=1,
+        state="",
+        data={},
+        scope="",
+    )
+    statement = create.on_conflict_do_update(
+        index_elements=["agent_id", "thread_id", "kind", "key"],
+        set_={"position": model.position + 1},
+    )
+    return (await session.execute(statement.returning(model.position))).scalar_one()
+
+
+def _message_order():
+    m = ActantMessageModel
+    return m.position.asc().nulls_first(), m.created_at, m.message_id
+
+
+async def _visible_context(
+    session: AsyncSession, agent_id: str, thread_id: str, *, compact: bool
+) -> ColumnElement[bool]:
+    m = ActantMessageModel
+    thread = and_(m.agent_id == agent_id, m.thread_id == thread_id)
+    if not compact:
+        return and_(thread, m.kind == "message")
+    latest = await session.scalar(
+        select(m)
+        .options(selectinload(m.parts))
+        .where(thread, m.kind == "compaction")
+        .order_by(m.position.desc().nulls_last(), m.created_at.desc(), m.message_id.desc())
+        .limit(1)
+    )
+    if latest is None:
+        return thread
+    block = compaction_of(message_from_header(latest))
+    kept = block.kept if block is not None else []
+    from_latest = (
+        m.position >= latest.position
+        if latest.position is not None
+        else or_(
+            m.position.is_not(None),
+            tuple_(m.created_at, m.message_id)
+            >= tuple_(literal(latest.created_at), literal(latest.message_id)),
+        )
+    )
+    return and_(thread, or_(from_latest, m.message_id.in_(kept)))
+
+
 class SQLAlchemyMessageStore:
     """Parts-based message persistence.
 
@@ -278,6 +333,7 @@ class SQLAlchemyMessageStore:
                     thread_id=thread_id,
                     turn_id=turn_id,
                     role="tool",
+                    position=await _next_position(session, agent_id, thread_id),
                     tag=f"tool:{name}",
                 )
             )
@@ -318,7 +374,7 @@ class SQLAlchemyMessageStore:
                         ActantMessageModel.agent_id == agent_id,
                         ActantMessageModel.thread_id == thread_id,
                     )
-                    .order_by(ActantMessageModel.created_at, ActantMessageModel.message_id)
+                    .order_by(*_message_order())
                 )
             ).all()
             return [message_from_header(row) for row in rows]
@@ -331,44 +387,33 @@ class SQLAlchemyMessageStore:
                     select(M)
                     .options(selectinload(M.parts))
                     .where(M.agent_id == agent_id, M.thread_id == thread_id, M.turn_id == turn_id)
-                    .order_by(M.created_at, M.message_id)
+                    .order_by(*_message_order())
                 )
             ).all()
             return [message_from_header(row) for row in rows]
 
     async def list_for_model(self, agent_id: str, thread_id: str) -> list[Message]:
-        M = ActantMessageModel
-        thread = (M.agent_id == agent_id, M.thread_id == thread_id)
+        model = ActantMessageModel
         async with self.session_factory() as session:
-            latest = (
-                await session.scalars(
-                    select(M)
-                    .options(selectinload(M.parts))
-                    .where(*thread, M.kind == "compaction")
-                    .order_by(M.created_at.desc(), M.message_id.desc())
-                    .limit(1)
-                )
-            ).first()
-            if latest is None:
-                return await self.list_for_thread(agent_id, thread_id)
-            block = compaction_of(message_from_header(latest))
-            kept = block.kept if block is not None else []
-            rows = (
-                await session.scalars(
-                    select(M)
-                    .options(selectinload(M.parts))
-                    .where(
-                        *thread,
-                        or_(
-                            tuple_(M.created_at, M.message_id)
-                            >= tuple_(literal(latest.created_at), literal(latest.message_id)),
-                            M.message_id.in_(kept),
-                        ),
-                    )
-                    .order_by(M.created_at, M.message_id)
-                )
-            ).all()
+            visible = await _visible_context(session, agent_id, thread_id, compact=True)
+            rows = await session.scalars(
+                select(model)
+                .options(selectinload(model.parts))
+                .where(visible)
+                .order_by(*_message_order())
+            )
             return [message_from_header(row) for row in rows]
+
+    async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
+        async with self.session_factory() as session:
+            visible = await _visible_context(session, agent_id, thread_id, compact=compact)
+            return list(
+                await session.scalars(
+                    select(ActantMessageModel.message_id)
+                    .where(visible)
+                    .order_by(*_message_order())
+                )
+            )
 
     async def _append(
         self,
@@ -390,6 +435,7 @@ class SQLAlchemyMessageStore:
                         thread_id=thread_id,
                         turn_id=turn_id,
                         role=message.role,
+                        position=await _next_position(session, agent_id, thread_id),
                         input_tokens=message.input_tokens,
                         output_tokens=message.output_tokens,
                         cache_read_tokens=message.cache_read_tokens,

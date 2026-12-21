@@ -309,13 +309,28 @@ class InMemoryMessageStore(_Writer):
         return [deepcopy(m) for m in rows if m.id is not None and self._turns.get(m.id) == turn_id]
 
     async def list_for_model(self, agent_id: str, thread_id: str) -> list[Message]:
+        return deepcopy(self._model_rows(agent_id, thread_id))
+
+    def _model_rows(self, agent_id: str, thread_id: str) -> list[Message]:
         rows = self._messages.get((agent_id, thread_id), [])
         start = max((i for i, m in enumerate(rows) if m.kind == "compaction"), default=None)
         if start is None:
-            return deepcopy(rows)
+            return rows
         block = compaction_of(rows[start])
         kept = block.kept if block is not None else []
-        return [deepcopy(m) for i, m in enumerate(rows) if i >= start or m.id in kept]
+        return [m for i, m in enumerate(rows) if i >= start or m.id in kept]
+
+    async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
+        rows = (
+            self._model_rows(agent_id, thread_id)
+            if compact
+            else [m for m in self._messages.get((agent_id, thread_id), []) if m.kind == "message"]
+        )
+        ids = []
+        for row in rows:
+            assert row.id is not None
+            ids.append(row.id)
+        return ids
 
     async def _append(
         self, agent_id: str, thread_id: str, message: Message, turn_id: str | None = None

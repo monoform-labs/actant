@@ -43,7 +43,10 @@ def test_applied_revisions_match_the_models() -> None:
                 assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
                 receipts = script.get_revision("69db1792b415")
                 leases = script.get_revision("58c735c8432f")
+                messages = script.get_revision("e6cf01ec67c1")
+                assert messages is not None
                 assert receipts is not None and leases is not None
+                messages.module.downgrade()
                 leases.module.downgrade()
                 receipts.module.downgrade()
                 assert connection.scalar(text("SELECT to_regclass('actant_receipts')")) is None
@@ -56,6 +59,19 @@ def test_applied_revisions_match_the_models() -> None:
                     )
                 )
                 leases.module.upgrade()
+                connection.execute(
+                    text(
+                        "INSERT INTO actant_messages (message_id, agent_id, thread_id, role) "
+                        "VALUES ('m1', 'a', 't', 'user'), ('m2', 'a', 't', 'user')"
+                    )
+                )
+                messages.module.upgrade()
+                assert (
+                    connection.scalar(
+                        text("SELECT count(*) FROM actant_messages WHERE position IS NULL")
+                    )
+                    == 2
+                )
                 assert tuple(
                     connection.execute(
                         text(
@@ -80,9 +96,16 @@ def test_old_sqlite_sandboxes_upgrade_in_place_and_only_once() -> None:
                 "CREATE TABLE actant_sandboxes (sandbox_id TEXT PRIMARY KEY, provider_id TEXT, spec JSON)"
             )
             connection.exec_driver_sql("INSERT INTO actant_sandboxes VALUES ('a', 'b', '{}')")
+            connection.exec_driver_sql(
+                "CREATE TABLE actant_messages (message_id TEXT PRIMARY KEY, agent_id TEXT, thread_id TEXT)"
+            )
+            connection.exec_driver_sql("INSERT INTO actant_messages VALUES ('m', 'a', 't')")
         for _ in range(2):
             with engine.begin() as connection:
                 _upgrade_sqlite(connection)
+                assert tuple(
+                    connection.exec_driver_sql("SELECT * FROM actant_messages").one()
+                ) == ("m", "a", "t", None)
                 assert tuple(
                     connection.exec_driver_sql("SELECT * FROM actant_sandboxes").one()
                 ) == ("a", "b", "{}", None, None, None)

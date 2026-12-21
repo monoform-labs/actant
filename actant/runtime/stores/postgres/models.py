@@ -92,6 +92,14 @@ def _upgrade_sqlite(connection: Connection) -> None:
         for name in ("owner_id", "lease_id", "transition"):
             if name not in fields:
                 connection.exec_driver_sql(f"ALTER TABLE actant_sandboxes ADD COLUMN {name} TEXT")
+    messages = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(actant_messages)")}
+    if messages:
+        if "position" not in messages:
+            connection.exec_driver_sql("ALTER TABLE actant_messages ADD COLUMN position BIGINT")
+        connection.exec_driver_sql(
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_actant_messages_position "
+            "ON actant_messages (agent_id, thread_id, position)"
+        )
 
 
 class ActantThreadModel(ActantRuntimeBase):
@@ -142,6 +150,8 @@ class ActantMessageModel(ActantRuntimeBase):
     __tablename__ = "actant_messages"
 
     message_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    # Legacy rows keep their original chronological order before the first positioned row.
+    position: Mapped[int | None] = mapped_column(BigInteger)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
     thread_id: Mapped[str] = mapped_column(Text, nullable=False)
     turn_id: Mapped[str | None] = mapped_column(Text)
@@ -174,6 +184,7 @@ class ActantMessageModel(ActantRuntimeBase):
     )
 
     __table_args__ = (
+        Index("ux_actant_messages_position", "agent_id", "thread_id", "position", unique=True),
         Index(
             "ix_actant_messages_thread_kind",
             "agent_id",
