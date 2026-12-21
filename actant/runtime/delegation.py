@@ -11,7 +11,9 @@ from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.lineage import LineageConflict, read
 from actant.runtime.temporal.generations import current, generation
+from actant.runtime.tool_grants import offered
 from actant.tools.base import CallContext
+from actant.tools.calls import ToolCallRecord
 
 
 class Admission(Protocol):
@@ -32,7 +34,10 @@ class Admission(Protocol):
     ) -> admission.MessageReceipt: ...
 
 
-async def _authorize(tx: LockedThread, ctx: CallContext) -> None:
+async def require_invocation(tx: LockedThread, ctx: CallContext) -> ToolCallRecord:
+    """Verify the current tool invocation under its thread lock before application writes."""
+    if (tx.agent_id, tx.thread_id) != (ctx.agent_id, ctx.thread_id):
+        raise LineageConflict("call belongs to a different thread")
     effect = await effects.lookup(tx, ctx.tool_call_id)
     if (
         not effect
@@ -49,11 +54,16 @@ async def _authorize(tx: LockedThread, ctx: CallContext) -> None:
         owner is None
         or owner.run_id != ctx.run_id
         or owner != await generation(tx, ctx.run_id)
+        or record.id != ctx.tool_call_id
         or (record.run_id, record.turn_id) != (ctx.run_id, ctx.turn_id)
         or effects.operation_id(record) != ctx.operation_id
         or not await effects.writable(tx, record, effect.expected)
     ):
         raise LineageConflict("the delegating turn has stopped accepting children")
+    grant = await offered(tx, record)
+    if not grant or grant.arguments != ctx.admitted_arguments:
+        raise LineageConflict("the tool invocation no longer matches its admission")
+    return record
 
 
 async def _new_binding(parent: LockedThread, child: LockedThread, ctx: CallContext) -> bool:
@@ -131,7 +141,7 @@ async def admit(
         else:
             if recover:
                 raise LineageConflict("no committed delegation")
-            await _authorize(parent, ctx)
+            await require_invocation(parent, ctx)
             if accepted is not None:
                 raise admission.MessageConflict(accepted[0])
             if opening:

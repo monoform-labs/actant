@@ -192,3 +192,31 @@ async def test_recovery_requires_the_same_child_parent_link(stores, setup, field
     with pytest.raises(lineage.LineageConflict):
         await runtime.delegate_message(ctx, "b", "child", "work", opening=True)
     dispatch.assert_not_awaited()
+
+
+async def test_application_write_requires_the_verified_tool_attempt_inside_its_lock(stores, setup):
+    from actant.runtime import require_invocation, stops
+    from actant.runtime.tool_grants import Grant, remember_admission
+
+    _, ctx = setup
+    async with stores.thread_transaction("a", "parent") as tx:
+        record = await require_invocation(tx, ctx)
+        assert record.name == "task"
+        for other in (
+            replace(ctx, agent_id="other"),
+            replace(ctx, thread_id="other"),
+            replace(ctx, turn_id="later"),
+            replace(ctx, invocation_token="stale"),
+            replace(ctx, operation_id="other"),
+            replace(ctx, admitted_arguments="wrong"),
+        ):
+            with pytest.raises(lineage.LineageConflict):
+                await require_invocation(tx, other)
+        await remember_admission(tx, record.id, Grant("contract", "arguments"))
+        with pytest.raises(lineage.LineageConflict, match="admission"):
+            await require_invocation(tx, ctx)
+        approved = replace(ctx, admitted_arguments="arguments")
+        assert await require_invocation(tx, approved) == record
+        await stops.select(tx, operation_id="halt", request_id=None, scope="", workflow_id="w")
+        with pytest.raises(lineage.LineageConflict):
+            await require_invocation(tx, approved)

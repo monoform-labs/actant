@@ -299,6 +299,15 @@ State reads persisted projections, including total turns, current run, and cance
 Inbox size is unknown because a completed workflow may have left Temporal retention. Projection stores provide richer readable
 history. Cancellation is durable and projection cleanup is idempotent.
 
+### Application writes from tools
+
+A tool that launches application work can use `await require_invocation(tx, ctx)` from
+`actant.runtime`. Pass the current call context and the locked writer of its owning
+thread. It returns the verified call record for checking the method and arguments.
+A stop, changed grant or displaced invocation invalidates the check. Reserve the
+application operation in the same transaction. After a slow external call, check again
+before admitting children. This check confers no authority across transactions.
+
 ### Stopping a group of application-owned threads
 
 An application that closes a room or batch can fence its own writers, then select
