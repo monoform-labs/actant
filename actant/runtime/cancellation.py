@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from types import EllipsisType
 
+from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.interfaces.stores import RuntimeStores, ThreadProjections
 from actant.runtime.notifications import record_completion
-from actant.runtime.temporal.generations import latest_run_id
+from actant.runtime.temporal.generations import current, latest_run_id
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -74,6 +75,8 @@ async def record_cancelled(
 
         run_id = thread.active_run_id
         if run_id is not None:
+            if await current(tx) is None:
+                await tx.receipts.put(Receipt("legacy", "cancelled", {"run_id": run_id}))
             try:
                 run = await tx.runs.get(run_id)
             except KeyError:

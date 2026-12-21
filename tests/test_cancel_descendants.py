@@ -28,17 +28,27 @@ async def test_cancellation_reaches_descendants_on_a_fresh_runtime(cleanup: bool
     ]:
         thread = await stores.threads.get_or_create(name, name)
         thread.parent_thread_id = parent
+        if status == ThreadStatus.ACTIVE:
+            thread.active_run_id = name
         thread.status = status
         await stores.threads.update(thread)
-    handles = {name: Mock(cancel=AsyncMock()) for name in ["root", "child", "grandchild"]}
+    handles = {
+        name: Mock(
+            run_id=name,
+            cancel=AsyncMock(),
+            execute_update=AsyncMock(return_value=True),
+            describe=AsyncMock(return_value=Mock(run_id=name)),
+        )
+        for name in ["root", "child", "grandchild"]
+    }
     # A closed parent must not hide its still-running children.
     handles["root"].cancel.side_effect = RPCError("closed", RPCStatusCode.NOT_FOUND, b"")
     client = Mock()
     runtime = AgentRuntime(client=cast(Client, client), stores=stores)
-    client.get_workflow_handle.side_effect = lambda wid: handles[wid.rsplit("-", 1)[-1]]
+    client.get_workflow_handle.side_effect = lambda wid, **kwargs: handles[wid.rsplit("-", 1)[-1]]
     if cleanup:
         await ThreadActivities(runtime._context).apply_thread_cancellation(
-            ApplyThreadCancellationInput(agent_id="root", thread_id="root")
+            ApplyThreadCancellationInput(agent_id="root", thread_id="root", run_id="root")
         )
     else:
         await runtime.cancel_thread("root", "root")
@@ -77,7 +87,10 @@ async def test_cancelling_a_closed_thread_records_it_cancelled_with_its_calls_cl
     await stores.messages.append_assistant_with_tool_calls("a", "t", "turn", assistant, [call])
     client = Mock()
     client.get_workflow_handle.return_value = Mock(
-        cancel=AsyncMock(side_effect=RPCError("closed", RPCStatusCode.NOT_FOUND, b""))
+        run_id="closed",
+        execute_update=AsyncMock(return_value=True),
+        describe=AsyncMock(return_value=Mock(run_id="closed")),
+        cancel=AsyncMock(side_effect=RPCError("closed", RPCStatusCode.NOT_FOUND, b"")),
     )
     runtime = AgentRuntime(client=cast(Client, client), stores=stores)
 

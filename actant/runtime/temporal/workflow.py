@@ -126,6 +126,9 @@ class AgentThreadWorkflow:
         self._cancelled = False
         self._turn_count_total = 0
         self._run_number = 0
+        self._cancel_reserved = False
+        self._closing = False
+        self._driver: asyncio.Task | None = None
         self._current_run_id: str | None = None
         self._tool_resolutions: dict[str, DeferredToolResolution] = {}
         self._resolving_tool_ids: set[str] = set()
@@ -159,6 +162,23 @@ class AgentThreadWorkflow:
     def cancel(self) -> None:
         self._cancelled = True
 
+    @workflow.update
+    def prepare_cancellation(self, run_id: str) -> bool:
+        """Keep a pending cancellation RPC from following a logical successor."""
+        if (self._current_run_id or self._last_run_id) != run_id:
+            return False
+        self._cancel_reserved = True
+        return True
+
+    @workflow.signal
+    def cancel_run(self, run_id: str) -> None:
+        """A worker that was offline can process the targeted signal on return."""
+        if (self._current_run_id or self._last_run_id) != run_id:
+            return
+        self._cancel_reserved = True
+        if not self._closing and self._driver is not None and not self._driver.cancelling():
+            self._driver.cancel()
+
     @workflow.signal
     def resolve_tool(self, resolution: DeferredToolResolution) -> None:
         """Record the first resolution for a tool; duplicates are harmless."""
@@ -190,6 +210,7 @@ class AgentThreadWorkflow:
 
     @workflow.run
     async def run(self, payload: ThreadInput) -> str:
+        self._driver = asyncio.current_task()
         self._agent_id = payload.agent_id
         self._thread_id = payload.thread_id
         self._turn_count_total = payload.turn_count_total
@@ -206,8 +227,8 @@ class AgentThreadWorkflow:
                 await self._wait_for_message_or_cancellation()
                 if self._cancelled:
                     break
-                await self._run_next_agent_run(payload)
-                if not self._inbox and self._summary_ready is not None:
+                outcome = await self._run_next_agent_run(payload)
+                if (not self._inbox or self._cancel_reserved) and self._summary_ready is not None:
                     await self._store_ready_summary(payload)
                 if not self._inbox:
                     # Nothing left to do, so stop rather than sit open. The
@@ -215,7 +236,7 @@ class AgentThreadWorkflow:
                     # and the next message starts this workflow again with
                     # the same id. Parking would only mean an idle execution
                     # per thread, held for as long as the thread exists.
-                    return ThreadOutcome.STOPPED.value
+                    return outcome.value
                 # Only reached when messages arrived while the last run was
                 # working, so the thread keeps going without ever going idle.
                 # That is the one case where history still accumulates, and
@@ -229,7 +250,12 @@ class AgentThreadWorkflow:
         ) as error:
             if not isinstance(error, asyncio.CancelledError) and not _cancelled_activity(error):
                 raise
+            self._closing = True
             await self._record_cancellation(payload)
+            if self._cancel_reserved and self._inbox:
+                # Signals may arrive during finalization or the completion callback.
+                # The receiver rechecks every durable request before claiming it.
+                self._continue(payload)
             raise asyncio.CancelledError() from error
         return ThreadOutcome.CANCELLED.value
 
@@ -237,7 +263,7 @@ class AgentThreadWorkflow:
         """Suspend the thread until a message arrives or it is cancelled."""
         await workflow.wait_condition(lambda: bool(self._inbox) or self._cancelled)
 
-    async def _run_next_agent_run(self, payload: ThreadInput) -> None:
+    async def _run_next_agent_run(self, payload: ThreadInput) -> ThreadOutcome:
         """Open, execute, and finalize one agent run for the queued inbox."""
         self._run_number += 1
         if workflow.patched("actant-execution-owner-v1"):
@@ -278,7 +304,7 @@ class AgentThreadWorkflow:
         del self._inbox[:opening]
         if started.skipped:
             self._current_run_id = None
-            return
+            return ThreadOutcome.CANCELLED if started.cancelled else ThreadOutcome.STOPPED
         self._turn_count_total = started.turn_count
         payload = replace(payload, max_turns_per_run=started.max_turns)
         self._stop_reason = started.error
@@ -289,6 +315,7 @@ class AgentThreadWorkflow:
         )
         await self._finalize_run(payload, run_id, outcome, self._stop_reason)
         self._current_run_id = None
+        return ThreadOutcome.STOPPED
 
     async def _finalize_run(
         self, payload: ThreadInput, run_id: str, outcome: RunOutcome, stop_reason: str | None
@@ -331,7 +358,7 @@ class AgentThreadWorkflow:
         text_only_turns = 0
 
         while turns_remaining > 0 and not self._cancelled:
-            if payload.interleave_inbox and self._inbox:
+            if payload.interleave_inbox and self._inbox and not self._cancel_reserved:
                 # Messages that arrived while the last turn's tools ran. The
                 # previous group is finalized by now, so run_turn appends
                 # them after its tool results and ahead of this model call.
@@ -371,7 +398,7 @@ class AgentThreadWorkflow:
                     # measure the same turn again.
                     summary = await self._take_summary()
                     if summary is not None:
-                        if payload.interleave_inbox and self._inbox:
+                        if payload.interleave_inbox and self._inbox and not self._cancel_reserved:
                             new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                         turn_input = replace(
                             turn_input, new_messages=new_messages, summary=summary, admitted=True
@@ -412,7 +439,7 @@ class AgentThreadWorkflow:
                     )
                     # A competing summary invalidates the old measurement.
                     # Recheck the enlarged request without running the gate again.
-                    if payload.interleave_inbox and self._inbox:
+                    if payload.interleave_inbox and self._inbox and not self._cancel_reserved:
                         new_messages = [*new_messages, *await self._drain_inbox(run_id)]
                     turn = await workflow.execute_activity_method(
                         RunActivities.run_turn,
@@ -742,10 +769,17 @@ class AgentThreadWorkflow:
         Not model-context compaction: the model's request is built from the
         stores, so rotating never changes what the model sees.
         """
-        if workflow.info().get_current_history_length() <= _history_rotation_threshold(payload):
-            return
-        if self._summary_ready is not None:
-            return  # soft: rotate after the summary sent to this execution is stored
+        if not self._cancel_reserved:
+            if workflow.info().get_current_history_length() <= _history_rotation_threshold(
+                payload
+            ):
+                return
+            if self._summary_ready is not None:
+                return  # soft: store the summary sent to this execution before rotation
+        self._continue(payload)
+
+    def _continue(self, payload: ThreadInput) -> None:
+        """A reserved execution can never start another logical run."""
         workflow.continue_as_new(
             replace(
                 payload,

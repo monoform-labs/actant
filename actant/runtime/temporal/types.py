@@ -202,6 +202,7 @@ class SignalName(StrEnum):
 
     INBOUND = "inbound"
     CANCEL = "cancel"
+    CANCEL_RUN = "cancel_run"
     RESOLVE_TOOL = "resolve_tool"
 
 
@@ -350,6 +351,7 @@ class StartedRun:
     # A reordered wake can recover earlier input. A stale wake opens no run.
     opening: list[InboundMessage] | None = None
     skipped: bool = False
+    cancelled: bool = False
 
 
 @dataclass(frozen=True)

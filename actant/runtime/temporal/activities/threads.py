@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from temporalio import activity
 
-from actant.runtime import admission
+from actant.runtime import admission, stops
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.interfaces.receipts import Receipt
 from actant.runtime.temporal.generations import current, latest_run_id
@@ -87,18 +87,26 @@ class ThreadActivities:
             return
         if self.context.cancel_children is not None:
             await self.context.cancel_children(payload.thread_id)
-        if self.context.sandboxes is not None:
-            # Descendant cancellation may have taken long enough for a new
-            # run to start. A named sandbox belongs to whoever opened it.
-            async with self.context.stores.thread_transaction(
-                payload.agent_id, payload.thread_id
-            ) as tx:
-                thread = await tx.threads.get(payload.agent_id, payload.thread_id)
-                if (
-                    thread.status != ThreadStatus.CANCELLED
-                    or thread.active_run_id is not None
-                    or thread.sandbox_id is not None
-                    or await latest_run_id(tx, thread) != payload.run_id
-                ):
-                    return
-            await self.context.sandboxes.close(payload.thread_id)
+        await self.release_resources(payload, descendants=self.context.cancel_children is not None)
+
+    async def release_resources(
+        self, payload: ApplyThreadCancellationInput, *, descendants: bool
+    ) -> None:
+        """Finish the resource obligation for a verified, closed owner."""
+        stores = self.context.stores
+        async with stores.thread_transaction(payload.agent_id, payload.thread_id) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            if (
+                thread.status != ThreadStatus.CANCELLED
+                or thread.active_run_id is not None
+                or await latest_run_id(tx, thread) != payload.run_id
+            ):
+                return
+        released = True
+        if thread.sandbox_id is None:
+            if self.context.sandboxes is not None:
+                await self.context.sandboxes.close(payload.thread_id)
+            else:
+                released = await stores.sandboxes.get(payload.thread_id) is None
+        async with stores.thread_transaction(payload.agent_id, payload.thread_id) as tx:
+            await stops.acknowledge(tx, payload.run_id, cleanup=released, descendants=descendants)

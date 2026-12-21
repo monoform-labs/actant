@@ -246,3 +246,29 @@ async def finish(tx: LockedThread, run_id: str, outcome: str, reason: str | None
             continue
         receipt = replace(item.receipt, state=SubmissionState(outcome), reason=reason)
         await tx.receipts.put(encode(replace(item, receipt=receipt), scope=row.scope))
+
+
+async def cancel_pending(tx: LockedThread, request_id: str) -> MessageReceipt:
+    """Disarm an unclaimed wake, including one whose delivery is still in flight."""
+    row = await tx.receipts.get("inbox", request_id)
+    if row is None:
+        raise KeyError(request_id)
+    item = decode(row)
+    if item.receipt.state != SubmissionState.ACCEPTED:
+        return item.receipt
+    receipt = replace(
+        item.receipt, state=SubmissionState.CANCELLED, reason="cancelled before claim"
+    )
+    await tx.receipts.put(encode(replace(item, receipt=receipt), scope=row.scope))
+    return receipt
+
+
+async def all_cancelled(tx: LockedThread, offered: list[InboundMessage]) -> bool:
+    """Distinguish withdrawn inputs from harmless retries of other terminal messages."""
+    for msg in offered:
+        if msg.request_id is None:
+            return False
+        receipt = await lookup(tx, msg.request_id)
+        if receipt is None or receipt.state != SubmissionState.CANCELLED:
+            return False
+    return bool(offered)

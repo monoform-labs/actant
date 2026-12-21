@@ -18,11 +18,14 @@ if TYPE_CHECKING:
 from actant.runtime.runtime import AgentRuntime
 from actant.runtime.admission import MessageConflict, MessageReceipt, SubmissionState
 from actant.runtime.dispatch import DeliveryPending
+from actant.runtime.stops import CancellationReceipt, CancellationState
 
 __all__ = [
     "LocalRun",
     "LocalThreadRuntime",
     "AgentRuntime",
+    "CancellationReceipt",
+    "CancellationState",
     "DeliveryPending",
     "MessageConflict",
     "MessageReceipt",

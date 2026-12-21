@@ -2,7 +2,7 @@
 
 import asyncio
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 from runtime_fixtures import static_agents
@@ -11,6 +11,7 @@ from test_workflow_thread import _RecordingEvents, _agent, _tool_call
 from actant.core import JSONObject
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.llm.providers.openai import OpenAIProvider
+from actant.runtime import AgentRuntime
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
@@ -23,6 +24,7 @@ from actant.runtime.temporal.types import (
     StartRunInput,
 )
 from actant.runtime.types.threads import RunStatus, ThreadStatus
+from actant.tools.calls import ToolCallStatus
 
 
 class LateLLM(FakeLLM):
@@ -106,6 +108,51 @@ async def test_cancelled_turn_cannot_leave_orphan_call(
     assert thread.turn_count == 0
     assert thread.active_run_id == ("new" if restarted else None)
     assert thread.status == (ThreadStatus.ACTIVE if restarted else ThreadStatus.CANCELLED)
+
+
+async def test_late_cleanup_leaves_successor_and_its_calls_alone(
+    runtime_stores: RuntimeStores,
+) -> None:
+    stores = runtime_stores
+    call = _tool_call("echo")
+    agent = _agent(FakeLLM([FakeResponse(tool_calls=[call])]))
+    children = AsyncMock()
+    context = ActivityContext(
+        stores=stores, resolve_agent=static_agents({agent.id: agent}), cancel_children=children
+    )
+    activities = RunActivities(context)
+    start = StartRunInput(agent.id, "thread", "old", 5)
+    await activities.start_run(start)
+
+    async def replace_run() -> None:
+        await activities.finalize_run(FinalizeRunInput(agent.id, "thread", "old", "cancelled", 0))
+        await activities.start_run(StartRunInput(agent.id, "thread", "new", 5))
+        await activities.run_turn(RunTurnInput(agent.id, "thread", "new", "next", 1))
+        await stores.tool_calls.update_status(call.id, ToolCallStatus.WAITING)
+
+    client = Mock()
+    client.get_workflow_handle.return_value.describe = AsyncMock(
+        return_value=Mock(run_id="execution")
+    )
+    client.get_workflow_handle.return_value.execute_update = AsyncMock(return_value=True)
+    client.get_workflow_handle.return_value.cancel = replace_run
+    await AgentRuntime(client=client, stores=stores).cancel_thread(agent.id, "thread")
+    # Old workflow cleanup, finalization and start may all be redelivered.
+    await ThreadActivities(context).apply_thread_cancellation(
+        ApplyThreadCancellationInput(agent.id, "thread", "old")
+    )
+    await activities.finalize_run(FinalizeRunInput(agent.id, "thread", "old", "completed", 0))
+    await activities.start_run(start)
+    children.assert_not_awaited()
+    thread = await stores.threads.get(agent.id, "thread")
+    assert thread.active_run_id == "new" and thread.status == ThreadStatus.ACTIVE
+    assert thread.turn_count == 1
+    assert (await stores.runs.get("old")).status == RunStatus.CANCELLED
+    assert (await stores.runs.get("new")).status == RunStatus.ACTIVE
+    assert (await stores.tool_calls.get(call.id)).status == ToolCallStatus.WAITING
+    assert [m.role for m in await stores.messages.list_for_thread(agent.id, "thread")] == [
+        "assistant"
+    ]
 
 
 async def test_late_finalizer_cannot_announce_an_old_run_after_its_successor_ends(

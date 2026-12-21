@@ -85,3 +85,43 @@ async def test_interleaved_claim_recovers_the_same_batch_and_requeues_unseen_suf
     await runs.finalize_run(FinalizeRunInput("a", "t", "r", "completed", 1))
     async with stores.thread_transaction("a", "t") as tx:
         assert await admission.available(tx, offered) == offered
+
+
+@pytest.mark.parametrize("delay", [False, True], ids=["before-start", "during-resolution"])
+async def test_withdrawal_disarms_an_in_flight_start(stores, delay):
+    import asyncio
+
+    ctx = context(stores)
+    entered, release = asyncio.Event(), asyncio.Event()
+    resolver = ctx.resolve_agent
+    assert resolver is not None
+
+    async def slow(*args, **kwargs):
+        entered.set()
+        await release.wait()
+        return await resolver(*args, **kwargs)
+
+    ctx.resolve_agent = slow
+    runs = RunActivities(ctx)
+    async with stores.thread_transaction("a", "t") as tx:
+        receipt, _ = await admission.accept(
+            tx, ThreadInput("a", "t"), InboundMessage("first"), scope="q", workflow_id="w"
+        )
+        row = await tx.receipts.get("inbox", receipt.request_id)
+        assert row
+        payload = StartRunInput("a", "t", "r", 3, opening=[admission.decode(row).message])
+    task = asyncio.create_task(runs.start_run(payload)) if delay else None
+    try:
+        if task:
+            await asyncio.wait_for(entered.wait(), 3)
+        async with stores.thread_transaction("a", "t") as tx:
+            stopped = await admission.cancel_pending(tx, receipt.request_id)
+            assert stopped.state == admission.SubmissionState.CANCELLED
+            assert await admission.cancel_pending(tx, receipt.request_id) == stopped
+    finally:
+        release.set()
+    result = await task if task else await runs.start_run(payload)
+    assert result.skipped and result.cancelled
+    assert entered.is_set() == delay
+    assert not await stores.runs.list_for_thread("a", "t")
+    assert not await stores.due_receipts("inbox", "q", before=1e12, limit=8)

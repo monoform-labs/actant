@@ -8,7 +8,7 @@ import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 import temporalio.client
 import temporalio.worker
 import temporalio.service
@@ -18,7 +18,9 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
-from actant.runtime.cancellation import record_cancelled
+from actant.runtime import stops
+from actant.runtime.stops import CancellationReceipt, CancellationState
+from actant.runtime.temporal.stop_delivery import deliver
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.events.publisher import EventSink, EventSource
 from actant.runtime.gate import TurnGate
@@ -34,12 +36,14 @@ from actant.runtime.interfaces.receipts import Due
 from actant.runtime.interfaces.stores import LockedThread, RuntimeStores
 from actant.runtime.notifications import delivery_scope
 from actant.runtime.temporal.activities import RunActivities, TemporalRuntimeActivities
+from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.activities.context import (
     ActivityContext,
     AgentResolver,
     MessagePreprocessor,
 )
 from actant.runtime.temporal.types import (
+    ApplyThreadCancellationInput,
     DeferredToolResolution,
     InboundMessage,
     TemporalRuntimeConfig,
@@ -155,7 +159,29 @@ class AgentRuntime:
 
     async def reconcile_pending(self, *, limit: int = 32) -> int:
         """Check due work on this namespace and task queue. Never hold a lock across delivery."""
-        return sum(await asyncio.gather(self._wake_pending(limit), self._notify_pending(limit)))
+        return sum(
+            await asyncio.gather(
+                self._wake_pending(limit), self._notify_pending(limit), self._stop_pending(limit)
+            )
+        )
+
+    async def _stop_pending(self, limit: int) -> int:
+        before = time.time()
+        due = await self.stores.due_receipts("stop", self._scope, before=before, limit=limit)
+        count = 0
+        for item in due:
+            try:
+                async with asyncio.timeout(20):
+                    async with self.stores.thread_transaction(item.agent_id, item.thread_id) as tx:
+                        target, claimed = await stops.claim(
+                            tx, item.key, scope=self._scope, due_by=before
+                        )
+                    if claimed:
+                        await self._finish_stop(target)
+                        count += 1
+            except Exception:
+                logger.exception("actant.recovery.stop_failed thread=%s", item.thread_id)
+        return count
 
     async def _wake_pending(self, limit: int) -> int:
         before = time.time()
@@ -423,36 +449,63 @@ class AgentRuntime:
             ),
         )
 
-    async def cancel_thread(self, agent_id: str, thread_id: str) -> None:
-        """Stop a thread and its persisted descendants, across agents and workers.
-
-        The stores record the cancel before this returns: open tool calls are closed
-        with a paired result and the thread is ``CANCELLED`` (``record_cancelled``), so
-        a caller has no repair of its own to do, even when the workflow had closed.
-
-        Threads end when their work is done, so cancelling is routinely
-        aimed at a workflow that has already closed -- Temporal raises for
-        that, and it is not an error worth propagating: the caller asked for
-        the thread not to be running, and it is not running.
-        """
-        client = self.client
-        handle = client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
+    async def cancellation_receipt(
+        self, agent_id: str, thread_id: str, operation_id: str
+    ) -> CancellationReceipt | None:
+        """Read an earlier cancellation without selecting a new target."""
         try:
-            await handle.cancel()
-        except temporalio.service.RPCError as error:
-            if error.status is not temporalio.service.RPCStatusCode.NOT_FOUND:
-                raise
-            # NOT_FOUND covers "already finished" and "never existed", and
-            # only the first is fine. Ask the stores which it was, so a
-            # typo'd id or a misconfigured namespace still surfaces instead
-            # of every cancel silently succeeding forever.
-            try:
-                await self.stores.threads.get(agent_id, thread_id)
-            except KeyError:
-                raise ThreadNotFoundError(thread_id) from error
+            await self.stores.threads.get(agent_id, thread_id)
+        except KeyError:
+            return None
+        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+            return await stops.lookup(tx, operation_id)
 
-        await record_cancelled(self.stores, agent_id, thread_id)
-        await self._cancel_children(thread_id)
+    async def cancel_thread(
+        self,
+        agent_id: str,
+        thread_id: str,
+        *,
+        operation_id: str | None = None,
+        request_id: str | None = None,
+    ) -> CancellationReceipt:
+        """Stop the observed run and its work, or the oldest unclaimed input when idle.
+
+        Supply a request ID to target one admission or its owning run. Retrying
+        with the same operation ID cannot select a replacement. Accepted delivery
+        can still require cleanup on a worker.
+        """
+        try:
+            await self.stores.threads.get(agent_id, thread_id)
+        except KeyError:
+            raise ThreadNotFoundError(thread_id) from None
+        async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+            target = await stops.select(
+                tx,
+                operation_id=uuid4().hex if operation_id is None else operation_id,
+                request_id=request_id,
+                workflow_id=self._workflow_id(agent_id, thread_id),
+                scope=self._scope,
+            )
+            target, claimed = await stops.claim(tx, target.operation_id, scope=self._scope)
+        return await self._finish_stop(target) if claimed else target
+
+    async def _finish_stop(self, target: CancellationReceipt) -> CancellationReceipt:
+        agent_id, thread_id = target.agent_id, target.thread_id
+        result, closed = await deliver(self.stores, self.client, target)
+        if result.state == CancellationState.ACCEPTED:
+            async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+                matched = await stops.owns(tx, result)
+            if matched:
+                await self._cancel_children(thread_id)
+                if closed:
+                    await ThreadActivities(self._context).release_resources(
+                        ApplyThreadCancellationInput(agent_id, thread_id, result.run_id),
+                        descendants=True,
+                    )
+                async with self.stores.thread_transaction(agent_id, thread_id) as tx:
+                    await stops.acknowledge(tx, result.run_id, descendants=True)
+                    return await stops.lookup(tx, result.operation_id) or result
+        return result
 
     async def _cancel_children(self, thread_id: str) -> None:
         for child in await self.stores.threads.list_children(thread_id):

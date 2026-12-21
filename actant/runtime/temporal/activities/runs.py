@@ -194,7 +194,12 @@ class RunActivities:
         if saved is None:
             if payload.opening is not None and not await admission.available(tx, payload.opening):
                 thread = await tx.threads.get(payload.agent_id, payload.thread_id)
-                return StartedRun(thread.turn_count, 0, skipped=True)
+                return StartedRun(
+                    thread.turn_count,
+                    0,
+                    skipped=True,
+                    cancelled=await admission.all_cancelled(tx, payload.opening),
+                )
             return None
         thread = await tx.threads.get(payload.agent_id, payload.thread_id)
         if thread.active_run_id == payload.run_id and saved == await generations.current(tx):

@@ -1,0 +1,271 @@
+"""Choose once under the admission lock. A retry always names that same target."""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, replace
+from enum import StrEnum
+
+from pydantic import TypeAdapter
+
+from actant.runtime import admission
+from actant.runtime.admission import SubmissionState
+from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.stores import LockedThread
+from actant.runtime.notifications import read_completion
+from actant.runtime.temporal import generations
+from actant.runtime.types.threads import ThreadStatus
+
+
+class CancellationState(StrEnum):
+    REQUESTED = "requested"
+    ACCEPTED = "accepted"
+    CONFIRMED = "confirmed"
+    ALREADY_FINISHED = "already_finished"
+    UNRESOLVED = "unresolved"
+
+
+@dataclass(frozen=True)
+class CancellationReceipt:
+    """The selected pending input or the owner and its claimed work at selection."""
+
+    agent_id: str
+    thread_id: str
+    operation_id: str
+    workflow_id: str
+    request_id: str | None
+    scope: str
+    run_id: str | None = None
+    generation: int | None = None
+    execution_id: str | None = None
+    targeted_requests: tuple[str, ...] = ()
+    active: bool = False
+    state: CancellationState = CancellationState.REQUESTED
+    reason: str | None = None
+    cleanup_complete: bool = False
+    descendants_complete: bool = False
+
+    @property
+    def terminal(self) -> bool:
+        return self.state in (CancellationState.CONFIRMED, CancellationState.ALREADY_FINISHED)
+
+
+_STOP = TypeAdapter(CancellationReceipt)
+RETRY_AFTER = 30.0
+
+
+def decode(row: Receipt) -> CancellationReceipt:
+    return _STOP.validate_python(row.data)
+
+
+async def lookup(tx: LockedThread, operation_id: str) -> CancellationReceipt | None:
+    row = await tx.receipts.get("stop", operation_id)
+    return decode(row) if row else None
+
+
+async def save(
+    tx: LockedThread, stop: CancellationReceipt, *, schedule: bool = True
+) -> CancellationReceipt:
+    if (stop.agent_id, stop.thread_id) != (tx.agent_id, tx.thread_id):
+        raise ValueError("stop belongs to another thread")
+    await tx.receipts.put(
+        Receipt(
+            "stop",
+            stop.operation_id,
+            _STOP.dump_python(stop, mode="json"),
+            state=stop.state,
+            position=stop.generation or 0,
+            scope=stop.scope,
+            ready_at=time.time() + RETRY_AFTER if schedule and not stop.terminal else None,
+        )
+    )
+    return stop
+
+
+async def select(
+    tx: LockedThread,
+    *,
+    operation_id: str,
+    request_id: str | None,
+    workflow_id: str,
+    scope: str,
+) -> CancellationReceipt:
+    """Prefer the active run, then the oldest pending input, then the closed owner."""
+    if not operation_id or len(operation_id.encode()) > 256:
+        raise ValueError("a cancellation operation ID must be 1–256 bytes")
+    stop = CancellationReceipt(
+        tx.agent_id, tx.thread_id, operation_id, workflow_id, request_id, scope
+    )
+    previous = await lookup(tx, operation_id)
+    if previous:
+        if (
+            request_id != previous.request_id
+            or workflow_id != previous.workflow_id
+            or scope != previous.scope
+        ):
+            raise ValueError("cancellation operation reused with a different target")
+        return previous
+
+    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+    active = thread.active_run_id is not None
+    row = None
+    if request_id is not None:
+        row = await tx.receipts.get("inbox", request_id)
+        if row is None:
+            raise KeyError(request_id)
+    elif not active:
+        pending = await tx.receipts.ordered("inbox", state=SubmissionState.ACCEPTED)
+        row = pending[0] if pending else None
+    if row is not None:
+        message = admission.decode(row).receipt
+        if row.scope != scope or message.workflow_id != workflow_id:
+            raise ValueError("request belongs to another runtime")
+        if message.state != SubmissionState.CLAIMED:
+            closing = message.state == SubmissionState.ACCEPTED
+            if closing:
+                message = await admission.cancel_pending(tx, row.key)
+                if not active and not await tx.receipts.ordered(
+                    "inbox", state=SubmissionState.ACCEPTED
+                ):
+                    thread.status = ThreadStatus.CANCELLED
+                    await tx.threads.update(thread)
+            return await save(
+                tx,
+                replace(
+                    stop,
+                    targeted_requests=(row.key,),
+                    run_id=message.run_id,
+                    generation=message.generation,
+                    execution_id=message.execution_id,
+                    state=CancellationState.CONFIRMED
+                    if closing
+                    else CancellationState.ALREADY_FINISHED,
+                    reason=message.reason,
+                    cleanup_complete=True,
+                    descendants_complete=True,
+                ),
+            )
+        if message.run_id != thread.active_run_id or not active:
+            raise ValueError("request has no matching active owner")
+
+    owner = await generations.current(tx)
+    run_id = await generations.latest_run_id(tx, thread)
+    if owner and (
+        owner.scope
+        and owner.scope != scope
+        or owner.workflow_id
+        and owner.workflow_id != workflow_id
+    ):
+        raise ValueError("owner belongs to another runtime")
+    if active and run_id != thread.active_run_id:
+        raise ValueError("active owner is inconsistent")
+    claimed = await tx.receipts.ordered("inbox", state=SubmissionState.CLAIMED)
+    return await save(
+        tx,
+        replace(
+            stop,
+            run_id=run_id,
+            generation=owner.number if owner else None,
+            execution_id=owner.execution_id if owner else None,
+            targeted_requests=tuple(
+                r.key for r in claimed if active and admission.decode(r).receipt.run_id == run_id
+            ),
+            active=active,
+        ),
+    )
+
+
+async def owns(tx: LockedThread, stop: CancellationReceipt) -> bool:
+    """Compare the persisted owner even after ordinary close or projection retention."""
+    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+    owner = await generations.current(tx)
+    return (
+        (owner.number if owner else None) == stop.generation
+        and await generations.latest_run_id(tx, thread) == stop.run_id
+        and thread.active_run_id in (None, stop.run_id)
+    )
+
+
+async def advance(
+    tx: LockedThread,
+    stop: CancellationReceipt,
+    state: CancellationState,
+    *,
+    reason: str | None = None,
+) -> CancellationReceipt:
+    """An RPC that returned late cannot undo a worker acknowledgement."""
+    current = await lookup(tx, stop.operation_id)
+    if current is None:
+        raise KeyError(stop.operation_id)
+    if current.terminal or (
+        current.state == CancellationState.ACCEPTED and state == CancellationState.UNRESOLVED
+    ):
+        return current
+    return await save(tx, replace(current, state=state, reason=reason))
+
+
+async def claim(
+    tx: LockedThread, operation_id: str, *, scope: str, due_by: float | None = None
+) -> tuple[CancellationReceipt, bool]:
+    """Lease a delivery attempt. Another worker can retry after the lease expires."""
+    row = await tx.receipts.get("stop", operation_id)
+    if row is None or row.scope != scope:
+        raise KeyError(operation_id)
+    stop = decode(row)
+    if stop.terminal or (due_by is not None and (row.ready_at is None or row.ready_at > due_by)):
+        return stop, False
+    if row.data.get("inflight") and (row.ready_at or 0) > time.time():
+        return stop, False
+    if not stop.run_id or not await owns(tx, stop):
+        event = await tx.receipts.get("completion", stop.run_id) if stop.run_id else None
+        if event is not None and read_completion(event).outcome != "cancelled":
+            stop = replace(
+                stop,
+                state=CancellationState.ALREADY_FINISHED,
+                reason=read_completion(event).outcome,
+            )
+        else:
+            stop = replace(stop, state=CancellationState.UNRESOLVED, reason="no matching owner")
+        return await save(tx, stop, schedule=False), False
+    await tx.receipts.put(
+        replace(row, data={**row.data, "inflight": True}, ready_at=time.time() + RETRY_AFTER)
+    )
+    return stop, True
+
+
+async def acknowledge(
+    tx: LockedThread, run_id: str | None, *, cleanup: bool = False, descendants: bool = False
+) -> None:
+    """Join independent acknowledgements only for this generation's cancellation."""
+    if run_id is None:
+        return
+    thread = await tx.threads.get(tx.agent_id, tx.thread_id)
+    if thread.active_run_id is not None or thread.status != ThreadStatus.CANCELLED:
+        return
+    event = await tx.receipts.get("completion", run_id)
+    for state in (
+        CancellationState.REQUESTED,
+        CancellationState.UNRESOLVED,
+        CancellationState.ACCEPTED,
+    ):
+        for row in await tx.receipts.ordered("stop", state=state):
+            target = decode(row)
+            if target.run_id != run_id or not await owns(tx, target):
+                continue
+            resolved = replace(
+                target,
+                cleanup_complete=target.cleanup_complete or cleanup,
+                descendants_complete=target.descendants_complete or descendants,
+            )
+            status = CancellationState.ACCEPTED
+            reason = None
+            if resolved.cleanup_complete and resolved.descendants_complete:
+                if event is None:
+                    status = CancellationState.UNRESOLVED
+                    reason = "missing completion evidence"
+                elif read_completion(event).outcome == "cancelled":
+                    status = CancellationState.CONFIRMED
+                else:
+                    status = CancellationState.ALREADY_FINISHED
+                    reason = read_completion(event).outcome
+            await save(tx, replace(resolved, state=status, reason=reason))
