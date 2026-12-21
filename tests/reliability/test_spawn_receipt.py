@@ -5,7 +5,7 @@ from uuid import uuid4
 
 import pytest
 from temporalio.client import Client
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 from worker_fixtures import context, transcript
 
@@ -28,7 +28,7 @@ async def test_spawn_lost_reply_before_the_first_poll(stores, monkeypatch, cance
         return handle
 
     monkeypatch.setattr(Client, "start_workflow", start)
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
         runtime = AgentRuntime(client=server.client, stores=stores, config=config)
         with pytest.raises(DeliveryPending) as failure:
             await runtime.spawn("a", "t", "first")
@@ -107,7 +107,7 @@ async def test_same_carry_message_alone_is_not_a_spawn_acknowledgement(change):
     receipt = MessageReceipt("a", "t", "one", 1, uuid4().hex)
     message = InboundMessage("brief", request_id="one", position=1)
     settings = ThreadInput("a", "t", sandbox_id="expected")
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
         handle = await server.client.start_workflow(
             AgentThreadWorkflow.run,
             replace(settings, carry_inbox=[message]),

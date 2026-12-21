@@ -23,6 +23,7 @@ from typing import cast
 
 import pytest
 from temporalio.client import Client
+from local_temporal import start_temporal
 from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -136,7 +137,7 @@ async def _run(
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,
@@ -1029,7 +1030,7 @@ async def test_a_message_racing_the_ending_is_not_lost() -> None:
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

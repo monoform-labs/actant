@@ -153,14 +153,14 @@ async def test_before_a_worker_claims_the_inbox_its_route_cannot_change(stores, 
 
 
 async def test_wrong_queue_receives_the_wake_but_cannot_consume_the_accepted_message(stores):
-    from temporalio.testing import WorkflowEnvironment
+    from local_temporal import start_temporal
     from temporalio.worker import Worker
 
     from actant.runtime.admission import decode
     from actant.runtime.temporal.activities import TemporalRuntimeActivities
 
     config = TemporalRuntimeConfig(task_queue="correct")
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         runtime = AgentRuntime(client=env.client, stores=stores, config=config)
         async with stores.thread_transaction("a", "t") as tx:
             request = await runtime.admit_message(tx, "mine", key="key")

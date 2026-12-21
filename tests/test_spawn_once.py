@@ -7,7 +7,7 @@ import uuid
 from collections.abc import Awaitable, Callable
 
 import pytest
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
@@ -56,7 +56,7 @@ async def _with_runtime(
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

@@ -12,7 +12,7 @@ from actant.runtime.types.threads import ThreadStatus
 from worker_fixtures import context, transcript, wait, worker
 from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import CancelledError
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 
@@ -30,7 +30,7 @@ async def test_cancel_after_send_before_worker(stores, previous):
     llm = FakeLLM([FakeResponse(text="done"), FakeResponse(text="late")])
     ctx = context(stores, llm)
     config = TemporalRuntimeConfig(task_queue=uuid4().hex)
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
 
         def polling():
             return Worker(

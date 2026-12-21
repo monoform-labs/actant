@@ -24,6 +24,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import pytest
+from local_temporal import start_temporal
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
@@ -112,7 +113,7 @@ async def _run(
     )
     task_queue = f"test-infallible-{uuid.uuid4().hex[:8]}"
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

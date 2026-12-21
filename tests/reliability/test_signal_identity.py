@@ -5,7 +5,7 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Replayer, Worker
 from worker_fixtures import context
 
@@ -20,7 +20,7 @@ from actant.runtime.temporal.workflow import AgentThreadWorkflow
 )
 async def test_buffered_signals_cannot_displace_or_hide_a_message(stores, case):
     cfg = TemporalRuntimeConfig(task_queue=uuid4().hex)
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
         runtime = AgentRuntime(client=server.client, stores=stores, config=cfg)
         legacy = InboundMessage("original", key="same")
         stale = replace(legacy, request_id="absent", position=1)

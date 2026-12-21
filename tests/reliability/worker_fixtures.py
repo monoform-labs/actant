@@ -14,7 +14,7 @@ from actant.runtime.temporal.activities import (
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from actant.tools import ToolRegistry
 from runtime_fixtures import static_agents
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 
@@ -62,7 +62,7 @@ async def worker(ctx, activity_timeouts=None, replace=(), **config_kwargs):
     if activity_timeouts is not None:
         config_kwargs["activity_timeouts"] = activity_timeouts
     config = TemporalRuntimeConfig(task_queue=uuid4().hex, **config_kwargs)
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=config.task_queue,

@@ -13,7 +13,7 @@ from worker_fixtures import context, wait, worker
 from temporalio import activity
 from temporalio.client import WorkflowFailureError
 from temporalio.exceptions import ApplicationError, CancelledError
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 
@@ -61,7 +61,7 @@ async def test_aborted_background_summary_is_not_a_thread_cancel(stores):
             measured.set()
         return result
 
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
         runtime = AgentRuntime(client=server.client, stores=stores, config=config)
         async with Worker(
             server.client,

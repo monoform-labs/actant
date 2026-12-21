@@ -7,65 +7,141 @@ on:
   # still code someone is about to merge, and it was going unchecked.
   pull_request:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
+# These locked installs use prebuilt wheels. Pruned uv caches transferred
+# roughly 39 MiB per job and still downloaded the wheels on every hit.
 jobs:
   python:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 20
     services:
-      postgres:
-        image: postgres:17
+      pg1: &test-db
+        image: postgres:17@sha256:1b1eb5b6a5814539681da4115da7c68dba070af277f94e0a771b05d3b2ff4b3a
         env:
           POSTGRES_PASSWORD: actant-test-only
           POSTGRES_DB: actant_core_test
-        ports:
-          - 5432:5432
+        ports: [5432]
+        # Four independent test clusters share one runner disk. Keep WAL
+        # and data on bounded, disposable storage with normal commit settings.
         options: >-
-          --health-cmd "pg_isready -U postgres -d actant_core_test"
-          --health-interval 5s --health-timeout 5s --health-retries 10
+          --tmpfs /var/lib/postgresql/data:rw,size=1g
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres -d actant_core_test"
+          --health-interval 2s --health-timeout 5s --health-retries 30
+      pg2: *test-db
+      pg3: *test-db
+      pg4: *test-db
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.11.18"
+          enable-cache: false
 
       - name: Install
-        run: uv sync --python 3.11 --extra dev --extra providers
+        run: uv sync --locked --python 3.11.18 --extra dev --extra providers
 
       - name: Lint
-        run: uv run --extra dev --extra providers ruff check actant tests examples
+        run: uv run --no-sync ruff check actant tests examples dev/ci
+
+      - name: Test the CI runner
+        run: uv run --no-sync python -m pytest -q dev/ci
 
       - name: Type check
-        run: uv run --extra dev --extra providers pyright actant tests
+        run: uv run --no-sync pyright actant tests dev/ci
+
+      # Share the verified executable. Tests still start independent local
+      # servers on ports selected by the OS, with fresh in-memory databases.
+      - name: Prepare Temporal CLI 1.11.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o temporal.tar.gz \
+            https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
+          echo 'aa4f18975ef08c367052549568e06f94038a6c3755c4581fa1556f5eb62fa24f  temporal.tar.gz' | sha256sum --check
+          tar -xzf temporal.tar.gz temporal
+          ./temporal --version
 
       - name: Test
         env:
-          ACTANT_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:5432/actant_core_test
-        run: uv run --extra dev --extra providers python -m pytest -q
+          ACTANT_TEST_TEMPORAL_CLI: ${{ runner.temp }}/temporal
+          ACTANT_TEST_DATABASES: |
+            postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg1.ports['5432'] }}/actant_core_test
+            postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg2.ports['5432'] }}/actant_core_test
+            postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg3.ports['5432'] }}/actant_core_test
+            postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg4.ports['5432'] }}/actant_core_test
+        run: time uv run --no-sync python -m dev.ci.run "$RUNNER_TEMP/actant-ci"
+
+      - name: Report test database storage and CPU use
+        if: success() || failure()
+        env:
+          DATABASES: >-
+            ${{ job.services.pg1.id }} ${{ job.services.pg2.id }}
+            ${{ job.services.pg3.id }} ${{ job.services.pg4.id }}
+        run: |
+          for database in $DATABASES; do
+            docker exec "$database" sh -ec '
+              df -kPT "$PGDATA"
+              if [ -r /sys/fs/cgroup/cpu.stat ]; then
+                cat /sys/fs/cgroup/cpu.stat
+              fi
+            '
+          done
+
+      - name: Save test inventory, timings and JUnit reports
+        if: success() || failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: actant-ci-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/actant-ci/*.json
+            ${{ runner.temp }}/actant-ci/*/report.json
+            ${{ runner.temp }}/actant-ci/*/tests.xml
+          retention-days: 7
+          if-no-files-found: warn
 
   package:
-    runs-on: ubuntu-latest
+    outputs:
+      rehearsal: ${{ steps.release.outputs.changed }}
+      package-id: ${{ steps.package.outputs.artifact-id }}
+      manifest: ${{ steps.files.outputs.manifest }}
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
 
-      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.11.18"
+          enable-cache: false
 
       - name: Build distributions
         run: uv build
 
       - name: Check distribution metadata
-        run: uvx twine check dist/*
+        run: uvx twine==7.0.0 check dist/*
 
       - name: Install and import the provider-neutral wheel
         run: |
           test_env="$(mktemp -d)/venv"
-          uv venv "$test_env" --python 3.11
+          uv venv "$test_env" --python 3.11.18
           uv pip install --python "$test_env/bin/python" dist/*.whl
           cd "$(mktemp -d)"
           "$test_env/bin/python" - <<'PY'
@@ -100,42 +176,90 @@ jobs:
                   raise AssertionError(f"{model} unexpectedly loaded without {extra}")
           PY
 
+      # Exercise the release handoff on changes to that workflow. This job
+      # has read-only contents access and no permission to publish to PyPI.
+      - name: Check for a release workflow change
+        if: github.event_name == 'pull_request'
+        id: release
+        run: |
+          if ! git diff --quiet HEAD^1 HEAD -- .github/workflows/release.yml; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Record the checked distributions
+        if: steps.release.outputs.changed == 'true'
+        id: files
+        run: |
+          {
+            echo 'manifest<<END_FILES'
+            sha256sum dist/*.whl dist/*.tar.gz
+            echo 'END_FILES'
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.release.outputs.changed == 'true'
+        id: package
+        with:
+          name: rehearsal-${{ github.run_attempt }}
+          path: |
+            dist/*.whl
+            dist/*.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
   # The demo server is its own uv project, so it needs its own install to be
   # type-checked against real dependencies. It is checked because it went
   # stale unnoticed: the library changed under it and nothing failed.
   demo:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     defaults:
       run:
         working-directory: examples/demo/server
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          enable-cache: true
-          cache-dependency-glob: examples/demo/server/uv.lock
+          persist-credentials: false
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.11.18"
+          enable-cache: false
 
       - name: Install
-        run: uv sync --python 3.11
+        run: uv sync --locked --python 3.11.18
 
       # Type check only. Linting happens in the python job, from the repo
       # root, so examples are held to the same ruff config as the library
       # rather than whatever a nested directory resolves to.
       - name: Type check
-        run: uv run --with pyright pyright --venvpath . --project . app
+        run: uv run --no-sync pyright --venvpath . --project . app
 
   viewer:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     defaults:
       run:
         working-directory: examples/demo/ui
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.21.0'
+          package-manager-cache: false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: "1.5.0"
 
       - name: Install
         run: bun install --frozen-lockfile
@@ -147,22 +271,25 @@ jobs:
         run: bun run build
 
   docs:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
-
-      - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          python-version: "3.11.18"
+          enable-cache: false
 
       - name: Build docs
-        run: uv run --group docs mkdocs build --strict
+        run: uv run --locked --group docs mkdocs build --strict
 
   required:
     name: ci / required
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 5
     needs: [python, package, demo, viewer, docs]
     if: always()
@@ -189,3 +316,27 @@ jobs:
             echo "docs job did not succeed"
             exit 1
           fi
+
+      # Exercise the same cross-job transfer as the release workflow.
+      - name: Require the rehearsal artifact
+        if: needs.package.outputs.rehearsal == 'true'
+        env:
+          PACKAGE_ID: ${{ needs.package.outputs.package-id }}
+        run: test -n "$PACKAGE_ID"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.package.outputs.rehearsal == 'true'
+        with:
+          artifact-ids: ${{ needs.package.outputs.package-id }}
+          path: dist/
+          digest-mismatch: error
+
+      - name: Verify downloaded files against the build
+        if: needs.package.outputs.rehearsal == 'true'
+        env:
+          MANIFEST: ${{ needs.package.outputs.manifest }}
+        run: |
+          shopt -s nullglob dotglob
+          files=(dist/*)
+          test "${#files[@]}" = 2
+          sha256sum --strict --check - <<< "$MANIFEST"
