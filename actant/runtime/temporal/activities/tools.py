@@ -16,7 +16,7 @@ from temporalio import activity
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 import actant.runtime.effects as effects
-from actant.runtime.temporal.activities import tool_groups
+import actant.runtime.temporal.activities.tool_groups as tool_groups
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.decisions import offered
 from actant.runtime.temporal.binding import attempt, bound_activity, retried_host
