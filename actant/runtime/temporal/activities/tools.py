@@ -36,6 +36,8 @@ from actant.tools.admission import (
 from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
+_TERMINAL = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
+
 #: The result of a call whose worker was lost while it ran, when its tool is not
 #: ``retry_safe``: the model decides what to do, knowing the effect is uncertain.
 TOOL_INTERRUPTED = (
@@ -59,8 +61,13 @@ class ToolActivities:
             return await self._admit_failed(payload.tool_call_id, f"admission_error: {exc}")
 
     async def _admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
-        agent = await self.context.agent(payload.agent_id, payload.thread_id)
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
+        if not _owns_call(payload, record) or record.status in _TERMINAL:
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
+        agent = await self.context.agent(payload.agent_id, payload.thread_id)
+        record = await self.context.stores.tool_calls.get(record.id)
+        if record.status in _TERMINAL:
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
         thread = await self.context.stores.threads.get_or_create(
             payload.agent_id, payload.thread_id
         )
@@ -92,6 +99,8 @@ class ToolActivities:
             turn_id=record.turn_id,
             turn_index=record.turn_index,
         )
+        if (await self.context.stores.tool_calls.get(record.id)).status in _TERMINAL:
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
         decision = await _tool_decision(tool, record, invocation, context)
         if decision.kind == ToolDecisionKind.DENY:
             return await self._deny(record, events, decision.reason or "Tool call denied")
@@ -165,13 +174,14 @@ class ToolActivities:
             return await self._execute_failed(payload.tool_call_id, f"execute_error: {exc}")
 
     async def _execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
-        agent = await self.context.agent(payload.agent_id, payload.thread_id)
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
-        if record.status in {
-            ToolCallStatus.COMPLETED,
-            ToolCallStatus.BLOCKED,
-            ToolCallStatus.FAILED,
-        }:
+        if not _owns_call(payload, record):
+            return ExecuteOutcome(tool_call_id=record.id, status=ExecuteStatus.FAILED.value)
+        if record.status in _TERMINAL:
+            return _outcome_from_record(record)
+        agent = await self.context.agent(payload.agent_id, payload.thread_id)
+        record = await self.context.stores.tool_calls.get(record.id)
+        if record.status in _TERMINAL:
             return _outcome_from_record(record)
         tool = agent.tools.get(record.name)
         if tool is None:
@@ -194,6 +204,11 @@ class ToolActivities:
                         invocation = await tool.build(record.args, ctx)
                 except Exception as exc:  # noqa: BLE001
                     return await self._execute_failed(record.id, f"Tool build error: {exc}")
+                # Setup can take minutes. A cancellation or a surviving
+                # worker may have finished this call while it was building.
+                latest = await self.context.stores.tool_calls.get(record.id)
+                if latest.status in _TERMINAL:
+                    return _outcome_from_record(latest)
                 with calling(ctx):
                     result = await invocation.execute()
             except Exception as exc:  # noqa: BLE001
@@ -262,6 +277,9 @@ class ToolActivities:
         paths = [str(item) for item in raw] if isinstance(raw, list) else []
         if not paths:
             return result
+        latest = await self.context.stores.tool_calls.get(record.id)
+        if latest.status in _TERMINAL:
+            return _result_from_record(latest)
         if self.context.artifact_sink is None:
             failed = ToolResult.fail(
                 "deliverables were listed but the worker has no artifact sink"
@@ -286,6 +304,9 @@ class ToolActivities:
                 return failed
             mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
             name = path.rsplit("/", 1)[-1]
+            latest = await self.context.stores.tool_calls.get(record.id)
+            if latest.status in _TERMINAL:
+                return _result_from_record(latest)
             ref = await self.context.artifact_sink.save(record.thread_id, name, data, mime)
             refs.append(ref.to_dict())
         result.metadata[MetadataKey.ARTIFACTS] = refs
@@ -307,11 +328,9 @@ class ToolActivities:
     async def resolve_tool(self, payload: ResolveToolInput) -> ExecuteOutcome:
         """Persist a resolution delivered after the workflow's durable wait."""
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
-        if record.status in {
-            ToolCallStatus.COMPLETED,
-            ToolCallStatus.BLOCKED,
-            ToolCallStatus.FAILED,
-        }:
+        if not _owns_call(payload, record):
+            return ExecuteOutcome(tool_call_id=record.id, status=ExecuteStatus.FAILED.value)
+        if record.status in _TERMINAL:
             return _outcome_from_record(record)
         if record.status is not ToolCallStatus.WAITING:
             return await self._execute_failed(
@@ -350,11 +369,23 @@ class ToolActivities:
     ) -> ToolResult:
         try:
             agent = await self.context.agent(agent_id, record.thread_id)
+            latest = await self.context.stores.tool_calls.get(record.id)
+            if latest.status is not ToolCallStatus.WAITING:
+                return _result_from_record(latest)
             tool = agent.tools.get(record.name)
             if tool is not None and callable(getattr(tool, "on_resolve", None)):
                 resolve = cast(ToolResolve, tool).on_resolve
-                if "ctx" in inspect.signature(resolve).parameters:
-                    ctx = await self._call_context(agent, tool, record)
+                ctx = (
+                    await self._call_context(agent, tool, record)
+                    if "ctx" in inspect.signature(resolve).parameters
+                    else None
+                )
+                # Approval callbacks can execute the function. Resolving its
+                # agent and opening its sandbox can outlive the waiting call.
+                latest = await self.context.stores.tool_calls.get(record.id)
+                if latest.status is not ToolCallStatus.WAITING:
+                    return _result_from_record(latest)
+                if ctx is not None:
                     return await cast(Any, resolve)(record, resolution, ctx=ctx)
                 return await resolve(record, resolution)
         except Exception as error:
@@ -370,10 +401,9 @@ class ToolActivities:
     async def finalize_tool_group(self, group_id: ToolGroupInput | str) -> None:
         """Old activities carry only a short group ID, which is not unique."""
         calls = self.context.stores.tool_calls
-        terminal = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
         if isinstance(group_id, str):
             # A different run can still be executing a colliding group.
-            records = [r for r in await calls.get_group(group_id) if r.status in terminal]
+            records = [r for r in await calls.get_group(group_id) if r.status in _TERMINAL]
         else:
             owner = group_id
             records = [
@@ -383,7 +413,7 @@ class ToolActivities:
                 == (owner.agent_id, owner.thread_id, owner.turn_id, owner.group_id)
             ]
             if sorted(r.id for r in records) != sorted(owner.call_ids) or any(
-                r.status not in terminal for r in records
+                r.status not in _TERMINAL for r in records
             ):
                 raise ValueError("tool group is incomplete or has changed ownership")
         for record in sorted(records, key=lambda item: item.id):
@@ -396,6 +426,16 @@ class ToolActivities:
                 record.name,
                 result,
             )
+
+
+def _owns_call(
+    payload: AdmitInput | ExecuteInput | ResolveToolInput, record: ToolCallRecord
+) -> bool:
+    return (payload.agent_id, payload.thread_id, payload.run_id) == (
+        record.agent_id,
+        record.thread_id,
+        record.run_id,
+    )
 
 
 async def _tool_decision(

@@ -155,9 +155,9 @@ class AgentRuntime:
         """Signal the thread workflow with a new inbound message.
 
         ``key`` makes a send safe to run again: a second message with a key the thread's
-        open execution already took is dropped, queued or read. An execution that closed
-        has forgotten its keys; by then the message is on the transcript (find it by
-        ``tag``), unless its run was refused before storing it, when sending again is right.
+        open execution already took is dropped, queued or read. A closed execution has
+        forgotten its keys. Check the transcript by ``tag`` before sending again.
+        A gate refusal keeps the message even though the model never ran.
 
         ``parent_thread_id`` marks the thread as a subagent's; pass it when
         starting a sub-thread so the runtime records the link and its tools

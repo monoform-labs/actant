@@ -280,3 +280,65 @@ async def test_a_model_turn_lost_after_its_answer_was_stored_is_not_asked_again(
     assert len(fake.calls) == 2
     assert placed == ["placed"]
     assert (await stores.threads.get("a", "t")).turn_count == 2
+
+
+@pytest.mark.parametrize("retry_fails", [False, True])
+async def test_timed_out_worker_commits_while_its_retry_is_calling_the_model(
+    retry_fails: bool,
+) -> None:
+    """Only the retry's result reaches Temporal. It must dispatch the first worker's call."""
+    retry_started, original_saved = asyncio.Event(), asyncio.Event()
+    effects: list[str] = []
+
+    @tool
+    async def place(name: str) -> str:
+        """Place one thing."""
+        effects.append(name)
+        return name
+
+    def request(name: str) -> FakeResponse:
+        return FakeResponse(
+            tool_calls=[
+                ToolCall(
+                    id=name,
+                    function=ToolCallFunction(name="place", arguments=f'{{"name":"{name}"}}'),
+                )
+            ]
+        )
+
+    class Overlap(FakeLLM):
+        async def complete(self, *args, **kwargs):
+            response = await super().complete(*args, **kwargs)
+            if len(self.calls) == 1:
+                await asyncio.wait_for(retry_started.wait(), 15)
+            elif len(self.calls) == 2:
+                retry_started.set()
+                await asyncio.wait_for(original_saved.wait(), 5)
+                if retry_fails:
+                    raise RuntimeError("provider failed after the first answer was stored")
+            return response
+
+    model = Overlap([request("first"), request("second"), FakeResponse(text="done")])
+    agent = AgentDefinition(id="a", name="a", persona="", llm=model, tools=ToolRegistry([place]))
+    stores = InMemoryRuntimeStores()
+    activities = TemporalRuntimeActivities(
+        ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
+    )
+
+    @activity.defn(name="run_turn")
+    async def run_turn(payload: RunTurnInput) -> TurnResult:
+        result = await activities.runs.run_turn(payload)
+        if payload.turn_index == 1 and activity.info().attempt == 1:
+            original_saved.set()
+        return result
+
+    await _run(agent, stores, activities, [run_turn])
+
+    [run] = await stores.runs.list_for_thread("a", "t")
+    assert run.status is RunStatus.IDLE and run.turn_count == 2
+    assert effects == ["first"]
+    assert [r.id for r in await stores.tool_calls.get_by_run(run.id)] == ["first"]
+    messages = await stores.messages.list_for_thread("a", "t")
+    assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert messages[2].tool_call_id == "first" and messages[-1].content == "done"
+    assert len(model.calls) == 3

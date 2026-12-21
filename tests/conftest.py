@@ -30,3 +30,9 @@ async def runtime_stores(request: pytest.FixtureRequest) -> AsyncIterator[Runtim
     else:
         async with postgres_stores("test_" + uuid4().hex) as stores:
             yield stores
+
+
+@pytest.fixture
+def stores(runtime_stores: RuntimeStores) -> RuntimeStores:
+    """The paired reliability probes use this shorter fixture name."""
+    return runtime_stores

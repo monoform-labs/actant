@@ -309,6 +309,7 @@ class AgentThreadWorkflow:
                 turn_index=turn_index,
                 new_messages=new_messages,
                 text_only_turns=text_only_turns,
+                run_turn_index=payload.max_turns_per_run - turns_remaining + 1,
                 context_compaction=payload.context_compaction,
                 summary=self._ready_summary(),
             )
@@ -391,7 +392,14 @@ class AgentThreadWorkflow:
                 # stays alive.
                 return RunOutcome.FAILED
 
+            if turn.unconsumed:
+                # The committed turn did not see these signals. They were already
+                # accepted by inbound(), so preserve their order and dedup keys.
+                self._inbox[:0] = new_messages[-turn.unconsumed :]
             new_messages = []
+            if turn.held:
+                self._stop_reason = turn.stop_reason
+                return RunOutcome.EXHAUSTED
             self._turn_count_total += 1
             turns_remaining -= 1
             if turn.summarize is not None:
@@ -404,7 +412,7 @@ class AgentThreadWorkflow:
                     # reminder, so the next turn sees it.
                     text_only_turns += 1
                     continue
-                if turn.stop_reason:
+                if turn.stop_reason is not None:
                     self._stop_reason = turn.stop_reason
                     return RunOutcome.EXHAUSTED
                 return RunOutcome.COMPLETED

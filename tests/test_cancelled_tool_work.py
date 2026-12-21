@@ -1,21 +1,31 @@
 """Concurrent tool-result publication and repair of missing pairs."""
 
 import asyncio
+from unittest.mock import AsyncMock
+
 import pytest
 
 from runtime_fixtures import static_agents
-from test_workflow_thread import _agent, _tool_call
+from test_workflow_thread import _EchoTool, _agent, _tool_call
 
+from actant import tool
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.cancellation import record_cancelled
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext
 from actant.runtime.temporal.activities.runs import RunActivities
+from actant.runtime.temporal.activities.tools import ToolActivities
 from actant.runtime.temporal.types import (
+    AdmitDecision,
+    AdmitInput,
+    DeferredToolResolution,
+    ExecuteInput,
+    ResolveToolInput,
     FinalizeRunInput,
     RunTurnInput,
     StartRunInput,
 )
+from actant.tools.base import ToolResult
 from actant.tools.calls import ToolCallStatus
 
 
@@ -75,3 +85,99 @@ async def test_repair_skips_results_already_published(
     assert writes == [second.id]
     assert await stores.messages.tool_result_ids(agent.id, "t") == {first.id, second.id}
     assert await stores.messages.tool_result_ids("other", "t") == set()
+
+
+async def test_cancellation_during_tool_setup_prevents_execution(
+    runtime_stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stores = runtime_stores
+    tool = _EchoTool()
+    call = _tool_call("echo")
+    agent = _agent(FakeLLM([FakeResponse(tool_calls=[call])]), tools=[tool])
+    context = ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
+    runs, tools = RunActivities(context), ToolActivities(context)
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+    await runs.run_turn(RunTurnInput(agent.id, "t", "r", "turn", 1))
+    admit = AdmitInput(agent.id, "t", "r", call.id)
+    assert (await tools.admit_tool(admit)).decision == AdmitDecision.EXECUTE
+    invocation = AsyncMock()
+    invocation.execute.return_value = ToolResult.ok({})
+
+    async def build(*args):
+        # Opening a sandbox and building an invocation can outlive the run.
+        await record_cancelled(stores, agent.id, "t")
+        return invocation
+
+    builder = AsyncMock(side_effect=build)
+    monkeypatch.setattr(tool, "build", builder)
+    await tools.execute_tool(ExecuteInput(agent.id, "t", "r", call.id))
+    invocation.execute.assert_not_awaited()
+    assert (await tools.admit_tool(admit)).decision == AdmitDecision.DENY
+    builder.assert_awaited_once()
+
+
+async def test_cancellation_during_approval_setup_prevents_effect(runtime_stores: RuntimeStores):
+    stores = runtime_stores
+    effects: list[str] = []
+
+    @tool(approval="Apply change?")
+    async def apply_change() -> str:
+        """Apply one change."""
+        effects.append("applied")
+        return "done"
+
+    call = _tool_call("apply_change")
+    agent = _agent(FakeLLM([FakeResponse(tool_calls=[call])]), tools=[apply_change])
+    ctx = ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
+    runs, tools = RunActivities(ctx), ToolActivities(ctx)
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5))
+    await runs.run_turn(RunTurnInput(agent.id, "t", "r", "turn", 1))
+    await tools.admit_tool(AdmitInput(agent.id, "t", "r", call.id))
+    assert (await stores.tool_calls.get(call.id)).status is ToolCallStatus.WAITING
+
+    async def resolve_during_cancel(agent_id: str, thread_id: str):
+        await record_cancelled(stores, agent_id, thread_id)
+        return agent
+
+    ctx.resolve_agent = resolve_during_cancel
+    approval = DeferredToolResolution(call.id, approved=True)
+    await tools.resolve_tool(ResolveToolInput(agent.id, "t", "r", call.id, approval))
+    assert not effects
+    assert (await stores.tool_calls.get(call.id)).result == {
+        "status": "cancelled",
+        "reason": "session_cancelled",
+    }
+
+
+async def test_cancel_while_reading_deliverable_skips_publication(runtime_stores: RuntimeStores):
+    stores = runtime_stores
+
+    @tool
+    async def deliver() -> ToolResult:
+        """Publish a report."""
+        return ToolResult.ok("done", terminal=True, deliverables=["report.txt"])
+
+    call = _tool_call("deliver")
+    agent = _agent(FakeLLM([FakeResponse(tool_calls=[call])]), tools=[deliver])
+    sandbox, sink = AsyncMock(), AsyncMock()
+
+    async def read(path: str):
+        await record_cancelled(stores, agent.id, "t")
+        return b"report"
+
+    sandbox.read.side_effect = read
+    sandboxes = AsyncMock()
+    sandboxes.attach.return_value = sandbox
+    ctx = ActivityContext(
+        stores=stores,
+        resolve_agent=static_agents({agent.id: agent}),
+        sandboxes=sandboxes,
+        artifact_sink=sink,
+    )
+    runs, tools = RunActivities(ctx), ToolActivities(ctx)
+    await runs.start_run(StartRunInput(agent.id, "t", "r", 5, sandbox_id="box"))
+    await runs.run_turn(RunTurnInput(agent.id, "t", "r", "turn", 1))
+    await tools.admit_tool(AdmitInput(agent.id, "t", "r", call.id))
+    await tools.execute_tool(ExecuteInput(agent.id, "t", "r", call.id))
+    sandbox.read.assert_awaited_once_with("report.txt")
+    sink.save.assert_not_awaited()

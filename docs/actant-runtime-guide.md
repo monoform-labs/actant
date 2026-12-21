@@ -382,8 +382,10 @@ runtime = AgentRuntime(
 )
 ```
 
-The gate runs in the turn activity before every model call, after the run's
-inbound messages are persisted. `TurnStart` carries `agent_id`, `thread_id`,
+The gate runs in the turn activity before every model call. With context
+compaction enabled, it can run before the new messages are stored so that
+they can follow a summary. A refused turn still stores those messages before
+it ends. `TurnStart` carries `agent_id`, `thread_id`,
 `run_id`, `turn_id`, and `turn_index`. Returning `None` lets the turn proceed.
 Returning a reason ends the run without calling the model: the run finalizes
 `exhausted` with the reason as `stop_reason`, and `RunCompletion.stop_reason`

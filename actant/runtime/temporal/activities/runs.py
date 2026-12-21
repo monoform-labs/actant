@@ -9,7 +9,7 @@ from dataclasses import replace
 from typing import cast
 
 from temporalio import activity
-from temporalio.exceptions import ApplicationError
+from temporalio.exceptions import ApplicationError, is_cancelled_exception
 
 from actant.agents import AgentDefinition
 from actant.infra.blocks import BLOCKS, Block, CompactionBlock
@@ -36,7 +36,15 @@ from actant.runtime.compaction import (
 from actant.runtime.events.runtime import RuntimeEvents
 from actant.runtime.completion import RunCompletion
 from actant.runtime.gate import TurnStart
+from actant.runtime.interfaces.receipts import Receipt
+from actant.runtime.interfaces.stores import LockedThread, ThreadProjections
 from actant.runtime.temporal.activities.context import ActivityContext
+from actant.runtime.temporal.activities.decisions import (
+    decide,
+    decision,
+    fingerprint,
+    reserve_inputs,
+)
 from actant.runtime.temporal.types import (
     ActivityName,
     CompactContextInput,
@@ -55,7 +63,7 @@ from actant.runtime.temporal.types import (
     UNREGISTERED_SUMMARIZER,
 )
 from actant.runtime.types.context import TurnContext
-from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
+from actant.runtime.types.threads import AgentRun, AgentThread, RunStatus, ThreadStatus
 from actant.tools.base import MetadataKey
 from actant.tools.calls import ToolCallRecord
 
@@ -165,6 +173,8 @@ class RunActivities:
         """
         async with heartbeating():
             try:
+                if (saved := await self._decision(payload)) is not None:
+                    return saved
                 stored = (
                     await self.context.stores.messages.list_for_turn(
                         payload.agent_id, payload.thread_id, payload.turn_id
@@ -172,9 +182,18 @@ class RunActivities:
                     if activity.in_activity() and activity.info().attempt > 1
                     else []
                 )
-                if any(m.role == "assistant" for m in stored):
-                    return await self._stored_turn(payload, stored)
-                return await self._run_turn(payload, stored)
+                try:
+                    return await self._run_turn(payload, stored)
+                except StreamCancelled as error:
+                    raise ApplicationError("turn cancelled", non_retryable=True) from error
+                except Exception as error:
+                    if is_cancelled_exception(error):
+                        raise
+                    # An overlapping request may have committed during resolution,
+                    # admission, asset preparation or the provider call.
+                    if (saved := await self._decision(payload)) is not None:
+                        return saved
+                    raise
             except ApplicationError as error:
                 if error.non_retryable:
                     raise
@@ -183,6 +202,19 @@ class RunActivities:
                 raise ApplicationError(
                     str(error), type=type(error).__name__, non_retryable=True
                 ) from error
+
+    async def _decision(self, payload: RunTurnInput) -> TurnResult | None:
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            run = await tx.runs.get(payload.run_id)
+            if not _owns_run(thread, run) or thread.turn_count not in (
+                payload.turn_index - 1,
+                payload.turn_index,
+            ):
+                return _stale_turn(payload)
+            return await decision(tx, payload)
 
     async def _run_turn(self, payload: RunTurnInput, stored: list[Message]) -> TurnResult:
         """The turn, after any inbound messages an earlier attempt ``stored``."""
@@ -197,6 +229,9 @@ class RunActivities:
         events = self.context.events(
             thread, run_id=payload.run_id, turn_id=payload.turn_id, turn_index=payload.turn_index
         )
+
+        if not _can_start(payload, thread, run) or any(m.role == "assistant" for m in stored):
+            return await self._finish_turn(payload, agent, events)
 
         compaction = payload.context_compaction
         if payload.summary is not None:
@@ -224,9 +259,10 @@ class RunActivities:
                 tag=msg.tag,
             )
             for msg in payload.new_messages
-        ][sum(1 for m in stored if m.role == "user") :]
+        ]
         if not measuring:
-            await self._append_inbound(payload, inbound, events)
+            if not await self._append_inbound(payload, inbound, events):
+                return await self._finish_turn(payload, agent, events)
             phases.end("inbound")
 
         # A turn run again after compaction was already admitted.
@@ -241,10 +277,17 @@ class RunActivities:
                 )
             )
             if reason is not None:
+                if not isinstance(reason, str):
+                    raise TypeError("TurnGate must return a string or None")
+                # Persist the refusal with any deferred input. Another attempt
+                # may already have committed an answer while the gate waited.
+                if not await self._append_inbound(payload, inbound, events, refusal=reason):
+                    return await self._finish_turn(payload, agent, events)
                 return TurnResult(
                     turn_id=payload.turn_id,
                     turn_index=payload.turn_index,
                     stop_reason=reason,
+                    held=True,
                 )
             phases.end("gate")
 
@@ -257,12 +300,22 @@ class RunActivities:
             )
             view = [m for m in history if m.kind == "message"]
         else:
-            model_view = build_view(
-                await self.context.stores.messages.list_for_model(
-                    payload.agent_id, payload.thread_id
-                )
+            rows = await self.context.stores.messages.list_for_model(
+                payload.agent_id, payload.thread_id
             )
-            view = model_view.messages + (inbound if measuring else [])
+            model_view = build_view(rows)
+            view = model_view.messages
+            if measuring and inbound:
+                # An overlapping attempt may have written some inputs since
+                # this attempt started. Count only what this snapshot includes.
+                current = await self.context.stores.messages.list_for_turn(
+                    payload.agent_id, payload.thread_id, payload.turn_id
+                )
+                if any(m.role == "assistant" for m in current):
+                    return await self._finish_turn(payload, agent, events)
+                visible = {m.id for m in rows}
+                written = sum(m.role == "user" and m.id in visible for m in current)
+                view = view + inbound[written:]
         phases.end("history")
         messages = await self._prepare(
             view,
@@ -280,8 +333,9 @@ class RunActivities:
                 agent, compaction.threshold, model_view, view, messages, dropping=dropping
             )
             if trigger is not None:
-                # Nothing is sent or stored: the workflow compacts, then runs this
-                # turn again with the same new messages.
+                # An overlapping gate or answer may have won during preparation.
+                if not await self._still_pending(payload, run):
+                    return await self._finish_turn(payload, agent, events)
                 return TurnResult(
                     turn_id=payload.turn_id,
                     turn_index=payload.turn_index,
@@ -297,7 +351,8 @@ class RunActivities:
                     ahead=True,
                     dropping=dropping,
                 )
-            await self._append_inbound(payload, inbound, events)
+            if not await self._append_inbound(payload, inbound, events):
+                return await self._finish_turn(payload, agent, events)
             phases.end("inbound")
         context = TurnContext(
             agent=agent,
@@ -309,97 +364,139 @@ class RunActivities:
         )
 
         await events.on_turn_start(payload.turn_index, payload.turn_id)
+        # A retry can finish during a slow gate, asset lookup or event callback.
+        # Check again before spending another model request. A request already
+        # in flight still needs the commit-time ownership check below.
+        if not await self._still_pending(payload, run):
+            return await self._finish_turn(payload, agent, events)
         phases.end("events")
         phases.log(payload.agent_id, payload.turn_index)
-        try:
-            assistant = await agent.complete(
-                context.messages,
-                events,
-                final_turn=run.turn_count + 1 >= run.max_turns,
-            )
-        except StreamCancelled as exc:
-            raise ApplicationError("turn cancelled", non_retryable=True) from exc
-
-        group_id = new_id("group")
-        records = [
-            ToolCallRecord(
-                id=tool_call.id,
-                group_id=group_id,
-                run_id=payload.run_id,
-                agent_id=payload.agent_id,
-                thread_id=payload.thread_id,
-                turn_id=payload.turn_id,
-                turn_index=payload.turn_index,
-                name=tool_call.function.name,
-                args=_parse_tool_args(tool_call),
-            )
-            for tool_call in (assistant.tool_calls or [])
-        ]
-        await self.context.stores.messages.append_assistant_with_tool_calls(
-            payload.agent_id,
-            payload.thread_id,
-            payload.turn_id,
-            assistant,
-            records,
+        assistant = await agent.complete(
+            context.messages,
+            events,
+            final_turn=_next_ordinal(payload, run) >= run.max_turns,
         )
 
-        await events.on_assistant_message(assistant)
-        for record in records:
-            await events.on_tool_call(record.id, record.name, record.args)
+        return await self._finish_turn(
+            payload, agent, events, assistant, ahead, revision=fingerprint([m.id for m in view])
+        )
 
-        thread.turn_count += 1
-        run.turn_count += 1
-        run.status = RunStatus.ACTIVE
-        await self.context.stores.threads.update(thread)
-        await self.context.stores.runs.update(run)
-        return await self._close_turn(payload, agent, records, ahead, events, reminded=False)
+    async def _still_pending(self, payload: RunTurnInput, run: AgentRun) -> bool:
+        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
+        if self.context.turn_gate is not None:
+            run = await self.context.stores.runs.get(payload.run_id)
+        return _can_start(payload, thread, run)
 
-    async def _stored_turn(self, payload: RunTurnInput, stored: list[Message]) -> TurnResult:
-        """A turn whose answer an earlier attempt stored before its worker was lost:
-        finish what that attempt did not, without asking the model again."""
-        agent = await self.context.agent(payload.agent_id, payload.thread_id)
-        thread = await self.context.stores.threads.get_or_create(
+    async def _finish_turn(
+        self,
+        payload: RunTurnInput,
+        agent: AgentDefinition,
+        events: RuntimeEvents,
+        assistant: Message | None = None,
+        ahead: CompactionTrigger | None = None,
+        *,
+        revision: str | None = None,
+    ) -> TurnResult:
+        """Commit a fresh answer or recover the one that already won this turn."""
+        reminded = False
+        unconsumed = 0
+        async with self.context.stores.thread_transaction(
             payload.agent_id, payload.thread_id
-        )
-        run = await self.context.stores.runs.get(payload.run_id)
-        events = self.context.events(
-            thread, run_id=payload.run_id, turn_id=payload.turn_id, turn_index=payload.turn_index
-        )
-        # A run's turn ``turn_index`` starts with the thread at ``turn_index - 1`` turns.
-        if thread.turn_count < payload.turn_index:
-            thread.turn_count += 1
-            run.turn_count += 1
-            run.status = RunStatus.ACTIVE
-            await self.context.stores.threads.update(thread)
-            await self.context.stores.runs.update(run)
-        answer = max(i for i, m in enumerate(stored) if m.role == "assistant")
-        # In the order the model asked for them, as the first attempt returned them.
-        order = [call.id for call in stored[answer].tool_calls or []]
-        by_id = {
-            r.id: r
-            for r in await self.context.stores.tool_calls.get_by_run(payload.run_id)
-            if r.turn_id == payload.turn_id
-        }
-        records = [by_id[call_id] for call_id in order if call_id in by_id]
-        reminded = any(
-            m.role == "user" and m.content == FINISH_REMINDER for m in stored[answer + 1 :]
-        )
-        logger.info(
-            "actant.turn.resumed agent=%s thread=%s turn=%s tool_calls=%d",
-            payload.agent_id,
-            payload.thread_id,
-            payload.turn_index,
-            len(records),
-        )
-        return await self._close_turn(payload, agent, records, None, events, reminded=reminded)
+        ) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            run = await tx.runs.get(payload.run_id)
+            if not _owns_run(thread, run) or thread.turn_count not in (
+                payload.turn_index - 1,
+                payload.turn_index,
+            ):
+                return _stale_turn(payload)
+            if (winner := await decision(tx, payload)) is not None:
+                return winner
+            if not await reserve_inputs(tx, payload):
+                return _stale_turn(payload)
+            if run.stop_reason is not None:
+                if thread.turn_count != payload.turn_index - 1:
+                    return _stale_turn(payload)
+                if (payload.compacted or payload.admitted) and payload.new_messages:
+                    stored = await tx.messages.list_for_turn(
+                        payload.agent_id, payload.thread_id, payload.turn_id
+                    )
+                    unconsumed = _unconsumed(payload, stored)
+                return TurnResult(
+                    payload.turn_id,
+                    payload.turn_index,
+                    stop_reason=run.stop_reason,
+                    held=True,
+                    unconsumed=unconsumed,
+                )
+            if assistant is None or thread.turn_count == payload.turn_index:
+                # Re-read under the lock. The winner may have added a reminder
+                # since the retry's first read, or finished during our model call.
+                stored = await tx.messages.list_for_turn(
+                    payload.agent_id, payload.thread_id, payload.turn_id
+                )
+                answer = max(
+                    (i for i, m in enumerate(stored) if m.role == "assistant"), default=-1
+                )
+                if answer < 0:
+                    return _stale_turn(payload)
+                records = await _stored_calls(tx, payload, stored[answer])
+                unconsumed = _unconsumed(payload, stored[:answer])
+                reminded = any(
+                    m.role == "user" and m.content == FINISH_REMINDER for m in stored[answer + 1 :]
+                )
+                assistant = None
+                ahead = None
+            else:
+                records = _new_calls(payload, assistant)
+                await tx.messages.append_assistant_with_tool_calls(
+                    payload.agent_id, payload.thread_id, payload.turn_id, assistant, records
+                )
+            await _record_counts(tx, payload, thread, run)
+            result = await self._close_turn(tx, payload, agent, records, ahead, reminded=reminded)
+            await decide(
+                tx,
+                payload,
+                result,
+                ordinal=run.turn_count,
+                revision=revision,
+                unconsumed=unconsumed,
+            )
+
+        if assistant is not None:
+            await events.on_assistant_message(assistant)
+            if self.context.event_sink is not None:
+                # Any one publication can outlive the run. The store lock
+                # must never span a listener or the model call.
+                for record in records:
+                    if not await self._current(payload, run):
+                        return _stale_turn(payload)
+                    await events.on_tool_call(record.id, record.name, record.args)
+                if (records or result.reminded or ahead) and not await self._current(payload, run):
+                    return _stale_turn(payload)
+        else:
+            logger.info(
+                "actant.turn.resumed agent=%s thread=%s turn=%s tool_calls=%d",
+                payload.agent_id,
+                payload.thread_id,
+                payload.turn_index,
+                len(records),
+            )
+        if result.reminded and not reminded:
+            await events.on_user_message(FINISH_REMINDER)
+        return replace(result, unconsumed=unconsumed) if unconsumed else result
+
+    async def _current(self, payload: RunTurnInput, run: AgentRun) -> bool:
+        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
+        return _owns_run(thread, run) and thread.turn_count == payload.turn_index
 
     async def _close_turn(
         self,
+        tx: ThreadProjections,
         payload: RunTurnInput,
         agent: AgentDefinition,
         records: list[ToolCallRecord],
         ahead: CompactionTrigger | None,
-        events: RuntimeEvents,
         *,
         reminded: bool,
     ) -> TurnResult:
@@ -411,13 +508,12 @@ class RunActivities:
             # run ends, and the reason says why.
             if payload.text_only_turns == 0:
                 if not reminded:
-                    await self.context.stores.messages.append_user(
+                    await tx.messages.append_user(
                         payload.agent_id,
                         payload.thread_id,
                         FINISH_REMINDER,
                         turn_id=payload.turn_id,
                     )
-                    await events.on_user_message(FINISH_REMINDER)
                 return TurnResult(
                     turn_id=payload.turn_id,
                     turn_index=payload.turn_index,
@@ -704,18 +800,60 @@ class RunActivities:
         return CompactionOutcome(record.id, block.tokens_after, block.images_after)
 
     async def _append_inbound(
-        self, payload: RunTurnInput, inbound: list[Message], events: RuntimeEvents
-    ) -> None:
-        for message in inbound:
-            content = cast(str | list[Block], message.content)
-            await self.context.stores.messages.append_user(
-                payload.agent_id,
-                payload.thread_id,
-                content,
-                tag=message.tag,
-                turn_id=payload.turn_id,
+        self,
+        payload: RunTurnInput,
+        inbound: list[Message],
+        events: RuntimeEvents,
+        *,
+        refusal: str | None = None,
+    ) -> bool:
+        """Store the missing suffix and any gate decision unless a result already won."""
+        if not inbound and refusal is None:
+            return True
+        async with self.context.stores.thread_transaction(
+            payload.agent_id, payload.thread_id
+        ) as tx:
+            thread = await tx.threads.get(payload.agent_id, payload.thread_id)
+            run = await tx.runs.get(payload.run_id)
+            if not _can_start(payload, thread, run):
+                return False
+            stored = await tx.messages.list_for_turn(
+                payload.agent_id, payload.thread_id, payload.turn_id
             )
-            await events.on_user_message(content)
+            if any(m.role == "assistant" for m in stored):
+                return False
+            if not await reserve_inputs(tx, payload):
+                return False
+            users = [m for m in stored if m.role == "user"]
+            if len(users) > len(inbound) or any(
+                (m.content, m.tag) != (incoming.content, incoming.tag)
+                for m, incoming in zip(users, inbound, strict=False)
+            ):
+                raise ValueError("stored messages do not match the turn input")
+            pending = inbound[len(users) :]
+            for message in pending:
+                await tx.messages.append_user(
+                    payload.agent_id,
+                    payload.thread_id,
+                    cast(str | list[Block], message.content),
+                    tag=message.tag,
+                    turn_id=payload.turn_id,
+                )
+            if refusal is not None:
+                # Finalization still owns the status transition and callbacks.
+                run.stop_reason = refusal
+                await tx.runs.update(run)
+                await decide(
+                    tx,
+                    payload,
+                    TurnResult(
+                        payload.turn_id, payload.turn_index, stop_reason=refusal, held=True
+                    ),
+                    ordinal=run.turn_count,
+                )
+        for message in pending:
+            await events.on_user_message(cast(str | list[Block], message.content))
+        return True
 
     async def _prepare(
         self,
@@ -807,7 +945,7 @@ class RunActivities:
     async def _on_complete(self, thread: AgentThread, payload: FinalizeRunInput) -> None:
         await self.context.events(thread, run_id=payload.run_id).on_complete(
             success=payload.outcome == RunOutcome.COMPLETED.value,
-            reason=payload.stop_reason or payload.outcome,
+            reason=payload.stop_reason if payload.stop_reason is not None else payload.outcome,
             message="",
         )
 
@@ -900,6 +1038,118 @@ def _parse_tool_args(tool_call: LLMToolCall) -> JSONObject:
     except json.JSONDecodeError:
         return {}
     return cast(JSONObject, parsed) if isinstance(parsed, dict) else {}
+
+
+def _new_calls(payload: RunTurnInput, assistant: Message) -> list[ToolCallRecord]:
+    group_id = new_id("group")
+    return [
+        ToolCallRecord(
+            id=tool_call.id,
+            group_id=group_id,
+            run_id=payload.run_id,
+            agent_id=payload.agent_id,
+            thread_id=payload.thread_id,
+            turn_id=payload.turn_id,
+            turn_index=payload.turn_index,
+            name=tool_call.function.name,
+            args=_parse_tool_args(tool_call),
+        )
+        for tool_call in (assistant.tool_calls or [])
+    ]
+
+
+async def _stored_calls(
+    tx: ThreadProjections, payload: RunTurnInput, assistant: Message
+) -> list[ToolCallRecord]:
+    if not assistant.tool_calls:
+        return []
+    by_id = {
+        r.id: r
+        for r in await tx.tool_calls.get_by_run(payload.run_id)
+        if r.turn_id == payload.turn_id
+    }
+    # Preserve the model's order, even if the store returns the records out of order.
+    return [by_id[call.id] for call in assistant.tool_calls]
+
+
+def _belongs_to(run: AgentRun, thread: AgentThread) -> bool:
+    return (run.agent_id, run.thread_id) == (thread.agent_id, thread.id)
+
+
+def _owns_run(thread: AgentThread, run: AgentRun) -> bool:
+    return (
+        _belongs_to(run, thread)
+        and thread.active_run_id == run.id
+        and thread.status == ThreadStatus.ACTIVE
+        and run.status == RunStatus.ACTIVE
+    )
+
+
+def _next_ordinal(payload: RunTurnInput, run: AgentRun) -> int:
+    position = payload.run_turn_index
+    if position is None:
+        return run.turn_count + 1
+    if position <= run.turn_count:
+        raise ValueError("turn ordinal would repeat or go backwards")
+    return position
+
+
+async def _record_counts(
+    tx: LockedThread, payload: RunTurnInput, thread: AgentThread, run: AgentRun
+) -> None:
+    """Repair a legacy partial write only with evidence from this run."""
+    position = payload.run_turn_index
+    if thread.turn_count < payload.turn_index:
+        position = _next_ordinal(payload, run)
+        thread.turn_count = payload.turn_index
+        await tx.threads.update(thread)
+    elif position is None:
+        last = await tx.receipts.get("budget", run.id)
+        if last and last.data["turn_id"] == payload.turn_id:
+            position = last.position
+        elif run.turn_count == 0:
+            # A saved answer and no recorded turn yet proves the first charge.
+            position = 1
+        elif run.turn_count == thread.turn_count:
+            position = run.turn_count
+        else:
+            raise ApplicationError(
+                "ambiguous legacy turn budget, supply the workflow's run_turn_index",
+                type="UnresolvedTurnBudget",
+                non_retryable=True,
+            )
+    if position > run.turn_count:
+        run.turn_count = position
+        await tx.runs.update(run)
+    await tx.receipts.put(
+        Receipt("budget", run.id, {"turn_id": payload.turn_id}, position=position)
+    )
+
+
+def _can_start(payload: RunTurnInput, thread: AgentThread, run: AgentRun) -> bool:
+    return (
+        _owns_run(thread, run)
+        and run.stop_reason is None
+        and thread.turn_count == payload.turn_index - 1
+    )
+
+
+def _unconsumed(payload: RunTurnInput, stored: list[Message]) -> int:
+    """Only a post-summary batch can grow after the first attempt."""
+    if not (payload.compacted or payload.admitted):
+        return 0
+    return max(0, len(payload.new_messages) - sum(m.role == "user" for m in stored))
+
+
+def _stale_turn(payload: RunTurnInput) -> TurnResult:
+    logger.info(
+        "actant.turn.stale agent=%s thread=%s run=%s turn=%s",
+        payload.agent_id,
+        payload.thread_id,
+        payload.run_id,
+        payload.turn_index,
+    )
+    return TurnResult(payload.turn_id, payload.turn_index, stop_reason="run is no longer active")
 
 
 def _run_status(outcome: str) -> RunStatus:

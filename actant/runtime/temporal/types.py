@@ -367,6 +367,9 @@ class RunTurnInput:
     # The turn gate already admitted this turn (it is run again after waiting
     # on a background summary); it is measured again.
     admitted: bool = False
+    # One-based within this run. Older scheduled activities have only the
+    # thread-wide turn_index, which may include several completed runs.
+    run_turn_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -471,6 +474,10 @@ class TurnResult:
     # The request passed ``CompactionConfig.background``: the turn ran, and the
     # workflow starts a summary beside the next turns if none is running.
     summarize: CompactionTrigger | None = None
+    # The winning model request only covered a prefix of this batch.
+    unconsumed: int = 0
+    # A gate refusal consumes no model turn. Older payloads used stop_reason alone.
+    held: bool = False
 
 
 @dataclass(frozen=True)

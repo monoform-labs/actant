@@ -137,6 +137,7 @@ class SQLAlchemyRunStore:
                 model.status = run.status.value
                 model.turn_count = run.turn_count
                 model.max_turns = run.max_turns
+                model.stop_reason = run.stop_reason
                 model.updated_at = datetime.now(UTC)
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[AgentRun]:

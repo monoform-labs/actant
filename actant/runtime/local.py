@@ -130,6 +130,7 @@ class LocalThreadRuntime:
                 turn_index=turn_count,
                 new_messages=new_messages,
                 text_only_turns=text_only_turns,
+                run_turn_index=started.max_turns - turns_remaining + 1,
                 context_compaction=payload.context_compaction,
                 summary=await self._ready_summary(payload),
             )
@@ -162,6 +163,10 @@ class LocalThreadRuntime:
                 break
 
             new_messages = []
+            if turn.held:
+                turn_count -= 1
+                stop_reason, outcome = turn.stop_reason, RunOutcome.EXHAUSTED
+                break
             turns_remaining -= 1
             if turn.summarize is not None and self._key(payload) not in self._summarizing:
                 self._summarizing[self._key(payload)] = asyncio.create_task(
@@ -183,7 +188,7 @@ class LocalThreadRuntime:
                 if turn.reminded:  # answered in prose; the reminder is already appended
                     text_only_turns += 1
                     continue
-                if turn.stop_reason:
+                if turn.stop_reason is not None:
                     stop_reason, outcome = turn.stop_reason, RunOutcome.EXHAUSTED
                 else:
                     outcome = RunOutcome.COMPLETED

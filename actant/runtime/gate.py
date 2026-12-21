@@ -20,14 +20,15 @@ class TurnStart:
 class TurnGate(Protocol):
     """Worker-side check consulted before each model call.
 
-    Return ``None`` to let the turn call the model. Return a reason to end the
+    Return ``None`` to let the turn call the model. Any string, including
+    an empty string, holds the input without spending a turn and ends the
     run instead: the model is not called, the run finalizes ``exhausted`` with
     that reason as its ``stop_reason``, and ``RunCompletion`` and
-    ``on_complete`` receive it. Inbound messages are persisted first, so a
-    stopped run loses nothing the user sent.
+    ``on_complete`` receive it. A refused turn stores its inbound messages
+    before it ends. With context compaction the gate can run before that write.
 
     Unlike ``on_turn_start``, the gate decides. An exception fails the turn
-    and with it the run.
+    and with it the run. A non-string reason is a contract error.
     """
 
     async def __call__(self, turn: TurnStart) -> str | None: ...
