@@ -414,6 +414,16 @@ class InMemoryMessageStore(_Writer):
         self._check()
         return deepcopy(self._messages.get((agent_id, thread_id), []))
 
+    async def list_with_turns(
+        self, agent_id: str, thread_id: str
+    ) -> list[tuple[Message, str | None]]:
+        """Return a detached transcript with the turn IDs stored alongside each message."""
+        self._check()
+        return [
+            (deepcopy(row), self._turns.get(row.id) if row.id is not None else None)
+            for row in self._messages.get((agent_id, thread_id), [])
+        ]
+
     async def list_for_turn(self, agent_id: str, thread_id: str, turn_id: str) -> list[Message]:
         self._check()
         rows = self._messages.get((agent_id, thread_id), [])
