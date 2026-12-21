@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
@@ -124,7 +124,7 @@ async def _run(agent: AgentDefinition, body: Callable[[_Setup], Awaitable[None]]
         )
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

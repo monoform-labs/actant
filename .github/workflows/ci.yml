@@ -43,8 +43,20 @@ jobs:
       - name: Type check
         run: uv run --no-sync pyright actant tests
 
+      # Share the verified executable. Tests still start independent local
+      # servers on ports selected by the OS, with fresh in-memory databases.
+      - name: Prepare Temporal CLI 1.11.0
+        working-directory: ${{ runner.temp }}
+        run: |
+          curl -fsSL --retry 3 -o temporal.tar.gz \
+            https://github.com/temporalio/cli/releases/download/v1.11.0/temporal_cli_1.11.0_linux_amd64.tar.gz
+          echo 'aa4f18975ef08c367052549568e06f94038a6c3755c4581fa1556f5eb62fa24f  temporal.tar.gz' | sha256sum --check
+          tar -xzf temporal.tar.gz temporal
+          ./temporal --version
+
       - name: Test
         env:
+          ACTANT_TEST_TEMPORAL_CLI: ${{ runner.temp }}/temporal
           ACTANT_TEST_POSTGRES_URL: postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:5432/actant_core_test
         run: uv run --no-sync python -m pytest -q
 

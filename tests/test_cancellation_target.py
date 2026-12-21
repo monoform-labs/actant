@@ -8,7 +8,7 @@ from runtime_fixtures import legacy_handle, running_runtime, static_agents
 from temporalio.client import WorkflowFailureError, WorkflowHandle
 from temporalio.exceptions import CancelledError
 from temporalio.service import RPCError, RPCStatusCode
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Replayer, Worker
 from test_workflow_cancel_finalization import _ParkTool
 from test_workflow_thread import _agent, _tool_call
@@ -251,7 +251,7 @@ async def test_targeted_cancel_is_durable_without_a_polling_worker(runtime_store
     )
     activities = TemporalRuntimeActivities(ctx)
     config = TemporalRuntimeConfig(task_queue="offline-cancellation")
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
 
         def worker() -> Worker:
             return Worker(

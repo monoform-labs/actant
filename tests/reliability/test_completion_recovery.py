@@ -5,7 +5,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.local import LocalThreadRuntime
@@ -24,7 +24,7 @@ async def test_automatic_retry_recovers_after_workflow_close_only_on_its_queue(s
 
     ctx = context(stores, run_completion_handler=notify)
     config = TemporalRuntimeConfig(task_queue=uuid4().hex)
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
 
         def runtime(queue):
             return AgentRuntime(

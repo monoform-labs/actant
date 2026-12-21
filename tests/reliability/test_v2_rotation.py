@@ -9,7 +9,7 @@ from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.types import InboundMessage, ThreadInput
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from worker_fixtures import context, transcript
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 
@@ -17,7 +17,7 @@ from temporalio.worker import Worker
 async def test_signal_before_first_poll_of_carried_execution(stores, signal_key):
     ctx = context(stores)
     config = TemporalRuntimeConfig(task_queue=uuid4().hex)
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
         runtime = AgentRuntime(client=server.client, stores=stores, config=config)
         before = ThreadInput(
             "a",
@@ -74,7 +74,7 @@ async def test_real_reserved_handoff(stores, monkeypatch, duplicate):
         return await cancel(handle, *args, **kwargs)
 
     monkeypatch.setattr(WorkflowHandle, "cancel", wire)
-    async with await WorkflowEnvironment.start_local() as server:
+    async with await start_temporal() as server:
         runtime = AgentRuntime(client=server.client, stores=stores, config=config)
 
         def polling():

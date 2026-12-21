@@ -16,7 +16,7 @@ from collections.abc import Sequence
 import pytest
 from temporalio.client import WorkflowFailureError, WorkflowHistory
 from temporalio.exceptions import ApplicationError
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Replayer, Worker
 
 from actant.agents import AgentDefinition
@@ -549,7 +549,7 @@ async def _through_the_workflow(
         ActivityContext(stores=stores, resolve_agent=static_agents({_AGENT: agent}))
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,
@@ -756,7 +756,7 @@ async def test_a_run_never_waits_on_a_summary_and_the_summary_lands_on_its_own()
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
     workflows = [AgentThreadWorkflow, ContextSummaryWorkflow]
     histories = []
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client, task_queue=task_queue, workflows=workflows, activities=activities.all
         ):
@@ -814,7 +814,7 @@ async def test_a_summary_ready_mid_run_lands_at_the_next_turn() -> None:
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
     workflows = [AgentThreadWorkflow, ContextSummaryWorkflow]
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client, task_queue=task_queue, workflows=workflows, activities=activities.all
         ):
@@ -955,7 +955,7 @@ async def _in_a_workflow(
         stores=stores, resolve_agent=static_agents({_AGENT: agent}), summarizers=summarizers
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

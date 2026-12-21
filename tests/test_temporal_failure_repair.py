@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant import AgentDefinition, tool
@@ -75,7 +75,7 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
         return await activities.tools.execute_tool(payload)
 
     registered = [fn for fn in activities.all if fn.__name__ not in {"admit_tool", "execute_tool"}]
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         async with Worker(
             env.client,

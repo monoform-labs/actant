@@ -216,7 +216,7 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
 ) -> None:
     """Kill after the effect but before result persistence; a fresh process closes the
     call as interrupted without repeating the effect, and the run continues."""
-    from temporalio.testing import WorkflowEnvironment
+    from local_temporal import start_temporal
 
     from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
     from actant.runtime import effects as claims
@@ -226,7 +226,7 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
     log_path = tmp_path / "worker.log"
     helper = Path(__file__).with_name("crash_worker.py")
     processes: list[asyncio.subprocess.Process] = []
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         # Only failure detection is shortened; the workflow, activities and retry
         # policy are production's.
         config = TemporalRuntimeConfig(
