@@ -70,7 +70,9 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
     try:
         threads = [f"t{i}" for i in range(_THREADS)]
         work_on = (one(t, moments.uniform(0, 2.5)) for t in threads)
-        await asyncio.wait_for(asyncio.gather(*work_on), 40)
+        # Bound a hang across all 576 calls on a shared CI runner. The next test
+        # measures the latency of a single group without competing threads.
+        await asyncio.wait_for(asyncio.gather(*work_on), 90)
         cancelled = [await _check(host, thread) for thread in threads]
         assert sum(cancelled) > _THREADS // 2  # the moments fell inside runs
         assert most > CALLS  # groups of different threads overlapped too
