@@ -13,7 +13,7 @@ from temporalio.worker import Worker
 from actant.agents import AgentDefinition
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import TemporalRuntimeConfig
@@ -48,7 +48,7 @@ async def _wait_for(predicate: Callable[[], Awaitable[bool]], timeout: float = 3
 
 
 async def _with_runtime(
-    stores: InMemoryRuntimeStores,
+    stores: RuntimeStores,
     agent: AgentDefinition,
     test: Callable[[AgentRuntime], Awaitable[None]],
 ) -> None:
@@ -72,19 +72,18 @@ async def _with_runtime(
             )
 
 
-async def _user_messages(stores: InMemoryRuntimeStores) -> list[str]:
+async def _user_messages(stores: RuntimeStores) -> list[str]:
     messages = await stores.messages.list_for_thread(_AGENT, _THREAD)
     return [str(m.content) for m in messages if m.role == "user"]
 
 
-async def _answered(stores: InMemoryRuntimeStores) -> bool:
+async def _answered(stores: RuntimeStores) -> bool:
     messages = await stores.messages.list_for_thread(_AGENT, _THREAD)
     return any(m.role == "assistant" for m in messages)
 
 
 @pytest.mark.asyncio
-async def test_spawn_twice_at_once_delivers_one_brief() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_spawn_twice_at_once_delivers_one_brief(stores: RuntimeStores) -> None:
 
     async def body(runtime: AgentRuntime) -> None:
         await asyncio.gather(
@@ -100,8 +99,7 @@ async def test_spawn_twice_at_once_delivers_one_brief() -> None:
 
 
 @pytest.mark.asyncio
-async def test_spawn_after_the_thread_ran_delivers_nothing() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_spawn_after_the_thread_ran_delivers_nothing(stores: RuntimeStores) -> None:
 
     async def body(runtime: AgentRuntime) -> None:
         await runtime.spawn(_AGENT, _THREAD, "brief", parent_thread_id=_PARENT)
@@ -114,8 +112,9 @@ async def test_spawn_after_the_thread_ran_delivers_nothing() -> None:
 
 
 @pytest.mark.asyncio
-async def test_threads_of_one_definition_keep_the_access_they_were_started_with() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_threads_of_one_definition_keep_the_access_they_were_started_with(
+    stores: RuntimeStores,
+) -> None:
     chair = SandboxAccess("author-chair", writable=["objects/chair"])
     table = SandboxAccess("author-table", writable=["objects/table"])
 

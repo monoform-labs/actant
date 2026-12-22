@@ -15,7 +15,7 @@ from actant import AgentDefinition, tool
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal.types import AdmitInput, AdmitOutcome, ExecuteInput, ExecuteOutcome
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
@@ -27,6 +27,7 @@ from runtime_fixtures import static_agents
 
 @pytest.mark.parametrize("boundary", ["admit", "execute"])
 async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
+    stores: RuntimeStores,
     boundary: str,
 ) -> None:
     calls: list[str] = []
@@ -54,7 +55,6 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
         ]
     )
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([echo]))
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -102,7 +102,7 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
             assert (await runtime.thread("a", "t").messages())[-1].content == "recovered"
 
 
-async def test_late_tool_completion_preserves_repaired_result() -> None:
+async def test_late_tool_completion_preserves_repaired_result(stores: RuntimeStores) -> None:
     """A timed-out worker can survive and finish after another worker repairs its run."""
     from actant.llm.messages import Message
     from actant.core import JSONObject
@@ -128,7 +128,6 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
     agent = AgentDefinition(
         id="a", name="a", persona="", llm=FakeLLM([]), tools=ToolRegistry([slow])
     )
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(
             stores=stores,

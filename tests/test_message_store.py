@@ -18,7 +18,7 @@ import pytest
 
 from actant.infra.blocks import Base64Source, Block, InlineImageBlock, TextBlock
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 _AGENT = "a"
@@ -29,8 +29,7 @@ _THREAD = "t"
 
 
 @pytest.mark.asyncio
-async def test_append_user_adds_user_message_to_log() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_append_user_adds_user_message_to_log(stores: RuntimeStores) -> None:
     await stores.messages.append_user(_AGENT, _THREAD, "hello")
 
     log = await stores.messages.list_for_thread(_AGENT, _THREAD)
@@ -40,9 +39,8 @@ async def test_append_user_adds_user_message_to_log() -> None:
 
 
 @pytest.mark.asyncio
-async def test_append_user_supports_multimodal_blocks() -> None:
+async def test_append_user_supports_multimodal_blocks(stores: RuntimeStores) -> None:
     """Multimodal user turns ship content as a list of blocks."""
-    stores = InMemoryRuntimeStores()
     blocks: list[Block] = [
         TextBlock(text="look"),
         InlineImageBlock(source=Base64Source(media_type="image/png", data="cG5n")),
@@ -57,9 +55,8 @@ async def test_append_user_supports_multimodal_blocks() -> None:
 
 
 @pytest.mark.asyncio
-async def test_append_assistant_without_tool_calls() -> None:
+async def test_append_assistant_without_tool_calls(stores: RuntimeStores) -> None:
     """Plain text-only agent turn (no tools used)."""
-    stores = InMemoryRuntimeStores()
     msg = Message(role="assistant", content="done")
     await stores.messages.append_assistant(_AGENT, _THREAD, "turn_1", msg)
 
@@ -72,12 +69,11 @@ async def test_append_assistant_without_tool_calls() -> None:
 
 
 @pytest.mark.asyncio
-async def test_atomic_append_writes_both_message_and_tool_calls() -> None:
+async def test_atomic_append_writes_both_message_and_tool_calls(stores: RuntimeStores) -> None:
     """The transcript invariant: the assistant message claiming a
     tool_call_id MUST land alongside the corresponding ToolCallRecord.
     A non-atomic write that committed only one would leave the next
     LLM call 400-ing."""
-    stores = InMemoryRuntimeStores()
     msg = Message(
         role="assistant",
         content=None,
@@ -110,9 +106,8 @@ async def test_atomic_append_writes_both_message_and_tool_calls() -> None:
 
 
 @pytest.mark.asyncio
-async def test_atomic_append_with_multiple_tool_calls() -> None:
+async def test_atomic_append_with_multiple_tool_calls(stores: RuntimeStores) -> None:
     """Parallel tool calls — all records land in one shot."""
-    stores = InMemoryRuntimeStores()
     msg = Message(
         role="assistant",
         content=None,
@@ -147,8 +142,7 @@ async def test_atomic_append_with_multiple_tool_calls() -> None:
 
 
 @pytest.mark.asyncio
-async def test_append_tool_result_adds_tool_message() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_append_tool_result_adds_tool_message(stores: RuntimeStores) -> None:
     await stores.messages.append_tool_result(
         _AGENT, _THREAD, "turn_1", "tc_1", "echo", {"result": "ok"}
     )
@@ -160,12 +154,11 @@ async def test_append_tool_result_adds_tool_message() -> None:
 
 
 @pytest.mark.asyncio
-async def test_append_tool_result_is_idempotent_on_tool_call_id() -> None:
+async def test_append_tool_result_is_idempotent_on_tool_call_id(stores: RuntimeStores) -> None:
     """Continuation can fire twice (e.g. two drivers race on the
     same group). Second call must be a no-op so we don't end up
     with two tool messages for one tool_call. Without this the
     LLM transcript would have duplicate tool_results."""
-    stores = InMemoryRuntimeStores()
     await stores.messages.append_tool_result(
         _AGENT, _THREAD, "turn_1", "tc_1", "echo", {"result": "first"}
     )
@@ -182,8 +175,7 @@ async def test_append_tool_result_is_idempotent_on_tool_call_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_for_thread_returns_messages_in_append_order() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_list_for_thread_returns_messages_in_append_order(stores: RuntimeStores) -> None:
     await stores.messages.append_user(_AGENT, _THREAD, "u1")
     await stores.messages.append_assistant(
         _AGENT, _THREAD, "turn", Message(role="assistant", content="a1")
@@ -196,8 +188,7 @@ async def test_list_for_thread_returns_messages_in_append_order() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_for_thread_is_isolated_per_thread() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_list_for_thread_is_isolated_per_thread(stores: RuntimeStores) -> None:
     await stores.messages.append_user(_AGENT, "t1", "x")
     await stores.messages.append_user(_AGENT, "t2", "y")
 
@@ -209,8 +200,7 @@ async def test_list_for_thread_is_isolated_per_thread() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_for_thread_is_isolated_per_agent() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_list_for_thread_is_isolated_per_agent(stores: RuntimeStores) -> None:
     await stores.messages.append_user("a1", _THREAD, "x")
     await stores.messages.append_user("a2", _THREAD, "y")
 
@@ -219,9 +209,8 @@ async def test_list_for_thread_is_isolated_per_agent() -> None:
 
 
 @pytest.mark.asyncio
-async def test_list_for_thread_returns_empty_for_unknown_thread() -> None:
+async def test_list_for_thread_returns_empty_for_unknown_thread(stores: RuntimeStores) -> None:
     """No KeyError — just empty. Used by orchestrator on cold start."""
-    stores = InMemoryRuntimeStores()
 
     log = await stores.messages.list_for_thread(_AGENT, "never_used")
 

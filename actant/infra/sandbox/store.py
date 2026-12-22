@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -90,26 +90,3 @@ def _plain(value: object) -> object:
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
     raise TypeError(f"a sandbox spec holds JSON values, not {type(value).__name__}")
-
-
-class InMemorySandboxStore:
-    """``SandboxStore`` for tests and local runs. A spec is kept as a database keeps it:
-    without its image."""
-
-    def __init__(self) -> None:
-        self._records: dict[str, SandboxRecord] = {}
-
-    async def get(self, sandbox_id: str) -> SandboxRecord | None:
-        return self._records.get(sandbox_id)
-
-    async def claim(
-        self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
-    ) -> SandboxRecord | None:
-        current = self._records.get(sandbox_id)
-        if (current.provider_id if current is not None else None) == expected:
-            record = SandboxRecord(sandbox_id, provider_id, replace(spec, image=None))
-            self._records[sandbox_id] = record
-        return self._records.get(sandbox_id)
-
-    async def forget(self, sandbox_id: str) -> None:
-        self._records.pop(sandbox_id, None)

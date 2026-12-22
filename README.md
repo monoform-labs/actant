@@ -49,7 +49,7 @@ pip install "actant[anthropic]"  # optional provider
 pip install "actant[gemini]"     # optional provider
 ```
 
-Start a local Temporal development server:
+Start a local Temporal development server and a Postgres for Actant's stores (needs Docker):
 
 ```bash
 actant server start
@@ -67,11 +67,12 @@ import asyncio
 from contextlib import suppress
 from uuid import uuid4
 
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from temporalio.client import Client
 from actant import AgentDefinition
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import SQLAlchemyRuntimeStores, create_schema
 from actant.tools import ToolRegistry
 
 agent = AgentDefinition(
@@ -91,9 +92,10 @@ async def resolve_agent(agent_id: str, thread_id: str) -> AgentDefinition:
 
 async def main() -> None:
     client = await Client.connect("localhost:7233")
-    runtime = AgentRuntime(
-        client=client, stores=InMemoryRuntimeStores(), resolve_agent=resolve_agent
-    )
+    engine = create_async_engine("postgresql+asyncpg://actant:actant@localhost:55436/actant")
+    await create_schema(engine)
+    stores = SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+    runtime = AgentRuntime(client=client, stores=stores, resolve_agent=resolve_agent)
     polling = asyncio.create_task(runtime.run_worker())
     try:
         thread = runtime.thread(agent.id, uuid4())
@@ -104,6 +106,7 @@ async def main() -> None:
         polling.cancel()
         with suppress(asyncio.CancelledError):
             await polling
+        await engine.dispose()
 
 
 asyncio.run(main())

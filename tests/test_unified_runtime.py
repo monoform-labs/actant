@@ -12,6 +12,7 @@ import pytest
 from temporalio.client import Client
 from temporalio.testing import WorkflowEnvironment
 
+from examples.demo.server.app.events import EventBroker
 from actant import AgentDefinition, tool
 from actant.infra.blocks import Base64Source, InlineImageBlock
 from actant.core import JSONObject
@@ -19,7 +20,7 @@ from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.completion import RunCompletion
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.types.threads import RunStatus
 from actant.tools import ToolRegistry, ToolResult
 
@@ -31,15 +32,16 @@ async def stop(task: asyncio.Task[None]) -> None:
 
 
 @pytest.mark.asyncio
-async def test_client_only_runtime_rejects_polling_without_resolver() -> None:
-    runtime = AgentRuntime(client=cast(Client, Mock()), stores=InMemoryRuntimeStores())
+async def test_client_only_runtime_rejects_polling_without_resolver(stores: RuntimeStores) -> None:
+    runtime = AgentRuntime(client=cast(Client, Mock()), stores=stores)
     with pytest.raises(ValueError, match="resolve_agent"):
         await runtime.run_worker()
 
 
 @pytest.mark.asyncio
-async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits(
+    stores: RuntimeStores,
+) -> None:
     fake = FakeLLM([FakeResponse(text="hello"), FakeResponse(text="again")])
     agent = AgentDefinition(
         id="a", name="a", persona="", llm=fake, tools=ToolRegistry([]), max_turns_per_thread=3
@@ -50,11 +52,12 @@ async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits() -> No
         calls.append((agent_id, thread_id))
         return agent
 
+    broker = EventBroker()
     async with await WorkflowEnvironment.start_local() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
-            event_sink=stores.publisher,
+            event_sink=broker,
             resolve_agent=resolve,
             config=TemporalRuntimeConfig(task_queue=uuid4().hex),
         )
@@ -69,7 +72,7 @@ async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits() -> No
             runs = await stores.runs.list_for_thread("a", "t")
             assert len(runs) == 2 and all(run.max_turns == 3 for run in runs)
             assert calls == [("a", "t")] * 4
-            events = stores.publisher.events["thread:t"]
+            events = broker.events["thread:t"]
             data = [cast(JSONObject, event["data"]) for event in events]
             assert all(item.get("run_id") for item in data)
             turn_data = [
@@ -81,8 +84,7 @@ async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits() -> No
 
 
 @pytest.mark.asyncio
-async def test_approval_resumes_with_a_new_runtime_and_resolver() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_approval_resumes_with_a_new_runtime_and_resolver(stores: RuntimeStores) -> None:
     executed: list[int] = []
 
     @tool(approval="Approve execution?")
@@ -148,12 +150,11 @@ async def test_approval_resumes_with_a_new_runtime_and_resolver() -> None:
 
 
 @pytest.mark.asyncio
-async def test_observer_failure_does_not_fail_or_repeat_model_work() -> None:
+async def test_observer_failure_does_not_fail_or_repeat_model_work(stores: RuntimeStores) -> None:
     class BadSink:
         async def publish(self, channel: str, event: JSONObject) -> None:
             raise RuntimeError("event transport unavailable")
 
-    stores = InMemoryRuntimeStores()
     fake = FakeLLM([FakeResponse(text="answer", text_chunks=["answer"])])
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([]))
 
@@ -189,8 +190,9 @@ async def test_observer_failure_does_not_fail_or_repeat_model_work() -> None:
 
 
 @pytest.mark.asyncio
-async def test_unknown_agent_finishes_failed_and_notifies_without_running_model() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_unknown_agent_finishes_failed_and_notifies_without_running_model(
+    stores: RuntimeStores,
+) -> None:
 
     async def resolve(agent_id: str, thread_id: str) -> AgentDefinition:
         raise KeyError(agent_id)
@@ -221,7 +223,9 @@ async def test_unknown_agent_finishes_failed_and_notifies_without_running_model(
 
 
 @pytest.mark.asyncio
-async def test_tool_asset_is_resolved_for_model_but_stored_as_reference() -> None:
+async def test_tool_asset_is_resolved_for_model_but_stored_as_reference(
+    stores: RuntimeStores,
+) -> None:
     from actant.infra.assets import AssetContext, AssetReference, MissingAsset, ResolvedImage
 
     block = AssetReference("images/tool.png", "image/png").to_block()
@@ -256,12 +260,12 @@ async def test_tool_asset_is_resolved_for_model_but_stored_as_reference() -> Non
     async def resolve(agent_id: str, thread_id: str) -> AgentDefinition:
         return agent
 
-    stores = InMemoryRuntimeStores()
+    broker = EventBroker()
     async with await WorkflowEnvironment.start_local() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
-            event_sink=stores.publisher,
+            event_sink=broker,
             resolve_agent=resolve,
             assets=Resolver(),
             config=TemporalRuntimeConfig(task_queue=uuid4().hex),
@@ -280,7 +284,9 @@ async def test_tool_asset_is_resolved_for_model_but_stored_as_reference() -> Non
             await stop(polling)
 
 
-async def test_shutdown_waits_for_active_tool_and_returns_from_run_worker() -> None:
+async def test_shutdown_waits_for_active_tool_and_returns_from_run_worker(
+    stores: RuntimeStores,
+) -> None:
     from temporalio import activity
 
     started, stopping, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
@@ -317,12 +323,12 @@ async def test_shutdown_waits_for_active_tool_and_returns_from_run_worker() -> N
     async def resolve(agent_id: str, thread_id: str) -> AgentDefinition:
         return agent
 
+    broker = EventBroker()
     async with await WorkflowEnvironment.start_local() as env:
-        stores = InMemoryRuntimeStores()
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
-            event_sink=stores.publisher,
+            event_sink=broker,
             resolve_agent=resolve,
             config=TemporalRuntimeConfig(
                 task_queue=uuid4().hex,

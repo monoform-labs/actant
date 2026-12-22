@@ -21,7 +21,7 @@ from actant import AgentDefinition, tool
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 from actant.llm.messages import Message
@@ -41,6 +41,7 @@ _TIMEOUTS = ActivityTimeouts(tool_s=30, tool_heartbeat_s=1, turn_heartbeat_s=1)
 
 @pytest.mark.parametrize("retry_safe", [False, True])
 async def test_a_tool_call_lost_with_its_worker_is_closed_or_rerun_and_the_run_goes_on(
+    stores: RuntimeStores,
     retry_safe: bool,
 ) -> None:
     effects: list[str] = []
@@ -62,7 +63,6 @@ async def test_a_tool_call_lost_with_its_worker_is_closed_or_rerun_and_the_run_g
         ]
     )
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([place]))
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -120,9 +120,9 @@ class _Serving(host.Host):
         return await super().call(request)
 
 
-async def test_a_service_call_lost_with_its_worker_attaches_to_its_run_and_the_run_goes_on() -> (
-    None
-):
+async def test_a_service_call_lost_with_its_worker_attaches_to_its_run_and_the_run_goes_on(
+    stores: RuntimeStores,
+) -> None:
     _Place.effects, _Place.gate = [], asyncio.Event()
     serving = _Serving({"s": _Place})
     server = await asyncio.start_server(serving.connection, "127.0.0.1", 0)
@@ -140,7 +140,6 @@ async def test_a_service_call_lost_with_its_worker_attaches_to_its_run_and_the_r
     )
     registry = ToolRegistry(tools(_Place, runner))
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=registry)
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -203,7 +202,7 @@ class _DiesOnFirstCall(FakeLLM):
 
 async def _run(
     agent: AgentDefinition,
-    stores: InMemoryRuntimeStores,
+    stores: RuntimeStores,
     activities: TemporalRuntimeActivities,
     replaced: list[Callable[..., Any]] | None = None,
 ) -> None:
@@ -222,10 +221,11 @@ async def _run(
             await asyncio.wait_for(env.client.get_workflow_handle(workflow_id).result(), 30)
 
 
-async def test_a_model_turn_lost_mid_call_is_asked_again_without_storing_its_input_twice() -> None:
+async def test_a_model_turn_lost_mid_call_is_asked_again_without_storing_its_input_twice(
+    stores: RuntimeStores,
+) -> None:
     fake = _DiesOnFirstCall([FakeResponse(text="done")])
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([]))
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -239,7 +239,9 @@ async def test_a_model_turn_lost_mid_call_is_asked_again_without_storing_its_inp
     assert (await stores.threads.get("a", "t")).turn_count == 1
 
 
-async def test_a_model_turn_lost_after_its_answer_was_stored_is_not_asked_again() -> None:
+async def test_a_model_turn_lost_after_its_answer_was_stored_is_not_asked_again(
+    stores: RuntimeStores,
+) -> None:
     placed: list[str] = []
 
     @tool
@@ -259,7 +261,6 @@ async def test_a_model_turn_lost_after_its_answer_was_stored_is_not_asked_again(
         ]
     )
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([place]))
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )

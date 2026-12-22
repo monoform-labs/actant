@@ -9,7 +9,7 @@ from test_workflow_thread import _agent, _tool_call
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.llm.providers.openai import OpenAIProvider
 from actant.runtime.cancellation import record_cancelled
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.types import RunTurnInput
@@ -31,10 +31,11 @@ class LateLLM(FakeLLM):
 @pytest.mark.parametrize("during_append", [False, True])
 @pytest.mark.parametrize("restarted", [False, True])
 @pytest.mark.xfail(strict=True, reason="Late model activity commits after cancellation repair")
-async def test_cancelled_turn_cannot_leave_orphan_call(during_append, restarted):
+async def test_cancelled_turn_cannot_leave_orphan_call(
+    stores: RuntimeStores, during_append, restarted
+):
     llm = LateLLM()
     agent = _agent(llm)
-    stores = InMemoryRuntimeStores()
     await stores.runs.create(agent.id, "thread", run_id="old", max_turns=5)
     thread = await stores.threads.get_or_create(agent.id, "thread")
     thread.active_run_id = "old"

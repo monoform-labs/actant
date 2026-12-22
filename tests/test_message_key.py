@@ -15,7 +15,7 @@ from temporalio.worker import Worker
 
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import TemporalRuntimeConfig
@@ -25,7 +25,9 @@ from runtime_fixtures import static_agents
 from test_workflow_thread import _AGENT, _THREAD, _ApprovalTool, _agent, _tool_call, _wait_for
 
 
-async def test_a_keyed_message_sent_again_while_queued_is_taken_once() -> None:
+async def test_a_keyed_message_sent_again_while_queued_is_taken_once(
+    stores: RuntimeStores,
+) -> None:
     call = _tool_call("needs_approval")
     llm = FakeLLM(
         [
@@ -36,7 +38,6 @@ async def test_a_keyed_message_sent_again_while_queued_is_taken_once() -> None:
         ]
     )
     agent = _agent(llm, tools=[_ApprovalTool()])
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )

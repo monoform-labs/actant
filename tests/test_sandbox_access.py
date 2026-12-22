@@ -20,7 +20,7 @@ from actant.infra.sandbox.access import enforceable, run_argv, setup_argv
 from actant.infra.sandbox.modal import ModalSandbox
 from actant.agents import AgentDefinition
 from actant.llm.providers.fake import FakeLLM
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.stores.postgres.conversion import set_thread_access, thread_access
 from actant.runtime.stores.postgres.models import ActantThreadModel
 from actant.runtime.temporal.activities.context import ActivityContext
@@ -312,7 +312,7 @@ _DEFAULT = SandboxAccess("agent-default", writable=["shared"])
 
 
 async def _context_access(
-    stores: InMemoryRuntimeStores, thread_id: str, monkeypatch: pytest.MonkeyPatch
+    stores: RuntimeStores, thread_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> SandboxAccess | None:
     agent = AgentDefinition(
         id="author",
@@ -337,9 +337,9 @@ async def _context_access(
 
 
 async def test_a_thread_started_with_access_keeps_it_over_the_definitions(
+    stores: RuntimeStores,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    stores = InMemoryRuntimeStores()
     runs = RunActivities(ActivityContext(stores=stores, resolve_agent=static_agents({})))
     chair = SandboxAccess("author-chair", writable=["objects/chair"])
     await runs.start_run(StartRunInput("author", "chair", "r1", None, sandbox_access=chair))

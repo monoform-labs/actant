@@ -1,8 +1,8 @@
 """End-to-end tests for ``AgentThreadWorkflow`` + activities.
 
-Each test starts a real Temporal worker against an in-memory
+Each test starts a real Temporal worker in a test
 ``WorkflowEnvironment``, drives the workflow via signals, and asserts
-on the projection state of ``InMemoryRuntimeStores``.
+on the projections stored in Postgres.
 
 The activities import the same hooks/listeners/preprocessor knobs that
 the production worker uses, so this is an integration-level test of
@@ -42,7 +42,7 @@ from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from actant.runtime.events.publisher import EventSink
 from actant.runtime.completion import RunCompletion, RunCompletionHandler
 from actant.runtime.gate import TurnGate, TurnStart
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.types.threads import RunStatus
 from actant.tools.admission import (
     ToolCallView,
@@ -106,12 +106,13 @@ async def _wait_for(
 @dataclass
 class _RunSetup:
     env: WorkflowEnvironment
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     activities: TemporalRuntimeActivities
     task_queue: str
 
 
 async def _run(
+    stores: RuntimeStores,
     test: Callable[[_RunSetup, object], Awaitable[None]],
     *,
     agent: AgentDefinition,
@@ -120,7 +121,6 @@ async def _run(
     turn_gate: TurnGate | None = None,
 ) -> None:
     """Spin up a WorkflowEnvironment + Worker and run ``test`` inside it."""
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(
             stores=stores,
@@ -147,7 +147,7 @@ async def _run(
 
 
 @pytest.mark.asyncio
-async def test_inbound_runs_one_turn_and_persists_assistant_message() -> None:
+async def test_inbound_runs_one_turn_and_persists_assistant_message(stores: RuntimeStores) -> None:
     agent = _agent(FakeLLM([FakeResponse(text="hi back")]))
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
@@ -173,7 +173,7 @@ async def test_inbound_runs_one_turn_and_persists_assistant_message() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === tool turn (ALLOW) ===
@@ -235,7 +235,7 @@ class _ParallelTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_tool_turn_allow_completes_and_continues() -> None:
+async def test_tool_turn_allow_completes_and_continues(stores: RuntimeStores) -> None:
     tool_call = _tool_call("echo", '{"x": 1}')
     agent = _agent(
         FakeLLM(
@@ -272,11 +272,11 @@ async def test_tool_turn_allow_completes_and_continues() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_run_and_group_bookkeeping_runs_as_local_activities() -> None:
+async def test_run_and_group_bookkeeping_runs_as_local_activities(stores: RuntimeStores) -> None:
     """``start_run``, ``finalize_tool_group`` and ``finalize_run`` leave markers, not activity
     tasks, and the rows they write are the ones the regular activities wrote."""
     tool_call = _tool_call("echo", '{"x": 1}')
@@ -308,7 +308,7 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities() -> None:
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         assert [(m.role, m.content) for m in messages] == [
             ("user", "run echo"),
-            ("assistant", None),
+            ("assistant", ""),
             ("tool", messages[2].content),
             ("assistant", "done"),
         ]
@@ -321,11 +321,11 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities() -> None:
         run = await s.stores.runs.get(record.run_id)
         assert (run.status, run.stop_reason, run.turn_count) == (RunStatus.IDLE, None, 2)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_parallel_tool_calls_execute_concurrently() -> None:
+async def test_parallel_tool_calls_execute_concurrently(stores: RuntimeStores) -> None:
     probe = _ParallelProbe(asyncio.Event(), asyncio.Event(), asyncio.Event())
     first = _tool_call("parallel_a")
     second = _tool_call("parallel_b")
@@ -370,11 +370,11 @@ async def test_parallel_tool_calls_execute_concurrently() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_terminal_tool_completes_without_followup_llm_turn() -> None:
+async def test_terminal_tool_completes_without_followup_llm_turn(stores: RuntimeStores) -> None:
     tool_call = _tool_call("finish")
     agent = _agent(
         FakeLLM(
@@ -396,14 +396,9 @@ async def test_terminal_tool_completes_without_followup_llm_turn() -> None:
             start_signal_args=[InboundMessage(content="finish")],
         )
 
-        async def thread_idle() -> bool:
-            try:
-                thread = await s.stores.threads.get(_AGENT, _THREAD)
-            except KeyError:
-                return False
-            return thread.status.value == "idle"
-
-        await _wait_for(thread_idle)
+        await asyncio.wait_for(handle.result(), timeout=10.0)
+        thread = await s.stores.threads.get(_AGENT, _THREAD)
+        assert thread.status.value == "idle"
 
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         roles = [m.role for m in messages]
@@ -414,9 +409,7 @@ async def test_terminal_tool_completes_without_followup_llm_turn() -> None:
         result = cast(dict[str, object], record.result)
         assert result.get("metadata") == {"terminal": True}
 
-        await asyncio.wait_for(handle.result(), timeout=5.0)
-
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === tool turn (WAIT → durable resolution signal) ===
@@ -447,7 +440,7 @@ class _ApprovalTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_wait_tool_suspends_until_resolution_signal() -> None:
+async def test_wait_tool_suspends_until_resolution_signal(stores: RuntimeStores) -> None:
     """A durable signal wakes a suspended deferred-tool coroutine."""
     tool_call = _tool_call("needs_approval")
     agent = _agent(
@@ -496,11 +489,11 @@ async def test_wait_tool_suspends_until_resolution_signal() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_wait_tool_timeout_is_a_durable_workflow_timer() -> None:
+async def test_wait_tool_timeout_is_a_durable_workflow_timer(stores: RuntimeStores) -> None:
     tool_call = _tool_call("needs_approval")
     agent = _agent(
         FakeLLM(
@@ -538,11 +531,13 @@ async def test_wait_tool_timeout_is_a_durable_workflow_timer() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_mixed_allow_and_wait_group_continues_only_after_resolution() -> None:
+async def test_mixed_allow_and_wait_group_continues_only_after_resolution(
+    stores: RuntimeStores,
+) -> None:
     allowed = _tool_call("echo", '{"value": "ready"}')
     deferred = _tool_call("needs_approval")
     agent = _agent(
@@ -603,13 +598,13 @@ async def test_mixed_allow_and_wait_group_continues_only_after_resolution() -> N
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === exhaustion ===
 
 
-async def test_final_tools_are_applied_on_the_last_run_turn() -> None:
+async def test_final_tools_are_applied_on_the_last_run_turn(stores: RuntimeStores) -> None:
     fake = FakeLLM([FakeResponse(tool_calls=[_tool_call("echo")]) for _ in range(2)])
     agent = replace(_agent(fake, tools=[_EchoTool()]), final_tools=("echo",))
 
@@ -627,10 +622,12 @@ async def test_final_tools_are_applied_on_the_last_run_turn() -> None:
         assert "Last turn" in str(fake.calls[-1][1][-1].content)
         assert fake.calls[0][2] == fake.calls[1][2]
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
-async def test_a_turn_logs_where_its_time_before_the_call_went(caplog) -> None:
+async def test_a_turn_logs_where_its_time_before_the_call_went(
+    stores: RuntimeStores, caplog
+) -> None:
     fake = FakeLLM([FakeResponse(text="done")])
     agent = _agent(fake)
 
@@ -646,7 +643,7 @@ async def test_a_turn_logs_where_its_time_before_the_call_went(caplog) -> None:
         await handle.result()
 
     with caplog.at_level(logging.INFO, logger="actant.runtime.temporal.activities.runs"):
-        await _run(body, agent=agent)
+        await _run(stores, body, agent=agent)
     lines = [r.getMessage() for r in caplog.records if r.getMessage().startswith("turn prepared")]
     assert len(lines) == 1
     fields = dict(f.split("=") for f in lines[0].split()[2:])
@@ -657,7 +654,9 @@ async def test_a_turn_logs_where_its_time_before_the_call_went(caplog) -> None:
 
 
 @pytest.mark.asyncio
-async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run() -> None:
+async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run(
+    stores: RuntimeStores,
+) -> None:
     """Force tool calls every turn until the run hits its budget.
 
     With ``max_turns_per_run=2`` and the agent always producing a tool
@@ -689,9 +688,7 @@ async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run() -> 
         )
 
         async def first_run_exhausted() -> bool:
-            # Look for any run row with EXHAUSTED outcome. We can't
-            # peek inside InMemory cleanly, so use turn count instead:
-            # 2 assistant messages = 2 turns happened.
+            # Two assistant messages mean two turns happened.
             msgs = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
             return sum(1 for m in msgs if m.role == "assistant") >= 2
 
@@ -716,7 +713,7 @@ async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run() -> 
 
         await _wait_for(fourth_assistant)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === hooks fire from inside activities ===
@@ -741,7 +738,7 @@ class _RecordingEvents:
 
 
 @pytest.mark.asyncio
-async def test_hooks_fire_inside_activities() -> None:
+async def test_hooks_fire_inside_activities(stores: RuntimeStores) -> None:
     hooks = _RecordingEvents()
 
     agent = _agent(FakeLLM([FakeResponse(text="ok")]))
@@ -766,11 +763,13 @@ async def test_hooks_fire_inside_activities() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent, event_sink=hooks)
+    await _run(stores, body, agent=agent, event_sink=hooks)
 
 
 @pytest.mark.asyncio
-async def test_a_completion_handler_that_messages_its_own_thread_runs_once_per_run() -> None:
+async def test_a_completion_handler_that_messages_its_own_thread_runs_once_per_run(
+    stores: RuntimeStores,
+) -> None:
     """The handler's message reaches the thread as it is about to stop. The handler must not
     run again for that run, or its message is sent twice."""
     completions: list[str] = []
@@ -804,11 +803,11 @@ async def test_a_completion_handler_that_messages_its_own_thread_runs_once_per_r
         said = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         assert [m.content for m in said if m.role == "user"] == ["hi", "again"]
 
-    await _run(body, agent=agent, run_completion_handler=handle)
+    await _run(stores, body, agent=agent, run_completion_handler=handle)
 
 
 @pytest.mark.asyncio
-async def test_run_completion_handler_receives_persisted_boundary() -> None:
+async def test_run_completion_handler_receives_persisted_boundary(stores: RuntimeStores) -> None:
     completions: list[RunCompletion] = []
 
     async def handle(completion: RunCompletion) -> None:
@@ -838,14 +837,14 @@ async def test_run_completion_handler_receives_persisted_boundary() -> None:
         await asyncio.wait_for(handle_workflow.result(), timeout=5.0)
 
     setup: _RunSetup
-    await _run(body, agent=agent, run_completion_handler=handle)
+    await _run(stores, body, agent=agent, run_completion_handler=handle)
 
 
 # === turn gate ===
 
 
 async def _gated_run(
-    fake: FakeLLM, gate: TurnGate
+    stores: RuntimeStores, fake: FakeLLM, gate: TurnGate
 ) -> tuple[RunCompletion, _RecordingEvents, _RunSetup]:
     """Run one message through a gated worker; return its completion."""
     completions: list[RunCompletion] = []
@@ -869,6 +868,7 @@ async def _gated_run(
         await asyncio.wait_for(handle_workflow.result(), timeout=5.0)
 
     await _run(
+        stores,
         body,
         agent=_agent(fake, tools=[_EchoTool()]),
         event_sink=hooks,
@@ -879,7 +879,9 @@ async def _gated_run(
 
 
 @pytest.mark.asyncio
-async def test_turn_gate_refusal_ends_run_before_any_model_call() -> None:
+async def test_turn_gate_refusal_ends_run_before_any_model_call(
+    stores: RuntimeStores,
+) -> None:
     seen: list[TurnStart] = []
 
     async def gate(turn: TurnStart) -> str | None:
@@ -887,7 +889,7 @@ async def test_turn_gate_refusal_ends_run_before_any_model_call() -> None:
         return "credit balance exhausted"
 
     fake = FakeLLM([FakeResponse(text="never")])
-    completion, hooks, s = await _gated_run(fake, gate)
+    completion, hooks, s = await _gated_run(stores, fake, gate)
 
     assert fake.calls == []
     assert [(t.agent_id, t.thread_id, t.run_id, t.turn_index) for t in seen] == [
@@ -907,7 +909,7 @@ async def test_turn_gate_refusal_ends_run_before_any_model_call() -> None:
 
 
 @pytest.mark.asyncio
-async def test_turn_gate_is_consulted_once_per_turn() -> None:
+async def test_turn_gate_is_consulted_once_per_turn(stores: RuntimeStores) -> None:
     seen: list[int] = []
 
     async def gate(turn: TurnStart) -> str | None:
@@ -915,7 +917,7 @@ async def test_turn_gate_is_consulted_once_per_turn() -> None:
         return None
 
     fake = FakeLLM([FakeResponse(tool_calls=[_tool_call("echo")]), FakeResponse(text="done")])
-    completion, _, _ = await _gated_run(fake, gate)
+    completion, _, _ = await _gated_run(stores, fake, gate)
 
     assert completion.succeeded
     assert completion.stop_reason is None
@@ -924,12 +926,12 @@ async def test_turn_gate_is_consulted_once_per_turn() -> None:
 
 
 @pytest.mark.asyncio
-async def test_turn_gate_can_stop_a_run_between_turns() -> None:
+async def test_turn_gate_can_stop_a_run_between_turns(stores: RuntimeStores) -> None:
     async def gate(turn: TurnStart) -> str | None:
         return "budget reached" if turn.turn_index == 2 else None
 
     fake = FakeLLM([FakeResponse(tool_calls=[_tool_call("echo")]), FakeResponse(text="never")])
-    completion, _, s = await _gated_run(fake, gate)
+    completion, _, s = await _gated_run(stores, fake, gate)
 
     assert len(fake.calls) == 1
     assert completion.stop_reason == "budget reached"
@@ -938,12 +940,12 @@ async def test_turn_gate_can_stop_a_run_between_turns() -> None:
 
 
 @pytest.mark.asyncio
-async def test_turn_gate_exception_fails_the_run() -> None:
+async def test_turn_gate_exception_fails_the_run(stores: RuntimeStores) -> None:
     async def gate(turn: TurnStart) -> str | None:
         raise RuntimeError("billing service down")
 
     fake = FakeLLM([FakeResponse(text="never")])
-    completion, _, s = await _gated_run(fake, gate)
+    completion, _, s = await _gated_run(stores, fake, gate)
 
     assert fake.calls == []
     assert completion.outcome == "failed"
@@ -961,7 +963,7 @@ class _DelegateInvocation(BaseToolInvocation[JSONObject, dict[str, object]]):
 
 
 @pytest.mark.asyncio
-async def test_a_message_racing_the_ending_is_not_lost() -> None:
+async def test_a_message_racing_the_ending_is_not_lost(stores: RuntimeStores) -> None:
     """A thread now ends whenever its inbox empties, so this race is common.
 
     Every message arrives as a signal and lives only in workflow memory until
@@ -970,7 +972,6 @@ async def test_a_message_racing_the_ending_is_not_lost() -> None:
     and a vanished user message is the one failure that cannot be recovered.
     """
     agent = _agent(FakeLLM([FakeResponse(text="one"), FakeResponse(text="two")]))
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )

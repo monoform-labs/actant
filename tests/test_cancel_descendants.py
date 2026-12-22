@@ -9,7 +9,7 @@ from temporalio.service import RPCError, RPCStatusCode
 
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.types import ApplyThreadCancellationInput
 from actant.runtime.types.threads import ThreadStatus
@@ -17,8 +17,9 @@ from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 
 @pytest.mark.parametrize("cleanup", [False, True])
-async def test_cancellation_reaches_descendants_on_a_fresh_runtime(cleanup: bool) -> None:
-    stores = InMemoryRuntimeStores()
+async def test_cancellation_reaches_descendants_on_a_fresh_runtime(
+    stores: RuntimeStores, cleanup: bool
+) -> None:
     for name, parent, status in [
         ("root", None, ThreadStatus.ACTIVE),
         ("child", "root", ThreadStatus.ACTIVE),
@@ -51,8 +52,9 @@ async def test_cancellation_reaches_descendants_on_a_fresh_runtime(cleanup: bool
     assert len(await stores.threads.list_children("root")) == 2
 
 
-async def test_cancelling_a_closed_thread_records_it_cancelled_with_its_calls_closed() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_cancelling_a_closed_thread_records_it_cancelled_with_its_calls_closed(
+    stores: RuntimeStores,
+) -> None:
     thread = await stores.threads.get_or_create("a", "t")
     thread.status = ThreadStatus.ACTIVE
     thread.active_run_id = "r"

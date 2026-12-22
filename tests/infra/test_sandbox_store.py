@@ -1,13 +1,14 @@
-"""Sandbox records: the spec round trip and the in-memory store's compare-and-set."""
+"""Sandbox records: the spec round trip and the store's compare-and-set."""
 
 from __future__ import annotations
 
 import pytest
 
+from actant.runtime.stores import RuntimeStores
 from actant.infra.sandbox import SandboxSpec, Storage
 from actant.infra.sandbox.base import Location, Mount, Restore
 from actant.infra.sandbox.protocol import ServiceConfig
-from actant.infra.sandbox.store import InMemorySandboxStore, spec_from_json, spec_to_json
+from actant.infra.sandbox.store import spec_from_json, spec_to_json
 
 
 def test_a_spec_round_trips_through_json_without_its_image() -> None:
@@ -40,8 +41,10 @@ def test_a_spec_round_trips_through_json_without_its_image() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_in_memory_store_sets_an_id_only_over_the_one_expected() -> None:
-    store, spec = InMemorySandboxStore(), SandboxSpec(backend="local", image=object())
+async def test_the_store_sets_an_id_only_over_the_one_expected(
+    stores: RuntimeStores,
+) -> None:
+    store, spec = stores.sandboxes, SandboxSpec(backend="local", image=object())
     first = await store.claim("s", expected=None, provider_id="a", spec=spec)
     assert first is not None and first.provider_id == "a" and first.spec.image is None
     lost = await store.claim("s", expected=None, provider_id="b", spec=spec)

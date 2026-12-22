@@ -12,27 +12,26 @@ from uuid import uuid4
 
 import pytest
 
-from actant.runtime.stores import InMemoryRuntimeStores
+from examples.demo.server.app.events import EventBroker
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.thread import ThreadHandle, ThreadRuntime
 from actant.runtime import AgentRuntime
 
 
-def _handle() -> tuple[ThreadHandle, Mock, InMemoryRuntimeStores]:
-    stores = InMemoryRuntimeStores()
+def _handle() -> tuple[ThreadHandle, Mock, EventBroker]:
     runtime = Mock()
-    runtime.stores = stores
-    runtime.event_source = stores.publisher
+    broker = runtime.event_source = EventBroker()
     runtime.send_message = AsyncMock(return_value="workflow-id")
     runtime.resolve_tool_call = AsyncMock()
     runtime.cancel_thread = AsyncMock()
     runtime.get_state = AsyncMock()
     handle = ThreadHandle(cast(ThreadRuntime, runtime), "assistant", "thread-id")
-    return handle, runtime, stores
+    return handle, runtime, broker
 
 
 @pytest.mark.asyncio
 async def test_thread_handle_scopes_runtime_commands() -> None:
-    handle, runtime, _stores = _handle()
+    handle, runtime, _broker = _handle()
 
     workflow_id = await handle.send("Hello")
     await handle.resolve("tool-id", approved=True)
@@ -53,11 +52,11 @@ async def test_thread_handle_scopes_runtime_commands() -> None:
 
 @pytest.mark.asyncio
 async def test_thread_handle_consumes_typed_events() -> None:
-    handle, _runtime, stores = _handle()
+    handle, _runtime, broker = _handle()
 
     event_task = asyncio.ensure_future(anext(handle.events()))
     await asyncio.sleep(0)
-    await stores.publisher.publish(
+    await broker.publish(
         "thread:thread-id",
         {
             "type": "text_delta",
@@ -73,7 +72,7 @@ async def test_thread_handle_consumes_typed_events() -> None:
 
 def test_runtime_thread_handle_accepts_uuid() -> None:
     thread_id = uuid4()
-    runtime = AgentRuntime(client=cast(Client, Mock()), stores=InMemoryRuntimeStores())
+    runtime = AgentRuntime(client=cast(Client, Mock()), stores=Mock())
 
     handle = runtime.thread("assistant", thread_id)
 
@@ -82,11 +81,11 @@ def test_runtime_thread_handle_accepts_uuid() -> None:
 
 @pytest.mark.parametrize("parent_thread_id", [None, "parent-thread"])
 async def test_runtime_forwards_parent_lineage(
-    monkeypatch: pytest.MonkeyPatch, parent_thread_id: str | None
+    stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch, parent_thread_id: str | None
 ) -> None:
     send = AsyncMock(return_value="child-workflow")
     monkeypatch.setattr(AgentRuntime, "send_message", send)
-    runtime = AgentRuntime(client=cast(Client, Mock()), stores=InMemoryRuntimeStores())
+    runtime = AgentRuntime(client=cast(Client, Mock()), stores=stores)
 
     result = await runtime.send_message(
         "child-agent", "child-thread", "work", parent_thread_id=parent_thread_id

@@ -25,7 +25,7 @@ from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime import AgentRuntime
 from actant.runtime.temporal.types import TemporalRuntimeConfig
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.tools.admission import (
     ToolCallView,
     ToolDecision,
@@ -84,17 +84,17 @@ async def _wait_for(
 @dataclass
 class _RunSetup:
     env: WorkflowEnvironment
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     runtime: AgentRuntime
     task_queue: str
 
 
 async def _run(
+    stores: RuntimeStores,
     test: Callable[[_RunSetup], Awaitable[None]],
     *,
     agent: AgentDefinition,
 ) -> None:
-    stores = InMemoryRuntimeStores()
     task_queue = f"test-client-{uuid.uuid4().hex[:8]}"
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
@@ -120,7 +120,9 @@ async def _run(
 
 
 @pytest.mark.asyncio
-async def test_temporal_client_send_message_signals_existing_workflow() -> None:
+async def test_temporal_client_send_message_signals_existing_workflow(
+    stores: RuntimeStores,
+) -> None:
     agent = _agent(FakeLLM([FakeResponse(text="one"), FakeResponse(text="two")]))
 
     async def body(s: _RunSetup) -> None:
@@ -148,7 +150,7 @@ async def test_temporal_client_send_message_signals_existing_workflow() -> None:
 
         await s.runtime.cancel_thread(_AGENT, _THREAD)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 class _ApprovalInvocation(BaseToolInvocation[JSONObject, object]):
@@ -190,7 +192,7 @@ class _ApprovalTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_temporal_client_resolves_deferred_tool_call() -> None:
+async def test_temporal_client_resolves_deferred_tool_call(stores: RuntimeStores) -> None:
     tool_call = _tool_call("needs_approval")
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="approved!")]),
@@ -240,11 +242,13 @@ async def test_temporal_client_resolves_deferred_tool_call() -> None:
 
         await s.runtime.cancel_thread(_AGENT, _THREAD)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_function_tool_approval_uses_the_existing_deferred_workflow() -> None:
+async def test_function_tool_approval_uses_the_existing_deferred_workflow(
+    stores: RuntimeStores,
+) -> None:
     tool_call = _tool_call("publish", '{"title":"Launch"}')
     publications: list[str] = []
 
@@ -291,11 +295,11 @@ async def test_function_tool_approval_uses_the_existing_deferred_workflow() -> N
         assert publications == ["Launch"]
         await s.runtime.cancel_thread(_AGENT, _THREAD)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_duplicate_resolutions_use_the_first_signal() -> None:
+async def test_duplicate_resolutions_use_the_first_signal(stores: RuntimeStores) -> None:
     tool_call = _tool_call("needs_approval")
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="done")]),
@@ -332,17 +336,16 @@ async def test_duplicate_resolutions_use_the_first_signal() -> None:
 
         await s.runtime.cancel_thread(_AGENT, _THREAD)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_resolution_is_durable_while_no_worker_is_running() -> None:
+async def test_resolution_is_durable_while_no_worker_is_running(stores: RuntimeStores) -> None:
     tool_call = _tool_call("needs_approval")
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="resumed")]),
         tools=[_ApprovalTool()],
     )
-    stores = InMemoryRuntimeStores()
     task_queue = f"test-restart-{uuid.uuid4().hex[:8]}"
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
@@ -400,7 +403,9 @@ async def test_resolution_is_durable_while_no_worker_is_running() -> None:
 
 
 @pytest.mark.asyncio
-async def test_continue_as_new_preserves_thread_state_between_agent_runs() -> None:
+async def test_continue_as_new_preserves_thread_state_between_agent_runs(
+    stores: RuntimeStores,
+) -> None:
     """History rotation, in the one situation that still reaches it.
 
     A thread ends as soon as its work is done, so there is normally no
@@ -437,7 +442,6 @@ async def test_continue_as_new_preserves_thread_state_between_agent_runs() -> No
         ),
         tools=[slow],
     )
-    stores = InMemoryRuntimeStores()
     task_queue = f"test-continue-{uuid.uuid4().hex[:8]}"
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
@@ -498,7 +502,7 @@ async def test_continue_as_new_preserves_thread_state_between_agent_runs() -> No
 
 
 @pytest.mark.asyncio
-async def test_state_for_a_thread_that_does_not_exist_is_an_error() -> None:
+async def test_state_for_a_thread_that_does_not_exist_is_an_error(stores: RuntimeStores) -> None:
     """A typo must not read back as a plausible idle thread.
 
     get_state used to query the workflow, so a bad id simply failed. It
@@ -506,7 +510,6 @@ async def test_state_for_a_thread_that_does_not_exist_is_an_error() -> None:
     creating the row -- turning a caller's mistake into a healthy-looking
     answer, permanently.
     """
-    stores = InMemoryRuntimeStores()
     client = AgentRuntime(
         client=cast(Client, Mock()),
         stores=stores,

@@ -20,7 +20,7 @@ from temporalio.worker import Replayer, Worker
 from actant.llm.messages import Message
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
@@ -40,8 +40,8 @@ def _roles_and_text(messages: list[Message]) -> list[tuple[str, str | None]]:
 
 
 async def _message_while_a_tool_waits(
-    *, interleave_inbox: bool
-) -> tuple[InMemoryRuntimeStores, FakeLLM, WorkflowHistory]:
+    stores: RuntimeStores, *, interleave_inbox: bool
+) -> tuple[RuntimeStores, FakeLLM, WorkflowHistory]:
     """Run the scenario through ``AgentRuntime`` and return what it left."""
     call = _tool_call("needs_approval")
     llm = FakeLLM(
@@ -52,7 +52,6 @@ async def _message_while_a_tool_waits(
         ]
     )
     agent = _agent(llm, tools=[_ApprovalTool()])
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
@@ -95,8 +94,10 @@ def _handle(client: Client, config: TemporalRuntimeConfig) -> WorkflowHandle[obj
     return client.get_workflow_handle(f"{config.workflow_id_prefix}-{_AGENT}-{_THREAD}")
 
 
-async def test_a_message_sent_mid_run_reaches_the_next_turn_of_that_run() -> None:
-    stores, llm, _ = await _message_while_a_tool_waits(interleave_inbox=True)
+async def test_a_message_sent_mid_run_reaches_the_next_turn_of_that_run(
+    stores: RuntimeStores,
+) -> None:
+    stores, llm, _ = await _message_while_a_tool_waits(stores, interleave_inbox=True)
 
     # Two model calls, one run: the message did not wait for a second run.
     assert len(llm.calls) == 2
@@ -106,7 +107,7 @@ async def test_a_message_sent_mid_run_reaches_the_next_turn_of_that_run() -> Non
     _, seen, _ = llm.calls[1]
     assert _roles_and_text(seen) == [
         ("user", "first"),
-        ("assistant", None),
+        ("assistant", ""),
         ("tool", None),
         ("user", "mid-run"),
     ]
@@ -114,8 +115,10 @@ async def test_a_message_sent_mid_run_reaches_the_next_turn_of_that_run() -> Non
     assert _roles_and_text(stored) == [*_roles_and_text(seen), ("assistant", "after tool")]
 
 
-async def test_a_mid_run_message_follows_every_tool_result_of_the_turn_before() -> None:
-    stores, llm, _ = await _message_while_a_tool_waits(interleave_inbox=True)
+async def test_a_mid_run_message_follows_every_tool_result_of_the_turn_before(
+    stores: RuntimeStores,
+) -> None:
+    stores, llm, _ = await _message_while_a_tool_waits(stores, interleave_inbox=True)
 
     _, seen, _ = llm.calls[1]
     calls = seen[1].tool_calls or []
@@ -124,8 +127,10 @@ async def test_a_mid_run_message_follows_every_tool_result_of_the_turn_before() 
     assert {c.id for c in calls} == answered
 
 
-async def test_without_the_flag_a_mid_run_message_waits_for_the_next_run() -> None:
-    stores, llm, _ = await _message_while_a_tool_waits(interleave_inbox=False)
+async def test_without_the_flag_a_mid_run_message_waits_for_the_next_run(
+    stores: RuntimeStores,
+) -> None:
+    stores, llm, _ = await _message_while_a_tool_waits(stores, interleave_inbox=False)
 
     assert len(llm.calls) == 3
     assert len(await stores.runs.list_for_thread(_AGENT, _THREAD)) == 2
@@ -134,7 +139,7 @@ async def test_without_the_flag_a_mid_run_message_waits_for_the_next_run() -> No
     stored = await stores.messages.list_for_thread(_AGENT, _THREAD)
     assert _roles_and_text(stored) == [
         ("user", "first"),
-        ("assistant", None),
+        ("assistant", ""),
         ("tool", None),
         ("assistant", "after tool"),
         ("user", "mid-run"),
@@ -142,7 +147,9 @@ async def test_without_the_flag_a_mid_run_message_waits_for_the_next_run() -> No
     ]
 
 
-async def test_histories_with_and_without_the_flag_replay() -> None:
+async def test_histories_with_and_without_the_flag_replay(stores: RuntimeStores) -> None:
     for interleave_inbox in (False, True):
-        _, _, history = await _message_while_a_tool_waits(interleave_inbox=interleave_inbox)
+        _, _, history = await _message_while_a_tool_waits(
+            stores, interleave_inbox=interleave_inbox
+        )
         await Replayer(workflows=[AgentThreadWorkflow]).replay_workflow(history)

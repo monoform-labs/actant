@@ -4,6 +4,10 @@ Notable user-facing changes to Actant are recorded here. Internal refactors,
 tests, and documentation-only edits may be omitted unless they materially
 affect users.
 
+## Unreleased
+
+- Breaking: the in-memory stores are gone (`InMemoryRuntimeStores` and its thread, run, message and tool-call stores, `InMemorySandboxStore`, `InMemoryEventPublisher`). Use `SQLAlchemyRuntimeStores` with Postgres. `actant server start` now also runs a local Postgres on port 55436 (`--postgres-port`), and `asyncpg` is a core dependency.
+
 ## 0.43.3
 
 - `send_message` takes `key`: a keyed message sent again while its thread still holds that key is dropped, so a caller that retries a send does not deliver it twice. Keys are carried across continue-as-new. Without `key`, nothing changes.

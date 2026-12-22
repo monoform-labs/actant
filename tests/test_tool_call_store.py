@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import pytest
 
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 
@@ -46,8 +46,7 @@ def _record(
 
 
 @pytest.mark.asyncio
-async def test_save_then_get_returns_same_record() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_save_then_get_returns_same_record(stores: RuntimeStores) -> None:
     rec = _record()
     await stores.tool_calls.save(rec)
 
@@ -81,8 +80,7 @@ async def test_default_status_is_requested() -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_status_promotes_requested_to_running() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_update_status_promotes_requested_to_running(stores: RuntimeStores) -> None:
     await stores.tool_calls.save(_record())
 
     await stores.tool_calls.update_status("tc_1", ToolCallStatus.RUNNING)
@@ -92,11 +90,10 @@ async def test_update_status_promotes_requested_to_running() -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_status_to_completed_sets_result() -> None:
+async def test_update_status_to_completed_sets_result(stores: RuntimeStores) -> None:
     """The orchestrator continuation reads ``record.result`` to
     append it as the tool_result message — has to land via
     update_status with the result kwarg."""
-    stores = InMemoryRuntimeStores()
     await stores.tool_calls.save(_record(status=ToolCallStatus.RUNNING))
 
     await stores.tool_calls.update_status(
@@ -111,10 +108,11 @@ async def test_update_status_to_completed_sets_result() -> None:
 
 
 @pytest.mark.asyncio
-async def test_update_status_to_waiting_records_prompt_and_wait_request() -> None:
+async def test_update_status_to_waiting_records_prompt_and_wait_request(
+    stores: RuntimeStores,
+) -> None:
     """Deferred tools (the WAIT decision path) stash both a human
     prompt and the structured wait_request. Both have to round-trip."""
-    stores = InMemoryRuntimeStores()
     await stores.tool_calls.save(_record(status=ToolCallStatus.RUNNING))
 
     await stores.tool_calls.update_status(
@@ -131,8 +129,9 @@ async def test_update_status_to_waiting_records_prompt_and_wait_request() -> Non
 
 
 @pytest.mark.asyncio
-async def test_finish_waiting_is_an_atomic_first_writer_wins_transition() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_finish_waiting_is_an_atomic_first_writer_wins_transition(
+    stores: RuntimeStores,
+) -> None:
     await stores.tool_calls.save(_record(status=ToolCallStatus.WAITING))
 
     first = await stores.tool_calls.finish_waiting(
@@ -154,10 +153,9 @@ async def test_finish_waiting_is_an_atomic_first_writer_wins_transition() -> Non
 
 
 @pytest.mark.asyncio
-async def test_update_status_keeps_optional_fields_none_by_default() -> None:
+async def test_update_status_keeps_optional_fields_none_by_default(stores: RuntimeStores) -> None:
     """A plain status update doesn't accidentally clear prior result/
     prompt/wait_request — only sets them when explicitly provided."""
-    stores = InMemoryRuntimeStores()
     rec = _record()
     rec.result = {"prior": True}
     await stores.tool_calls.save(rec)
@@ -173,8 +171,7 @@ async def test_update_status_keeps_optional_fields_none_by_default() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_group_returns_only_records_in_group() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_get_group_returns_only_records_in_group(stores: RuntimeStores) -> None:
     await stores.tool_calls.save(_record("tc_a", group_id="g_1"))
     await stores.tool_calls.save(_record("tc_b", group_id="g_1"))
     await stores.tool_calls.save(_record("tc_c", group_id="g_2"))
@@ -185,8 +182,7 @@ async def test_get_group_returns_only_records_in_group() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_by_run_filters_by_run_id() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_get_by_run_filters_by_run_id(stores: RuntimeStores) -> None:
     await stores.tool_calls.save(_record("tc_a", run_id="run_1"))
     await stores.tool_calls.save(_record("tc_b", run_id="run_1"))
     await stores.tool_calls.save(_record("tc_c", run_id="run_2"))
@@ -200,11 +196,12 @@ async def test_get_by_run_filters_by_run_id() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_open_for_thread_includes_requested_running_waiting() -> None:
+async def test_get_open_for_thread_includes_requested_running_waiting(
+    stores: RuntimeStores,
+) -> None:
     """terminate_thread needs to find every non-terminal call to
     write a placeholder result for it. Open states are exactly
     REQUESTED, RUNNING, WAITING."""
-    stores = InMemoryRuntimeStores()
     await stores.tool_calls.save(_record("tc_req", status=ToolCallStatus.REQUESTED))
     await stores.tool_calls.save(_record("tc_run", status=ToolCallStatus.RUNNING))
     await stores.tool_calls.save(_record("tc_wait", status=ToolCallStatus.WAITING))
@@ -215,10 +212,9 @@ async def test_get_open_for_thread_includes_requested_running_waiting() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_open_for_thread_excludes_terminal_states() -> None:
+async def test_get_open_for_thread_excludes_terminal_states(stores: RuntimeStores) -> None:
     """Completed/failed/blocked already have results — terminate_thread
     must skip them or it'd overwrite real outputs with placeholders."""
-    stores = InMemoryRuntimeStores()
     await stores.tool_calls.save(_record("tc_done", status=ToolCallStatus.COMPLETED))
     await stores.tool_calls.save(_record("tc_fail", status=ToolCallStatus.FAILED))
     await stores.tool_calls.save(_record("tc_block", status=ToolCallStatus.BLOCKED))
@@ -229,8 +225,7 @@ async def test_get_open_for_thread_excludes_terminal_states() -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_open_for_thread_filters_by_agent_and_thread() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_get_open_for_thread_filters_by_agent_and_thread(stores: RuntimeStores) -> None:
     await stores.tool_calls.save(_record("tc_match", agent_id="a", thread_id="t"))
     await stores.tool_calls.save(_record("tc_other_agent", agent_id="b", thread_id="t"))
     await stores.tool_calls.save(_record("tc_other_thread", agent_id="a", thread_id="other"))

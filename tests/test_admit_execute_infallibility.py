@@ -37,7 +37,7 @@ from actant.runtime.temporal.types import (
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.tools.admission import (
     ToolCallView,
     ToolDecision,
@@ -96,17 +96,17 @@ async def _wait_for(
 @dataclass
 class _RunSetup:
     env: WorkflowEnvironment
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     activities: TemporalRuntimeActivities
     task_queue: str
 
 
 async def _run(
+    stores: RuntimeStores,
     test: Callable[[_RunSetup, object], Awaitable[None]],
     *,
     agent: AgentDefinition,
 ) -> None:
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
@@ -152,7 +152,7 @@ class _CanExecuteRaisesTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_admit_tool_swallows_can_execute_exception() -> None:
+async def test_admit_tool_swallows_can_execute_exception(stores: RuntimeStores) -> None:
     """``can_execute`` raising must NOT break the workflow.
 
     The buggy old behavior: gather() re-raises → _run_tool_group
@@ -206,7 +206,7 @@ async def test_admit_tool_swallows_can_execute_exception() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === execute that raises ===
@@ -229,7 +229,7 @@ class _ExecuteRaisesTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_swallows_execute_exception() -> None:
+async def test_execute_tool_swallows_execute_exception(stores: RuntimeStores) -> None:
     """An exception in ``invocation.execute()`` is caught inside
     ``execute_tool`` and converted to ``status=FAILED`` with the
     error captured. Workflow keeps moving."""
@@ -272,7 +272,7 @@ async def test_execute_tool_swallows_execute_exception() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === mixed group: one ok, one explodes ===
@@ -292,7 +292,7 @@ class _OkTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_mixed_group_one_explodes_one_succeeds() -> None:
+async def test_mixed_group_one_explodes_one_succeeds(stores: RuntimeStores) -> None:
     """Critical case the old design got wrong: when one tool's admit
     raises in a multi-tool group, the OTHER tools in the group
     previously got cancelled by ``asyncio.gather`` and the whole
@@ -342,4 +342,4 @@ async def test_mixed_group_one_explodes_one_succeeds() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)

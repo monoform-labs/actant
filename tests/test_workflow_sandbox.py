@@ -1,5 +1,5 @@
 """Sandboxed tools, ``finish`` with deliverables, and the terminal completion policy,
-driven through the real Temporal workflow against in-memory stores."""
+driven through the real Temporal workflow against Postgres."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ from actant.core import new_id
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.completion import RunCompletion
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.types import (
@@ -78,7 +78,7 @@ def _agent(
 
 @dataclass
 class _Setup:
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     sink: _Sink
     completions: list[RunCompletion]
     client: object
@@ -105,8 +105,9 @@ class _Setup:
         raise TimeoutError("the run never completed")
 
 
-async def _run(agent: AgentDefinition, body: Callable[[_Setup], Awaitable[None]]) -> None:
-    stores = InMemoryRuntimeStores()
+async def _run(
+    stores: RuntimeStores, agent: AgentDefinition, body: Callable[[_Setup], Awaitable[None]]
+) -> None:
     sink = _Sink()
     completions: list[RunCompletion] = []
     sandboxes = SandboxRegistry({"local": LocalSandboxProvider()}, stores.sandboxes)
@@ -135,7 +136,9 @@ async def _run(agent: AgentDefinition, body: Callable[[_Setup], Awaitable[None]]
 
 
 @pytest.mark.asyncio
-async def test_a_sandboxed_tool_writes_into_the_threads_sandbox(tmp_path: Path) -> None:
+async def test_a_sandboxed_tool_writes_into_the_threads_sandbox(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
     write = _call("write_file", '{"path": "out/a.txt", "text": "hello"}')
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[write]), FakeResponse(text="done")]),
@@ -153,11 +156,13 @@ async def test_a_sandboxed_tool_writes_into_the_threads_sandbox(tmp_path: Path) 
         assert (tmp_path / _THREAD / "out" / "a.txt").read_text() == "hello"
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)
 
 
 @pytest.mark.asyncio
-async def test_a_thread_works_in_the_sandbox_it_names_and_never_closes_it(tmp_path: Path) -> None:
+async def test_a_thread_works_in_the_sandbox_it_names_and_never_closes_it(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
     write = _call("write_file", '{"path": "out/a.txt", "text": "hello"}')
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[write]), FakeResponse(text="done")]),
@@ -182,11 +187,13 @@ async def test_a_thread_works_in_the_sandbox_it_names_and_never_closes_it(tmp_pa
         assert record is not None and record.provider_id == opened.id
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)
 
 
 @pytest.mark.asyncio
-async def test_finish_stores_the_deliverables_and_ends_the_run(tmp_path: Path) -> None:
+async def test_finish_stores_the_deliverables_and_ends_the_run(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
     write = _call("write_file", '{"path": "result.json", "text": "{}"}')
     finish = _call("finish", '{"summary": "traced", "paths": ["result.json"]}')
     agent = _agent(
@@ -221,11 +228,13 @@ async def test_finish_stores_the_deliverables_and_ends_the_run(tmp_path: Path) -
         assert metadata["terminal"] is True and metadata["artifacts"] == list(completion.artifacts)
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)
 
 
 @pytest.mark.asyncio
-async def test_a_missing_deliverable_fails_the_tool_without_ending_the_run(tmp_path: Path) -> None:
+async def test_a_missing_deliverable_fails_the_tool_without_ending_the_run(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
     finish = _call("finish", '{"summary": "done", "paths": ["nope.json"]}')
     write = _call("write_file", '{"path": "nope.json", "text": "1"}')
     finish_again = _call("finish", '{"summary": "done", "paths": ["nope.json"]}')
@@ -251,11 +260,13 @@ async def test_a_missing_deliverable_fails_the_tool_without_ending_the_run(tmp_p
         assert completion.succeeded and len(completion.artifacts) == 1
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)
 
 
 @pytest.mark.asyncio
-async def test_a_task_agent_that_stops_talking_is_reminded_then_exhausted(tmp_path: Path) -> None:
+async def test_a_task_agent_that_stops_talking_is_reminded_then_exhausted(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
     agent = _agent(
         FakeLLM([FakeResponse(text="I think I am done."), FakeResponse(text="Really done.")]),
         [FinishTool()],
@@ -276,11 +287,13 @@ async def test_a_task_agent_that_stops_talking_is_reminded_then_exhausted(tmp_pa
         assert run.stop_reason == "stopped without finishing"
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)
 
 
 @pytest.mark.asyncio
-async def test_a_task_agent_reminded_once_can_still_finish(tmp_path: Path) -> None:
+async def test_a_task_agent_reminded_once_can_still_finish(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
     finish = _call("finish", '{"summary": "ok"}')
     agent = _agent(
         FakeLLM([FakeResponse(text="thinking out loud"), FakeResponse(tool_calls=[finish])]),
@@ -295,11 +308,11 @@ async def test_a_task_agent_reminded_once_can_still_finish(tmp_path: Path) -> No
         assert completion.succeeded and completion.artifacts == ()
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)
 
 
 @pytest.mark.asyncio
-async def test_a_chat_agent_still_ends_on_a_reply(tmp_path: Path) -> None:
+async def test_a_chat_agent_still_ends_on_a_reply(stores: RuntimeStores, tmp_path: Path) -> None:
     agent = _agent(FakeLLM([FakeResponse(text="hi")]), [], mount=tmp_path)
 
     async def body(s: _Setup) -> None:
@@ -308,4 +321,4 @@ async def test_a_chat_agent_still_ends_on_a_reply(tmp_path: Path) -> None:
         assert completion.succeeded
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(agent, body)
+    await _run(stores, agent, body)

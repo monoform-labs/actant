@@ -40,7 +40,7 @@ from actant.runtime.temporal.types import (
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.types.threads import ThreadStatus
 from actant.tools.admission import (
     ToolCallView,
@@ -104,17 +104,17 @@ async def _wait_for(
 @dataclass
 class _RunSetup:
     env: WorkflowEnvironment
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     activities: TemporalRuntimeActivities
     task_queue: str
 
 
 async def _run(
+    stores: RuntimeStores,
     test: Callable[[_RunSetup, object], Awaitable[None]],
     *,
     agent: AgentDefinition,
 ) -> None:
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(
             stores=stores,
@@ -165,7 +165,7 @@ class _ParkTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_cancel_writes_placeholder_for_waiting_tool_calls() -> None:
+async def test_cancel_writes_placeholder_for_waiting_tool_calls(stores: RuntimeStores) -> None:
     """Cancel-while-tool-WAITING repairs BOTH projection AND transcript.
 
     Pre-fix: tool_call stayed WAITING in the projection table forever,
@@ -240,14 +240,14 @@ async def test_cancel_writes_placeholder_for_waiting_tool_calls() -> None:
             f"orphans found: {tool_call_ids - tool_result_ids}"
         )
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === Gap 2: thread.status reflects outcome ===
 
 
 @pytest.mark.asyncio
-async def test_thread_status_is_cancelled_after_workflow_cancel() -> None:
+async def test_thread_status_is_cancelled_after_workflow_cancel(stores: RuntimeStores) -> None:
     """A thread stopped mid-work must read CANCELLED, not IDLE.
 
     UIs use status to tell "between turns" from "this is over", and the two
@@ -301,10 +301,12 @@ async def test_thread_status_is_cancelled_after_workflow_cancel() -> None:
         thread = await s.stores.threads.get(_AGENT, _THREAD)
         assert thread.active_run_id is None
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
-async def test_thread_status_returns_to_idle_after_normal_completion() -> None:
+async def test_thread_status_returns_to_idle_after_normal_completion(
+    stores: RuntimeStores,
+) -> None:
     """COMPLETED outcome → thread.status=IDLE so the workflow can
     accept the next user message. Sanity check that the new mapping
     didn't break the happy path."""
@@ -336,4 +338,4 @@ async def test_thread_status_returns_to_idle_after_normal_completion() -> None:
         # It ends on its own; nothing has to stop it.
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)

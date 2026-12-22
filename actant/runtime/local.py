@@ -11,7 +11,7 @@ has `execute_activity`. What it gives up is exactly what Temporal was providing:
 survives the process, a tool awaiting a human has only this call's timeout, and a crash is a
 traceback rather than a replayable history.
 
-    stores = InMemoryRuntimeStores()
+    stores = SQLAlchemyRuntimeStores(sessions)
     runtime = LocalThreadRuntime(ActivityContext(stores=stores, resolve_agent=...))
     outcome = await runtime.run(ThreadInput(agent_id=..., thread_id=...), messages)
 """

@@ -12,7 +12,7 @@ from temporalio.worker import Worker
 
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import ActivityTimeouts, TemporalRuntimeConfig
@@ -21,13 +21,14 @@ from runtime_fixtures import static_agents
 from test_workflow_thread import _AGENT, _THREAD, _agent, _EchoTool, _tool_call
 
 
-async def test_each_activity_is_scheduled_with_the_configured_timeouts() -> None:
+async def test_each_activity_is_scheduled_with_the_configured_timeouts(
+    stores: RuntimeStores,
+) -> None:
     timeouts = ActivityTimeouts(turn_s=301, compact_s=302, tool_s=1900, tool_heartbeat_s=95)
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[_tool_call("echo")]), FakeResponse(text="done")]),
         tools=[_EchoTool()],
     )
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )

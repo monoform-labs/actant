@@ -10,13 +10,15 @@ quietly disagreeing.
 
 from typing import Any, cast
 
+from uuid import uuid4
+
 import pytest
 
 from actant.agents import AgentDefinition
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.local import LocalThreadRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import RunOutcome, ThreadInput
 from actant.tools import ToolRegistry, current_call, tool
@@ -35,7 +37,7 @@ async def note(text: str) -> str:
 
 def _call(name: str, arguments: str = "{}") -> FakeResponse:
     return FakeResponse(
-        tool_calls=[ToolCall(id=f"tc_{name}", function=ToolCallFunction(name, arguments))]
+        tool_calls=[ToolCall(id=f"tc_{uuid4().hex}", function=ToolCallFunction(name, arguments))]
     )
 
 
@@ -43,8 +45,9 @@ def _says(text: str) -> FakeResponse:
     return FakeResponse(text=text)
 
 
-async def _run(replies: list[FakeResponse], *, max_turns: int = 6, tools=None):
-    stores = InMemoryRuntimeStores()
+async def _run(
+    stores: RuntimeStores, replies: list[FakeResponse], *, max_turns: int = 6, tools=None
+):
     agent = AgentDefinition(
         id="demo",
         name="Demo",
@@ -61,34 +64,35 @@ async def _run(replies: list[FakeResponse], *, max_turns: int = 6, tools=None):
     return outcome, stores
 
 
-async def test_an_answer_with_no_tool_calls_completes_the_run():
-    run, _ = await _run([_says("done")])
+async def test_an_answer_with_no_tool_calls_completes_the_run(stores: RuntimeStores):
+    run, _ = await _run(stores, [_says("done")])
     assert run.outcome is RunOutcome.COMPLETED
     assert run.turn_count == 1
 
 
-async def test_a_tool_call_runs_and_the_run_carries_on():
-    run, stores = await _run([_call("note", '{"text": "hello"}'), _says("done")])
+async def test_a_tool_call_runs_and_the_run_carries_on(stores: RuntimeStores):
+    run, stores = await _run(stores, [_call("note", '{"text": "hello"}'), _says("done")])
     assert run.outcome is RunOutcome.COMPLETED
     assert run.turn_count == 2
     messages = await stores.messages.list_for_thread("demo", "t1")
     assert any("noted: hello" in str(getattr(m, "content", "")) for m in messages)
 
 
-async def test_a_budget_that_runs_out_is_exhausted_not_completed():
+async def test_a_budget_that_runs_out_is_exhausted_not_completed(stores: RuntimeStores):
     """Every turn asks for a tool, so nothing ever ends the run on its own."""
 
-    run, _ = await _run([_call("note", '{"text": "again"}')] * 10, max_turns=3)
+    run, _ = await _run(
+        stores, [_call("note", '{"text": "again"}') for _ in range(10)], max_turns=3
+    )
     assert run.outcome is RunOutcome.EXHAUSTED
     assert run.turn_count == 3
 
 
-async def test_a_failing_turn_fails_the_run_and_says_why():
+async def test_a_failing_turn_fails_the_run_and_says_why(stores: RuntimeStores):
     class Boom(FakeLLM):
         async def complete(self, *args: Any, **kwargs: Any) -> Message:
             raise RuntimeError("the model refused")
 
-    stores = InMemoryRuntimeStores()
     agent = AgentDefinition(
         id="demo", name="Demo", persona="", llm=cast(Any, Boom([])), tools=ToolRegistry([])
     )
@@ -100,19 +104,19 @@ async def test_a_failing_turn_fails_the_run_and_says_why():
     assert "refused" in (run.stop_reason or "")
 
 
-async def test_the_run_is_finalized_whichever_way_it_ends():
+async def test_the_run_is_finalized_whichever_way_it_ends(stores: RuntimeStores):
     """`finalize_run` closes the transcript, so it must run on every path, not just the
     happy one. A caller that skipped it on failure would leave a run open forever."""
 
     for replies in ([_says("done")], [_call("note")] * 8):
-        run, stores = await _run(replies, max_turns=2)
+        run, stores = await _run(stores, replies, max_turns=2)
         runs = await stores.runs.list_for_thread("demo", "t1")
         assert runs, "the run was never persisted"
         # `finish` sets a terminal status; an unfinalized run would still be running
         assert all(r.status.value != "running" for r in runs), [r.status for r in runs]
 
 
-async def test_a_tool_sees_the_context_its_thread_was_started_with():
+async def test_a_tool_sees_the_context_its_thread_was_started_with(stores: RuntimeStores):
     seen: list[object] = []
 
     @tool
@@ -123,7 +127,6 @@ async def test_a_tool_sees_the_context_its_thread_was_started_with():
         seen.append(call.context if call is not None else None)
         return "ok"
 
-    stores = InMemoryRuntimeStores()
     agent = AgentDefinition(
         id="demo",
         name="Demo",

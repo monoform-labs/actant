@@ -11,6 +11,7 @@ handle it can supervise instead of stopping until the subagent is done.
 
 from __future__ import annotations
 
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
 from runtime_fixtures import static_agents
 
@@ -223,14 +224,15 @@ async def test_the_sub_thread_id_survives_the_event_a_viewer_sees() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_runtime_hands_a_tool_its_call_context() -> None:
+async def test_the_runtime_hands_a_tool_its_call_context(
+    stores: RuntimeStores,
+) -> None:
     """Every build receives the call's context, so delegation knows its thread.
 
     Exercised through the activity's own context builder rather than
     ``TaskTool.build`` directly: if the runtime stopped passing the thread,
     every delegation would fail at runtime against a fully green suite.
     """
-    from actant.runtime.stores.in_memory import InMemoryRuntimeStores
     from actant.runtime.temporal.activities.tools import ToolActivities
 
     spawner = _CapturingSpawner()
@@ -240,7 +242,6 @@ async def test_the_runtime_hands_a_tool_its_call_context() -> None:
         thread_id="thread_from_the_record",
         args={"subagent": "researcher", "message": "go"},
     )
-    stores = InMemoryRuntimeStores()
     await stores.threads.get_or_create("demo", "thread_from_the_record")
     activities = ToolActivities(ActivityContext(stores=stores, resolve_agent=static_agents({})))
     agent = cast(Any, None)  # no sandbox is requested, so the agent is never consulted
@@ -264,13 +265,13 @@ async def test_a_subagent_cannot_spawn_subagents() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_parent_passed_at_thread_start_reaches_the_call_context() -> None:
-    from actant.runtime.stores.in_memory import InMemoryRuntimeStores
+async def test_the_parent_passed_at_thread_start_reaches_the_call_context(
+    stores: RuntimeStores,
+) -> None:
     from actant.runtime.temporal.activities.runs import RunActivities
     from actant.runtime.temporal.activities.tools import ToolActivities
     from actant.runtime.temporal.types import StartRunInput
 
-    stores = InMemoryRuntimeStores()
     from actant.llm.providers.fake import FakeLLM
     from actant.tools import ToolRegistry
 

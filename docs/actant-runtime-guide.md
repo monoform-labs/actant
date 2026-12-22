@@ -130,9 +130,12 @@ change independently of Actant releases.
 
 ```python
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import SQLAlchemyRuntimeStores, create_schema
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-stores = InMemoryRuntimeStores()
+engine = create_async_engine("postgresql+asyncpg://actant:actant@localhost:55436/actant")
+await create_schema(engine)
+stores = SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
 config = TemporalRuntimeConfig(
     address="localhost:7233",
     namespace="default",
@@ -144,9 +147,9 @@ client = await Client.connect(config.address, namespace=config.namespace)
 runtime = AgentRuntime(client=client, stores=stores, config=config)
 ```
 
-In-memory stores are suitable for tests and local examples. Use the included
-SQLAlchemy Postgres stores, or implement the store protocols, when projections
-must survive process restarts.
+Actant keeps its projections in PostgreSQL. `actant server start` runs one for local
+work at the address above. `create_schema` suits local work and tests; a deployed
+application runs the shipped migrations instead.
 
 ### Atomic projection writes
 

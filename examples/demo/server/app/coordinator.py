@@ -19,7 +19,6 @@ from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.completion import RunCompletion
-from actant.runtime.stores.in_memory import InMemoryEventPublisher
 from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores, create_schema
 from actant.runtime.types.threads import AgentThread
 from actant.tools.base import Tool
@@ -35,7 +34,7 @@ from app.agents import (
     build_summarizer_agent,
 )
 from app.llm import COMPLETION_TAG, build_llm
-from app.events import DemoEvents
+from app.events import DemoEvents, EventBroker
 
 
 # Subagent names the demo recognizes, mapped to their agent IDs in the
@@ -58,7 +57,7 @@ class _DemoStores(SQLAlchemyRuntimeStores):
 
     def __init__(self, session_factory: async_sessionmaker[AsyncSession]) -> None:
         super().__init__(session_factory)
-        self.publisher = InMemoryEventPublisher()
+        self.publisher = EventBroker()
 
 
 class DemoCoordinator:
