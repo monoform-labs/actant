@@ -190,6 +190,12 @@ class MessageStore(Protocol):
         """The full transcript, compaction rows included: for viewing and replay."""
         ...
 
+    async def latest_tagged(
+        self, agent_id: str, thread_id: str, through: str, tags: Sequence[str]
+    ) -> list[Message]:
+        """The last message per tag through the boundary, in transcript order."""
+        ...
+
     async def list_for_turn(self, agent_id: str, thread_id: str, turn_id: str) -> list[Message]:
         """The messages stored with ``turn_id``, in transcript order: what a turn
         attempted again after its worker was lost already stored."""

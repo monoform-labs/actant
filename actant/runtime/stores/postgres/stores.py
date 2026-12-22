@@ -398,6 +398,23 @@ class SQLAlchemyMessageStore:
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
         return await self._transcript(agent_id, thread_id)
 
+    async def latest_tagged(
+        self, agent_id: str, thread_id: str, through: str, tags: Sequence[str]
+    ) -> list[Message]:
+        if not tags:
+            return []
+        M = ActantMessageModel
+        boundary = select(M.position).where(M.message_id == through).scalar_subquery()
+        latest = (
+            select(func.max(M.position))
+            .where(M.agent_id == agent_id, M.thread_id == thread_id, M.kind == "message")
+            .where(M.tag.in_(tags), M.position <= boundary)
+            .group_by(M.tag)
+        )
+        async with self.session_factory() as session:
+            positions = (await session.scalars(latest)).all()
+        return await self._transcript(agent_id, thread_id, M.position.in_(positions))
+
     async def list_for_turn(self, agent_id: str, thread_id: str, turn_id: str) -> list[Message]:
         return await self._transcript(agent_id, thread_id, ActantMessageModel.turn_id == turn_id)
 
