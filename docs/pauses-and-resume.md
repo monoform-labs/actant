@@ -69,7 +69,7 @@ those to `404` and `409` respectively.
 
 ## Timeouts
 
-`TemporalRuntimeConfig.external_resolution_timeout_seconds` bounds how long an
+`AgentDefinition.external_resolution_timeout_seconds` bounds how long an
 external resolution may remain pending. Choose it from product semantics, not
 HTTP timeout conventions. Human approvals may reasonably wait for days.
 

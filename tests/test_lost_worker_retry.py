@@ -20,7 +20,7 @@ from temporalio.worker import Worker
 from actant import AgentDefinition, tool
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
-from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
+from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
@@ -31,6 +31,7 @@ from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from actant.runtime.types.threads import RunStatus
 from actant.infra.sandbox import Endpoint, RemoteRunner, host
 from actant.infra.sandbox.protocol import CallRequest, Route
+from actant.settings import ActivityTimeouts
 from actant.tools import ToolRegistry, tools
 from actant.tools.calls import ToolCallStatus
 from runtime_fixtures import lose_first_turn_heartbeats, static_agents
@@ -62,7 +63,14 @@ async def test_a_tool_call_lost_with_its_worker_is_closed_or_rerun_and_the_run_g
             FakeResponse(text="done"),
         ]
     )
-    agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([place]))
+    agent = AgentDefinition(
+        id="a",
+        name="a",
+        persona="",
+        llm=fake,
+        tools=ToolRegistry([place]),
+        activity_timeouts=_TIMEOUTS,
+    )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -76,7 +84,7 @@ async def test_a_tool_call_lost_with_its_worker_is_closed_or_rerun_and_the_run_g
 
     registered = [fn for fn in activities.all if fn.__name__ != "execute_tool"]
     async with await start_temporal() as env:
-        config = TemporalRuntimeConfig(task_queue=uuid4().hex, activity_timeouts=_TIMEOUTS)
+        config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         async with Worker(
             env.client,
             task_queue=config.task_queue,
@@ -139,7 +147,9 @@ async def test_a_service_call_lost_with_its_worker_attaches_to_its_run_and_the_r
         ]
     )
     registry = ToolRegistry(tools(_Place, runner))
-    agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=registry)
+    agent = AgentDefinition(
+        id="a", name="a", persona="", llm=fake, tools=registry, activity_timeouts=_TIMEOUTS
+    )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -209,7 +219,7 @@ async def _run(
     names = {fn.__name__ for fn in replaced or []}
     registered = [fn for fn in activities.all if fn.__name__ not in names]
     async with await start_temporal() as env:
-        config = TemporalRuntimeConfig(task_queue=uuid4().hex, activity_timeouts=_TIMEOUTS)
+        config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         async with Worker(
             env.client,
             task_queue=config.task_queue,
@@ -227,7 +237,9 @@ async def test_a_model_turn_lost_mid_call_is_asked_again_without_storing_its_inp
 ) -> None:
     lose_first_turn_heartbeats(monkeypatch)
     fake = _DiesOnFirstCall([FakeResponse(text="done")])
-    agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([]))
+    agent = AgentDefinition(
+        id="a", name="a", persona="", llm=fake, tools=ToolRegistry([]), activity_timeouts=_TIMEOUTS
+    )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -264,7 +276,14 @@ async def test_a_model_turn_lost_after_its_answer_was_stored_is_not_asked_again(
             FakeResponse(text="done"),
         ]
     )
-    agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([place]))
+    agent = AgentDefinition(
+        id="a",
+        name="a",
+        persona="",
+        llm=fake,
+        tools=ToolRegistry([place]),
+        activity_timeouts=_TIMEOUTS,
+    )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )

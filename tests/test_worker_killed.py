@@ -15,7 +15,7 @@ from uuid import uuid4
 from temporalio.client import Client
 
 import killed_worker
-from actant.runtime import AgentRuntime
+from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 from actant.runtime.types.threads import RunStatus
@@ -62,7 +62,7 @@ async def test_threads_outlive_the_workers_killed_under_them(
             await asyncio.gather(start(), start())
             client = await Client.connect(temporal_address)
             runtime = AgentRuntime(
-                client=client, stores=stores, config=killed_worker.config(schema)
+                client=client, stores=stores, config=TemporalRuntimeConfig(task_queue=schema)
             )
             ids = [await runtime.send_message(killed_worker.AGENT, t, "go") for t in _THREADS]
             for _ in range(2):  # each while calls of its own are running

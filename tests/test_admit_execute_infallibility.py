@@ -182,7 +182,7 @@ async def test_admit_tool_swallows_can_execute_exception(stores: RuntimeStores) 
         await s.stores.messages.enqueue(_AGENT, _THREAD, "boom")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -250,7 +250,7 @@ async def test_execute_tool_swallows_execute_exception(stores: RuntimeStores) ->
         await s.stores.messages.enqueue(_AGENT, _THREAD, "boom")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",

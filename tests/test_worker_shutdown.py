@@ -10,8 +10,9 @@ from actant.infra.sandbox import Endpoint, RemoteRunner
 from actant.infra.sandbox.host import Host as ServiceHost
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
-from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
+from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.types.threads import RunStatus
+from actant.settings import ActivityTimeouts
 from actant.tools import ToolRegistry, tools
 from runtime_fixtures import Host, static_agents
 
@@ -40,10 +41,9 @@ async def test_a_service_call_outlives_the_worker_that_made_it(host: Host) -> No
         persona="p",
         llm=FakeLLM([FakeResponse(tool_calls=[call]), FakeResponse(text="done")]),
         tools=ToolRegistry(tools(Service, runner)),
+        activity_timeouts=ActivityTimeouts(tool_heartbeat_s=3),
     )
-    config = TemporalRuntimeConfig(
-        task_queue=uuid4().hex, activity_timeouts=ActivityTimeouts(tool_heartbeat_s=3)
-    )
+    config = TemporalRuntimeConfig(task_queue=uuid4().hex)
 
     def worker() -> tuple[AgentRuntime, asyncio.Task[None]]:
         runtime = AgentRuntime(

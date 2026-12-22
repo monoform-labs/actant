@@ -290,12 +290,7 @@ class AgentRuntime:
         return ThreadInput(
             agent_id=agent_id,
             thread_id=thread_id,
-            max_turns_per_run=self.config.max_turns_per_run,
-            external_resolution_timeout_seconds=self.config.external_resolution_timeout_seconds,
             history_size_threshold=self.config.history_size_threshold,
-            interleave_inbox=self.config.interleave_inbox,
-            context_compaction=self.config.context_compaction,
-            activity_timeouts=self.config.activity_timeouts,
         )
 
     async def resolve_tool_call(

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import uuid
+from dataclasses import replace
 
 from temporalio.client import Client, WorkflowHandle, WorkflowHistory
 from local_temporal import start_temporal
@@ -51,7 +52,7 @@ async def _message_while_a_tool_waits(
             FakeResponse(text="second run"),
         ]
     )
-    agent = _agent(llm, tools=[_ApprovalTool()])
+    agent = replace(_agent(llm, tools=[_ApprovalTool()]), interleave_inbox=interleave_inbox)
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
@@ -68,7 +69,6 @@ async def _message_while_a_tool_waits(
                 task_queue=task_queue,
                 address=env.client.service_client.config.target_host,
                 namespace=env.client.namespace,
-                interleave_inbox=interleave_inbox,
             )
             runtime = AgentRuntime(client=env.client, stores=stores, config=config)
             await runtime.send_message(_AGENT, _THREAD, "first")

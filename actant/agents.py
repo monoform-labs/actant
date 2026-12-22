@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING, Literal
 
 from actant.llm.base import LLMClient
 from actant.llm.messages import Message
 from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import SandboxSpec
+from actant.settings import AgentSettings
 from actant.tools.base import Tool
 from actant.tools.registry import ToolRegistry
 
@@ -18,7 +19,9 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
-class AgentDefinition:
+class AgentDefinition(AgentSettings):
+    """An agent, and how it runs (``AgentSettings``, whose fields are keyword arguments)."""
+
     id: str
     name: str
     persona: str
@@ -55,6 +58,11 @@ class AgentDefinition:
             raise ValueError(f"final_tools are not registered and allowed: {unusable}")
         if not self.llm.supports_allowed_tools:
             raise ValueError(f"{type(self.llm).__name__} cannot honour final_tools")
+
+    @property
+    def settings(self) -> AgentSettings:
+        """What the workflow is given: this definition's ``AgentSettings`` fields alone."""
+        return AgentSettings(**{f.name: getattr(self, f.name) for f in fields(AgentSettings)})
 
     def tool(self, name: str) -> Tool | None:
         """The tool this agent may use by that name, whatever the model asks for."""

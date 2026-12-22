@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
+from dataclasses import replace
 from collections.abc import Awaitable, Callable, Sequence
 
 import pytest
@@ -41,12 +42,12 @@ from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     CompactContextInput,
     CompactionTrigger,
-    CompactionConfig,
     TemporalRuntimeConfig,
     ThreadInput,
 )
 from actant.runtime.types.threads import RunStatus
 from actant.runtime.temporal.workflow import AgentThreadWorkflow, ContextSummaryWorkflow
+from actant.settings import CompactionConfig
 from actant.tools import RecallImageTool, ToolRegistry, tool
 from actant.tools.base import CallContext
 from runtime_fixtures import Host, static_agents
@@ -118,13 +119,15 @@ class _Setup:
             persona=_PERSONA,
             llm=self.llm,
             tools=ToolRegistry([note]),
+            max_turns_per_thread=6,
         )
+        self.agents = {_AGENT: self.agent}
         self.host = host
         self.stores = host.stores
         self.events = _Events()
         self.context = ActivityContext(
             stores=self.stores,
-            resolve_agent=static_agents({_AGENT: self.agent}),
+            resolve_agent=static_agents(self.agents),
             event_sink=self.events,
             summarizers=summarizers,
         )
@@ -136,16 +139,12 @@ class _Setup:
         compaction: CompactionConfig | None,
         tag: str | None = None,
     ) -> RunStatus:
+        self.agents[_AGENT] = replace(self.agent, context_compaction=compaction)
         if self.queue is None:
             self.queue = await self.host.serve(self.context)
         run = await self.host.run(
             self.queue,
-            ThreadInput(
-                agent_id=_AGENT,
-                thread_id=_THREAD,
-                max_turns_per_run=6,
-                context_compaction=compaction,
-            ),
+            ThreadInput(_AGENT, _THREAD),
             BLOCKS.validate_python(content) if isinstance(content, list) else content,
             tag=tag,
         )
@@ -582,7 +581,13 @@ async def _through_the_workflow(
     if not message_during_compaction:
         llm.release.set()
     agent = AgentDefinition(
-        id=_AGENT, name="Compacting", persona=_PERSONA, llm=llm, tools=ToolRegistry([note])
+        id=_AGENT,
+        name="Compacting",
+        persona=_PERSONA,
+        llm=llm,
+        tools=ToolRegistry([note]),
+        context_compaction=compaction,
+        interleave_inbox=message_during_compaction,
     )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({_AGENT: agent}))
@@ -595,11 +600,7 @@ async def _through_the_workflow(
             workflows=[AgentThreadWorkflow],
             activities=activities.all,
         ):
-            config = TemporalRuntimeConfig(
-                task_queue=task_queue,
-                context_compaction=compaction,
-                interleave_inbox=message_during_compaction,
-            )
+            config = TemporalRuntimeConfig(task_queue=task_queue)
             runtime = AgentRuntime(client=env.client, stores=stores, config=config)
             workflow_id = await runtime.send_message(_AGENT, _THREAD, "first")
             if message_during_compaction:
@@ -804,7 +805,13 @@ async def test_a_run_never_waits_on_a_summary_and_the_summary_lands_on_its_own(
         summary_s=2.0,
     )
     agent = AgentDefinition(
-        id=_AGENT, name="Compacting", persona=_PERSONA, llm=llm, tools=ToolRegistry([note])
+        id=_AGENT,
+        name="Compacting",
+        persona=_PERSONA,
+        llm=llm,
+        tools=ToolRegistry([note]),
+        max_turns_per_thread=1,
+        context_compaction=_AHEAD,
     )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({_AGENT: agent}))
@@ -816,9 +823,7 @@ async def test_a_run_never_waits_on_a_summary_and_the_summary_lands_on_its_own(
         async with Worker(
             env.client, task_queue=task_queue, workflows=workflows, activities=activities.all
         ):
-            config = TemporalRuntimeConfig(
-                task_queue=task_queue, context_compaction=_AHEAD, max_turns_per_run=1
-            )
+            config = TemporalRuntimeConfig(task_queue=task_queue)
             runtime = AgentRuntime(client=env.client, stores=stores, config=config)
             for text in ("first", "second"):
                 started = asyncio.get_running_loop().time()
@@ -858,7 +863,12 @@ async def test_a_summary_ready_mid_run_lands_at_the_next_turn(stores: RuntimeSto
     llm.release.clear()
     llm.release_at = 3
     agent = AgentDefinition(
-        id=_AGENT, name="Compacting", persona=_PERSONA, llm=llm, tools=ToolRegistry([note])
+        id=_AGENT,
+        name="Compacting",
+        persona=_PERSONA,
+        llm=llm,
+        tools=ToolRegistry([note]),
+        context_compaction=_AHEAD,
     )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({_AGENT: agent}))
@@ -869,7 +879,7 @@ async def test_a_summary_ready_mid_run_lands_at_the_next_turn(stores: RuntimeSto
         async with Worker(
             env.client, task_queue=task_queue, workflows=workflows, activities=activities.all
         ):
-            config = TemporalRuntimeConfig(task_queue=task_queue, context_compaction=_AHEAD)
+            config = TemporalRuntimeConfig(task_queue=task_queue)
             runtime = AgentRuntime(client=env.client, stores=stores, config=config)
             workflow_id = await runtime.send_message(_AGENT, _THREAD, "first")
             handle = env.client.get_workflow_handle(workflow_id)
@@ -996,7 +1006,12 @@ async def _in_a_workflow(
     """One message through the workflow; the stores, and what the thread failed with."""
 
     agent = AgentDefinition(
-        id=_AGENT, name="Compacting", persona=_PERSONA, llm=llm, tools=ToolRegistry([note])
+        id=_AGENT,
+        name="Compacting",
+        persona=_PERSONA,
+        llm=llm,
+        tools=ToolRegistry([note]),
+        context_compaction=compaction,
     )
     context = ActivityContext(
         stores=stores, resolve_agent=static_agents({_AGENT: agent}), summarizers=summarizers
@@ -1009,7 +1024,7 @@ async def _in_a_workflow(
             workflows=[AgentThreadWorkflow],
             activities=TemporalRuntimeActivities(context).all,
         ):
-            config = TemporalRuntimeConfig(task_queue=task_queue, context_compaction=compaction)
+            config = TemporalRuntimeConfig(task_queue=task_queue)
             runtime = AgentRuntime(client=env.client, stores=stores, config=config)
             workflow_id = await runtime.send_message(_AGENT, _THREAD, "first")
             try:
@@ -1089,12 +1104,19 @@ async def test_a_cancel_leaves_the_summary_in_flight_and_the_thread_goes_on(host
     replies = [_call("a", input_tokens=6_000), _call("b", input_tokens=9_500), _says("next done")]
     llm = _AheadLLM(replies)
     llm.release.clear()
-    agent = AgentDefinition(id=_AGENT, name="a", persona="p", llm=llm, tools=ToolRegistry([note]))
+    agent = AgentDefinition(
+        id=_AGENT,
+        name="a",
+        persona="p",
+        llm=llm,
+        tools=ToolRegistry([note]),
+        context_compaction=_AHEAD,
+    )
     runtime = AgentRuntime(
         client=host.client,
         stores=host.stores,
         resolve_agent=static_agents({_AGENT: agent}),
-        config=TemporalRuntimeConfig(task_queue=uuid.uuid4().hex, context_compaction=_AHEAD),
+        config=TemporalRuntimeConfig(task_queue=uuid.uuid4().hex),
     )
 
     async def runs() -> list[RunStatus]:

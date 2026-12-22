@@ -72,7 +72,8 @@ async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits(
             assert len(await runtime.thread("a", "t").messages()) == 4
             runs = await stores.runs.list_for_thread("a", "t")
             assert len(runs) == 2 and all(run.max_turns == 3 for run in runs)
-            assert calls == [("a", "t")] * 4
+            # as each thread starts, as its run opens, and for its turn
+            assert calls == [("a", "t")] * 6
             events = broker.events["thread:t"]
             data = [cast(JSONObject, event["data"]) for event in events]
             assert all(item.get("run_id") for item in data)

@@ -28,11 +28,11 @@ from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     ActivityName,
     CompactContextInput,
-    CompactionConfig,
     CompactionTrigger,
     ContextSummary,
     StoreSummaryInput,
 )
+from actant.settings import CompactionConfig
 
 logger = logging.getLogger(__name__)
 

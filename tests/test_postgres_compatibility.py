@@ -208,7 +208,7 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
     call as interrupted without repeating the effect, and the run continues."""
     from local_temporal import start_temporal
 
-    from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
+    from actant.runtime import AgentRuntime, TemporalRuntimeConfig
     from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 
     effects = tmp_path / "effects.txt"
@@ -216,12 +216,7 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
     helper = Path(__file__).with_name("crash_worker.py")
     processes: list[asyncio.subprocess.Process] = []
     async with await start_temporal() as env:
-        # Only failure detection is shortened; the workflow, activities and retry
-        # policy are production's.
-        config = TemporalRuntimeConfig(
-            task_queue=uuid4().hex,
-            activity_timeouts=ActivityTimeouts(tool_s=10, tool_heartbeat_s=3),
-        )
+        config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         runtime = AgentRuntime(client=env.client, stores=stores, config=config)
         with log_path.open("wb") as log:
 

@@ -95,12 +95,13 @@ The following pseudocode mirrors `AgentThreadWorkflow` intentionally. Keep the
 documentation and method order aligned when changing the algorithm.
 
 ```python
-settle_earlier_runs()  # what an execution that was ended from outside left undone
+open_thread()  # settles what an execution that was ended from outside left undone
 while True:
-    if not start_run():  # no message is owed a run
+    run = start_run()  # with its agent's settings and turns, kept to the run's end
+    if not run:  # no message is owed a run
         break
 
-    turns_remaining = max_turns_per_run
+    turns_remaining = run.max_turns
     while turns_remaining > 0:
         turn = await run_turn()  # takes the queued messages
         if turn.compaction:
@@ -121,6 +122,10 @@ while True:
     settle_run()  # nothing more is owed for it
     rotate_temporal_history_if_needed()
 ```
+
+The settings are the agent's (`AgentSettings`, the part of `AgentDefinition` a workflow
+needs) and come from the worker that resolves it. Whoever starts the workflow, a sender
+or a worker's recovery scan, sends none.
 
 `run_turn` is an activity because it loads projections, calls the model,
 streams provider output, and persists the resulting assistant message. The
@@ -190,14 +195,14 @@ therefore needs an explicit idempotency expectation.
 
 | Activity | Responsibility | External effects | Idempotency key/expectation |
 |---|---|---|---|
-| `start_run` | Open a projected run | Thread/run writes | `run_id`; a run opened again is the same run |
+| `start_run` | Resolve the agent, open a projected run | Thread/run writes | `run_id`; a run opened again is the same run |
 | `run_turn` | Produce one agent turn | Message reads/writes, model call, live events | `turn_id` identifies the logical turn; model calls are not inherently idempotent |
 | `admit_tool` | Classify one call | Tool construction/policy, tool-call write, event | `tool_call_id`; terminal failure conversion at activity boundary |
 | `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Tool implementations own external idempotency; a call lost with its worker is reported as interrupted unless the tool is `retry_safe` |
 | `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; the first stored answer stands; a tool that is not `retry_safe` is not run again after a lost worker |
 | `finalize_tool_group` | Append tool results | Message writes, resolved events | `group_id`; message stores must prevent duplicate materialization |
 | `finalize_run` | Close run projection | Run/thread writes; the completion event when no handler is set | `run_id`; terminal writes are repeatable |
-| `unsettled_runs` / `settle_run` | List the ended runs still owed their follow-ups; mark one as owed nothing | Run writes | `run_id`; repeatable |
+| `open_thread` / `settle_run` | List the ended runs still owed their follow-ups, with the agent's settings to do them with; mark one as owed nothing | Run writes | `run_id`; repeatable |
 | `notify_run_completed` | Tell the completion handler, when one is set | The handler's own effects, completion event | `run_id`; handlers must be idempotent |
 | `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Thread identity; explicitly idempotent |
 

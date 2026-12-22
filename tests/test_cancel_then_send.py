@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 
 import pytest
 
@@ -11,7 +12,8 @@ from actant.llm.providers.openai import OpenAIProvider
 from actant.runtime import AgentRuntime
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.types import ActivityTimeouts, TemporalRuntimeConfig
+from actant.settings import ActivityTimeouts
+from actant.runtime.temporal.types import TemporalRuntimeConfig
 from actant.runtime.types.threads import RunStatus
 from actant.tools import tool
 from runtime_fixtures import Host, static_agents
@@ -57,14 +59,14 @@ async def test_a_message_sent_after_a_cancel_runs_on_the_same_thread(
     replies = [FakeResponse(text="answer")]
     if during == "tool":
         replies.insert(0, FakeResponse(tool_calls=[_tool_call("slow")]))
-    agent = _agent(Model(replies), tools=[slow])
+    timeouts = ActivityTimeouts(tool_heartbeat_s=2, turn_heartbeat_s=2)
+    agent = replace(_agent(Model(replies), tools=[slow]), activity_timeouts=timeouts)
     queue = await host.serve(
         ActivityContext(stores=host.stores, resolve_agent=static_agents({_AGENT: agent}))
     )
     config = TemporalRuntimeConfig(
         task_queue=queue,
         workflow_id_prefix=queue,
-        activity_timeouts=ActivityTimeouts(tool_heartbeat_s=2, turn_heartbeat_s=2),
     )
     runtime = AgentRuntime(client=host.client, stores=host.stores, config=config)
 

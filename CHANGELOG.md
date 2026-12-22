@@ -6,6 +6,8 @@ affect users.
 
 ## Unreleased
 
+- Breaking: how an agent runs is part of its definition. `interleave_inbox`, `context_compaction`, `activity_timeouts` and `external_resolution_timeout_seconds` are keyword arguments of `AgentDefinition`, no longer of `TemporalRuntimeConfig`, and a run keeps the ones it opened with. `CompactionConfig` and `ActivityTimeouts` are imported from `actant.settings`. A thread the recovery scan started ran with the worker's settings rather than its sender's, and an app that sends from one process and works in another kept two copies.
+- Breaking: `TemporalRuntimeConfig.max_turns_per_run` is gone; `AgentDefinition.max_turns_per_thread` sets a run's turns. `ThreadInput` holds only the thread, its `context` and `history_size_threshold`. Drain running threads before upgrading.
 - Breaking: `Tool` is a base class with defaults for `needs_sandbox`, `retry_safe`, `can_execute` and `on_resolve`, where the runtime looked for each on any object of the right shape. Every tool subclasses it (`ToolRegistry` refuses one that does not), and `on_resolve` always takes `ctx`. `BaseDeclarativeTool` is now `Tool`; `SandboxedTool` is gone: set `needs_sandbox = True`.
 - Breaking: the in-memory stores are gone (`InMemoryRuntimeStores` and its thread, run, message and tool-call stores, `InMemorySandboxStore`, `InMemoryEventPublisher`). Use `SQLAlchemyRuntimeStores` with Postgres. `actant server start` now also runs a local Postgres on port 55436 (`--postgres-port`), and `asyncpg` is a core dependency.
 - Breaking: `LocalThreadRuntime` and `LocalRun` are gone. A local run uses `AgentRuntime` against `actant server start`, the same loop as production.
