@@ -28,17 +28,22 @@ WORKFLOW_RUNNER = SandboxedWorkflowRunner(
 HEARTBEAT_EVERY_S = 30.0
 
 
+def worker_stopping() -> bool:
+    """Whether this is an activity its worker is leaving to another to finish."""
+    return activity.in_activity() and activity.is_worker_shutdown()
+
+
 @contextlib.asynccontextmanager
 async def heartbeating(every_s: float | None = None) -> AsyncIterator[None]:
-    """Beat at the chosen cadence or one third of the heartbeat timeout, whichever is shorter."""
-    if not activity.in_activity() or activity.info().is_local:
+    """Heartbeat the current activity while the body runs: every ``every_s``
+    (``HEARTBEAT_EVERY_S``), and at least three times within its heartbeat timeout."""
+    if not activity.in_activity():
         yield
         return
 
     interval = HEARTBEAT_EVERY_S if every_s is None else every_s
     timeout = activity.info().heartbeat_timeout
-    if timeout is not None and timeout.total_seconds() > 0:
-        # Leave room for the SDK's own throttle and ordinary scheduling jitter.
+    if timeout:
         interval = min(interval, timeout.total_seconds() / 3)
 
     async def beat() -> None:

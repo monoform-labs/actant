@@ -9,17 +9,18 @@ from httpx import ASGITransport, AsyncClient
 from temporalio.service import RPCError, RPCStatusCode
 
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.exceptions import MessageConflict
 from app.routes import AGENT_ID, router
 
 
 class DeliveryTest(IsolatedAsyncioTestCase):
-    async def test_retry_after_lost_wake_retains_one_input(self) -> None:
+    async def test_retry_after_lost_wake_uses_the_same_key_and_workflow(self) -> None:
         temporal = AsyncMock()
         temporal.start_workflow.side_effect = RPCError(
             "unavailable", RPCStatusCode.UNAVAILABLE, b""
         )
-        stores = InMemoryRuntimeStores()
+        enqueue = AsyncMock(return_value=True)
+        stores = SimpleNamespace(messages=SimpleNamespace(enqueue=enqueue))
         runtime = AgentRuntime(client=temporal, stores=stores)
         app = FastAPI()
         app.include_router(router)
@@ -30,16 +31,21 @@ class DeliveryTest(IsolatedAsyncioTestCase):
             pending = await client.post(path, json=body)
             self.assertEqual(pending.status_code, 202)
             self.assertEqual(pending.json()["delivery"], "pending")
+            self.assertEqual(enqueue.await_args.kwargs["key"], "demo/one")
+            self.assertEqual(
+                pending.json()["run_id"], temporal.start_workflow.await_args.kwargs["id"]
+            )
             temporal.start_workflow.side_effect = None
-            temporal.start_workflow.return_value = SimpleNamespace(result_run_id="wf")
             retry = await client.post(path, json=body)
             self.assertEqual(retry.status_code, 202)
             self.assertEqual(retry.json()["run_id"], pending.json()["run_id"])
+            self.assertEqual(enqueue.await_args.kwargs["key"], "demo/one")
+            enqueue.side_effect = MessageConflict()
             conflict = await client.post(path, json={**body, "content": "changed"})
             self.assertEqual(conflict.status_code, 409)
-            async with stores.thread_transaction(AGENT_ID, "example") as tx:
-                self.assertEqual(len(await tx.receipts.ordered("inbox")), 1)
+            self.assertEqual(temporal.start_workflow.await_count, 2)
+            enqueue.side_effect = None
             repeat = await client.post(path, json={**body, "request_id": "two"})
             self.assertEqual(repeat.status_code, 202)
-            async with stores.thread_transaction(AGENT_ID, "example") as tx:
-                self.assertEqual(len(await tx.receipts.ordered("inbox")), 2)
+            self.assertEqual(enqueue.await_args.args[:2], (AGENT_ID, "example"))
+            self.assertEqual(enqueue.await_args.kwargs["key"], "demo/two")

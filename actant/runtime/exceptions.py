@@ -5,6 +5,10 @@ from __future__ import annotations
 from actant.tools.calls import ToolCallStatus
 
 
+class MessageConflict(ValueError):
+    """A key already identifies different input on this thread."""
+
+
 class ToolCallResolutionError(Exception):
     """Base class for invalid tool-resolution commands."""
 
@@ -35,7 +39,7 @@ class ToolCallNotWaitingError(ToolCallResolutionError):
     """The call exists but cannot accept an external resolution."""
 
     def __init__(self, tool_call_id: str, status: ToolCallStatus) -> None:
-        super().__init__(f"Tool call {tool_call_id!r} is {status.value}, not waiting")
+        super().__init__(f"Tool call {tool_call_id!r} is {status}, not waiting")
         self.tool_call_id = tool_call_id
         self.status = status
 

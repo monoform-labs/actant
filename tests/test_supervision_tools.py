@@ -95,24 +95,9 @@ async def test_stop_abandons_work_nobody_wants() -> None:
     supervisor = _Supervisor()
     tools = _by_name(supervisor)
 
-    result = await _run(tools["stop_subagent"], thread_id="sub_1")
+    await _run(tools["stop_subagent"], thread_id="sub_1")
 
     assert supervisor.stopped == ["sub_1"]
-    assert result["stopped"] is True
-
-
-@pytest.mark.asyncio
-async def test_stop_result_uses_the_parent_call_and_retains_pending_status() -> None:
-    class Reporting(_Supervisor):
-        async def stop_result(self, thread_id: str, ctx: CallContext) -> JSONObject:
-            assert thread_id == "sub_1"
-            assert ctx.thread_id == "thread-1" and ctx.tool_call_id == "tc-1"
-            return {"stopped": False, "status": "pending"}
-
-    supervisor = Reporting()
-    result = await _run(_by_name(supervisor)["stop_subagent"], thread_id="sub_1")
-    assert not supervisor.stopped
-    assert result == {"thread_id": "sub_1", "status": "pending", "stopped": False}
 
 
 @pytest.mark.asyncio

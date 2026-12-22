@@ -18,6 +18,7 @@ def test_server_start_runs_attached_by_default(monkeypatch) -> None:  # type: ig
     assert recorded["args"] == [
         "up",
         "--remove-orphans",
+        "postgres",
         "temporal-postgres",
         "temporal",
         "temporal-ui",
@@ -35,7 +36,19 @@ def test_server_start_detached_forwards_ports(monkeypatch, capsys) -> None:  # t
 
     monkeypatch.setattr(cli, "_run_compose", fake_run)
 
-    result = cli.main(["server", "start", "--detach", "--port", "17233", "--ui-port", "18233"])
+    result = cli.main(
+        [
+            "server",
+            "start",
+            "--detach",
+            "--port",
+            "17233",
+            "--ui-port",
+            "18233",
+            "--postgres-port",
+            "15436",
+        ]
+    )
 
     assert result == 0
     assert recorded == {
@@ -46,6 +59,7 @@ def test_server_start_detached_forwards_ports(monkeypatch, capsys) -> None:  # t
             "--wait-timeout",
             "60",
             "--remove-orphans",
+            "postgres",
             "temporal-postgres",
             "temporal",
             "temporal-ui",
@@ -53,6 +67,7 @@ def test_server_start_detached_forwards_ports(monkeypatch, capsys) -> None:  # t
         "env": {
             "ACTANT_TEMPORAL_PORT": "17233",
             "ACTANT_TEMPORAL_UI_PORT": "18233",
+            "ACTANT_POSTGRES_PORT": "15436",
         },
         "options": {
             "compose_file": None,
@@ -61,7 +76,9 @@ def test_server_start_detached_forwards_ports(monkeypatch, capsys) -> None:  # t
         },
     }
     assert capsys.readouterr().out == (
-        "Temporal: localhost:17233\nTemporal UI: http://localhost:18233\n"
+        "Temporal: localhost:17233\n"
+        "Postgres: postgresql+asyncpg://actant:actant@localhost:15436/actant\n"
+        "Temporal UI: http://localhost:18233\n"
     )
 
 
@@ -128,6 +145,7 @@ def test_server_overrides_and_no_ui(monkeypatch, capsys) -> None:  # type: ignor
     assert recorded["args"] == [
         "up",
         "--remove-orphans",
+        "postgres",
         "temporal-postgres",
         "temporal",
     ]

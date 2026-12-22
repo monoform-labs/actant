@@ -15,11 +15,11 @@ from actant import AgentDefinition, tool
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal.types import AdmitInput, AdmitOutcome, ExecuteInput, ExecuteOutcome
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.types.threads import RunStatus, ThreadStatus
+from actant.runtime.types.threads import RunOutcome, RunStatus, ThreadStatus
 from actant.tools import ToolRegistry
 from actant.tools.calls import ToolCallStatus
 from runtime_fixtures import static_agents
@@ -27,6 +27,7 @@ from runtime_fixtures import static_agents
 
 @pytest.mark.parametrize("boundary", ["admit", "execute"])
 async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
+    stores: RuntimeStores,
     boundary: str,
 ) -> None:
     calls: list[str] = []
@@ -54,7 +55,6 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
         ]
     )
     agent = AgentDefinition(id="a", name="a", persona="", llm=fake, tools=ToolRegistry([echo]))
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))
     )
@@ -91,7 +91,7 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
             assert (await stores.threads.get("a", "t")).status is ThreadStatus.FAILED
             assert not await stores.tool_calls.get_open_for_thread("a", "t")
             assert failures == [boundary]
-            assert calls == (["ok"] if boundary == "execute" else [])
+            assert calls == ["ok"]  # its sibling's failure is not its own
             assert (await stores.tool_calls.get("broken")).status is ToolCallStatus.FAILED
             messages = await runtime.thread("a", "t").messages()
             assert [m.role for m in messages] == ["user", "assistant", "tool", "tool"]
@@ -102,11 +102,11 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
             assert (await runtime.thread("a", "t").messages())[-1].content == "recovered"
 
 
-async def test_late_tool_completion_preserves_repaired_result() -> None:
+async def test_late_tool_completion_preserves_repaired_result(stores: RuntimeStores) -> None:
     """A timed-out worker can survive and finish after another worker repairs its run."""
     from actant.llm.messages import Message
     from actant.core import JSONObject
-    from actant.runtime.temporal.types import FinalizeRunInput, StartRunInput
+    from actant.runtime.temporal.types import FinalizeRunInput
     from actant.tools.calls import ToolCallRecord
 
     started, release = asyncio.Event(), asyncio.Event()
@@ -128,7 +128,6 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
     agent = AgentDefinition(
         id="a", name="a", persona="", llm=FakeLLM([]), tools=ToolRegistry([slow])
     )
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(
             stores=stores,
@@ -136,7 +135,8 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
             event_sink=Sink(),
         )
     )
-    await activities.runs.start_run(StartRunInput("a", "t", "r", 1))
+    await stores.threads.get_or_create("a", "t")
+    await stores.runs.create("a", "t", run_id="r", max_turns=1)
     record = ToolCallRecord(
         id="c",
         group_id="g",
@@ -149,9 +149,8 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
         args={},
         status=ToolCallStatus.RUNNING,
     )
-    await stores.messages.append_assistant_with_tool_calls(
-        "a",
-        "t",
+    await stores.runs.save_turn(
+        "r",
         "turn",
         Message(
             role="assistant",
@@ -172,7 +171,7 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
                 agent_id="a",
                 thread_id="t",
                 run_id="r",
-                outcome="failed",
+                outcome=RunOutcome.FAILED,
                 turn_count=1,
                 stop_reason="heartbeat timeout",
             )

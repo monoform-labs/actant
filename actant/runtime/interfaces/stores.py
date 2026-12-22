@@ -1,24 +1,23 @@
 """Runtime store interfaces.
 
-Temporal schedules execution. Thread transactions commit decisions and
-delivery obligations together with their application-facing projections.
+The rows are the truth: what was said, what ran, and what is still owed. Temporal is
+told of them by signals that carry no facts, and does the work.
 """
 
 from __future__ import annotations
 
-from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
 from typing import Protocol
 
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message
-from actant.runtime.interfaces.receipts import Due, ReceiptStore
 from actant.runtime.types.threads import (
     AgentRun,
     AgentThread,
     MessageRecord,
     RunStatus,
+    StoredTurn,
+    ThreadLinks,
 )
 from actant.infra.sandbox.store import SandboxStore
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -26,28 +25,42 @@ from collections.abc import Sequence
 
 
 class ThreadStore(Protocol):
-    async def get_or_create(self, agent_id: str, thread_id: str) -> AgentThread: ...
+    async def get_or_create(
+        self, agent_id: str, thread_id: str, links: ThreadLinks | None = None
+    ) -> AgentThread:
+        """The thread with ``links`` recorded, as ``MessageStore.enqueue`` does."""
+        ...
+
+    async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
+        """The queue's threads with something owed for that long, and for less than a day: a
+        message no run was opened for, or a run not settled. Also those with a person's answer
+        no workflow has taken, however old. One whose workflow is running may be among them."""
+        ...
+
+    async def cancel(self, agent_id: str, thread_id: str) -> str | None:
+        """Finish the open run as cancelled and take what is queued into the transcript, so
+        it starts nothing. The id of the cancelled run whose workflow may still be on it: the
+        same one however often this is made. ``KeyError``: no such thread."""
+        ...
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread: ...
 
-    async def update(self, thread: AgentThread) -> None: ...
-
-    async def list_children(self, thread_id: str) -> list[AgentThread]:
-        """Candidate children across agents. Check the parent identity before acting."""
-        ...
-
-    async def list_named(self, thread_id: str) -> list[AgentThread]:
-        """Every matching agent projection for this thread name."""
+    async def list_children(self, thread_id: str, run_id: str | None = None) -> list[AgentThread]:
+        """The thread's direct children, across agents; with ``run_id``, those that run
+        last sent work to."""
         ...
 
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]: ...
 
 
-class RunIdReserved(RuntimeError):
-    """A competing transaction may still publish this run ID or give it back."""
+class RunClosedError(RuntimeError):
+    """The run ended (a cancel, most often) before this write, which was not made."""
 
 
 class RunStore(Protocol):
+    """A thread's runs. Each write holds the thread's row, so a run's end and its last turn
+    never interleave: whichever is first decides."""
+
     async def create(
         self,
         agent_id: str,
@@ -56,26 +69,51 @@ class RunStore(Protocol):
         run_id: str,
         max_turns: int,
     ) -> AgentRun:
-        """Return the new run or the unchanged original on replay.
+        """Open the thread's run, for every message now queued; one still open is ended as
+        abandoned. If ``run_id`` exists already, that run, unchanged."""
+        ...
 
-        The minimum initial budget is one turn. A replay keeps the original
-        budget even if the requested limit changed.
-        A writer that cannot wait for another thread to finish reserving an
-        ID raises RunIdReserved. Never expose that thread's uncommitted run.
-        """
+    async def wanted(self, agent_id: str, thread_id: str, run_id: str) -> bool:
+        """Whether ``create_for_queued`` has a message to open this run for, or opened it."""
+        ...
+
+    async def create_for_queued(
+        self, agent_id: str, thread_id: str, *, run_id: str, max_turns: int
+    ) -> AgentRun | None:
+        """``create``, when a message is queued that no run was opened for; else ``None``."""
         ...
 
     async def get(self, run_id: str) -> AgentRun: ...
 
-    async def latest_id(self, agent_id: str, thread_id: str) -> str | None:
-        """The newest retained run ID, including a run that has already closed."""
+    async def save_turn(
+        self,
+        run_id: str,
+        turn_id: str,
+        answer: Message,
+        tool_calls: Sequence[ToolCallRecord],
+        *,
+        reminder: Message | None = None,
+    ) -> StoredTurn | None:
+        """Store a turn whole: the answer, its tool calls, the turn counts, and the
+        message ``reminder`` after them. ``None``, storing nothing, when the turn is stored
+        already; ``RunClosedError`` when the run has ended."""
         ...
-
-    async def update(self, run: AgentRun) -> None: ...
 
     async def finish(
         self, run_id: str, status: RunStatus, *, stop_reason: str | None = None
-    ) -> None: ...
+    ) -> AgentRun | None:
+        """End a run, with a result for each of its tool calls that has none. The run as it
+        ended: the first end stands. ``None``: no such run."""
+        ...
+
+    async def unsettled(self, agent_id: str, thread_id: str) -> list[AgentRun]:
+        """The thread's runs that have not been settled, oldest first."""
+        ...
+
+    async def settle(self, run_id: str) -> None:
+        """Nothing more is owed for this ended run: its parent knows, its cancel is cleaned
+        up."""
+        ...
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[AgentRun]:
         """A thread's runs, newest first: how a product finds what the last run delivered."""
@@ -83,6 +121,34 @@ class RunStore(Protocol):
 
 
 class MessageStore(Protocol):
+    async def enqueue(
+        self,
+        agent_id: str,
+        thread_id: str,
+        content: str | list[Block],
+        *,
+        tag: str | None = None,
+        key: str | None = None,
+        wake_cancelled: bool = True,
+        links: ThreadLinks | None = None,
+    ) -> bool:
+        """Store a message for the thread's next turn to take; queued messages are in no
+        transcript read. Repeating a ``key`` stores nothing and raises ``MessageConflict``
+        if the content or tag differs. False when the
+        thread was cancelled and not ``wake_cancelled``: the message is in the transcript,
+        and nothing should run for it. ``links`` are recorded with it, or
+        ``RunClosedError`` when their ``parent_run_id`` has ended."""
+        ...
+
+    async def queued(self, agent_id: str, thread_id: str) -> list[Message]:
+        """The messages no turn has taken, in the order they were sent."""
+        ...
+
+    async def take(self, messages: Sequence[Message], *, run_id: str, turn_id: str) -> None:
+        """Put queued messages at the transcript's end, in this order. One already taken
+        keeps its place. ``RunClosedError`` when the run has ended."""
+        ...
+
     async def append_user(
         self,
         agent_id: str,
@@ -96,6 +162,10 @@ class MessageStore(Protocol):
         reminder), so a turn attempted again finds what it already stored."""
         ...
 
+    async def tagged(self, run_id: str, tag: str) -> bool:
+        """Whether the run stored a message with this tag."""
+        ...
+
     async def append_compaction(
         self, agent_id: str, thread_id: str, block: CompactionBlock
     ) -> MessageRecord:
@@ -106,24 +176,6 @@ class MessageStore(Protocol):
         self, agent_id: str, thread_id: str, turn_id: str, message: Message
     ) -> MessageRecord: ...
 
-    async def append_assistant_with_tool_calls(
-        self,
-        agent_id: str,
-        thread_id: str,
-        turn_id: str,
-        message: Message,
-        tool_calls: Sequence[ToolCallRecord],
-    ) -> MessageRecord:
-        """Atomically persist an agent turn's assistant output and tool calls.
-
-        Writes the assistant message AND its tool-call records in one
-        transaction. Either both commit or neither — prevents the state
-        where the message claims a tool call that has no corresponding
-        ToolCallRecord (which produces a 400 from OpenAI on the next
-        turn).
-        """
-        ...
-
     async def append_tool_result(
         self,
         agent_id: str,
@@ -132,17 +184,7 @@ class MessageStore(Protocol):
         tool_call_id: str,
         name: str,
         result: object,
-    ) -> MessageRecord:
-        """Publish one JSON result per (agent, thread, call), including retries.
-
-        A JSON object is stored as supplied. A scalar or list is stored under
-        the key ``value`` as in existing transcripts.
-        """
-        ...
-
-    async def tool_result_ids(self, agent_id: str, thread_id: str) -> set[str]:
-        """Call IDs with a durable result in this transcript, including compacted history."""
-        ...
+    ) -> MessageRecord: ...
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
         """The full transcript, compaction rows included: for viewing and replay."""
@@ -159,17 +201,9 @@ class MessageStore(Protocol):
         compacted returns every row."""
         ...
 
-    async def context_ids(self, agent_id: str, thread_id: str, *, compact: bool) -> list[str]:
-        """The ordered immutable rows used by an ordinary or compacting model request."""
-        ...
-
 
 class ToolCallStore(Protocol):
     async def save(self, tc: ToolCallRecord) -> None: ...
-
-    async def insert_if_absent(self, tc: ToolCallRecord) -> bool:
-        """Reserve this call ID without displacing a prior call, in any thread."""
-        ...
 
     async def update_status(
         self,
@@ -183,17 +217,11 @@ class ToolCallStore(Protocol):
         """Atomically update a nonterminal call; terminal outcomes are immutable."""
         ...
 
-    async def finish_waiting(
-        self,
-        tc_id: str,
-        status: ToolCallStatus,
-        *,
-        result: object,
-    ) -> bool:
-        """Atomically finish a WAITING call; return whether this caller won."""
-        ...
-
     async def get(self, tc_id: str) -> ToolCallRecord: ...
+
+    async def answer(self, tc_id: str, resolution: JSONObject) -> None:
+        """Store a person's answer to a waiting call; the first stands."""
+        ...
 
     async def get_group(self, group_id: str) -> list[ToolCallRecord]: ...
 
@@ -202,9 +230,7 @@ class ToolCallStore(Protocol):
     async def get_open_for_thread(self, agent_id: str, thread_id: str) -> list[ToolCallRecord]: ...
 
 
-class ThreadProjections(Protocol):
-    """The projections that change together at a run boundary."""
-
+class RuntimeStores(Protocol):
     @property
     def threads(self) -> ThreadStore: ...
 
@@ -216,47 +242,6 @@ class ThreadProjections(Protocol):
 
     @property
     def tool_calls(self) -> ToolCallStore: ...
-
-
-@dataclass(frozen=True, slots=True)
-class LockedThread:
-    agent_id: str
-    thread_id: str
-    threads: ThreadStore
-    runs: RunStore
-    messages: MessageStore
-    tool_calls: ToolCallStore
-    receipts: ReceiptStore
-    group: object = field(default_factory=object, repr=False, compare=False)
-
-
-# Workflow code uses the key without importing a concrete store.
-Identity = tuple[str, str]
-
-
-class RuntimeStores(ThreadProjections, Protocol):
-    def thread_transactions(
-        self, identities: Sequence[Identity]
-    ) -> AbstractAsyncContextManager[dict[Identity, LockedThread]]:
-        """Lock related identities in a canonical order and publish their writes together."""
-        ...
-
-    async def due_receipts(self, kind: str, scope: str, *, before: float, limit: int) -> list[Due]:
-        """Find work to recheck within a thread transaction, oldest due first."""
-        ...
-
-    def thread_transaction(
-        self, agent_id: str, thread_id: str
-    ) -> AbstractAsyncContextManager[LockedThread]:
-        """Serialize this thread's writers and commit their projections together.
-
-        The thread exists when the block starts. Use the yielded stores only
-        in this task and only inside this block. Never hold the transaction
-        across a model, tool or callback. For more than one thread, use
-        ``thread_transactions``. Reacquiring a held key, locking out of
-        order and nesting SQLite writers can deadlock.
-        """
-        ...
 
     @property
     def sandboxes(self) -> SandboxStore:

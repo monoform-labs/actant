@@ -1,9 +1,41 @@
 """Route descendant events using durable thread parent links."""
 
+import asyncio
+from collections.abc import AsyncGenerator
+from copy import deepcopy
+
 from actant.core import JSONObject
 from actant.runtime.events.publisher import EventSink
 from actant.runtime.interfaces.stores import ThreadStore
 from actant.runtime.types.threads import AgentThread
+
+
+class EventBroker:
+    """The demo runs its server and worker in one process. Use Redis or NATS across several."""
+
+    def __init__(self) -> None:
+        self.events: dict[str, list[JSONObject]] = {}
+        self._subscribers: dict[str, list[asyncio.Queue[JSONObject]]] = {}
+
+    async def publish(self, channel: str, event: JSONObject) -> None:
+        # Stage independent snapshots before publishing to the unbounded queues.
+        history = deepcopy(event)
+        deliveries = [(queue, deepcopy(history)) for queue in self._subscribers.get(channel, [])]
+        self.events.setdefault(channel, []).append(history)
+        for queue, snapshot in deliveries:
+            queue.put_nowait(snapshot)
+
+    async def subscribe(self, channel: str) -> AsyncGenerator[JSONObject, None]:
+        queue: asyncio.Queue[JSONObject] = asyncio.Queue()
+        self._subscribers.setdefault(channel, []).append(queue)
+        try:
+            while True:
+                yield await queue.get()
+        finally:
+            subscribers = self._subscribers[channel]
+            subscribers.remove(queue)
+            if not subscribers:
+                del self._subscribers[channel]
 
 
 class DemoEvents:

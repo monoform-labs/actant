@@ -8,27 +8,13 @@ dataclasses) and no live runtime objects (stores, hooks, agents).
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import timedelta
 from enum import StrEnum
 from typing import Any, Literal
 
-from actant.infra.sandbox.access import SandboxAccess
+from actant.runtime.types.threads import RunOutcome
 
 
 # === Configuration ===
-
-
-def positive_duration(seconds: float) -> timedelta:
-    """The worker and the durable lease both need a representable positive timeout."""
-    if type(seconds) not in (float, int):
-        raise ValueError("expected a numeric timeout in seconds")
-    try:
-        value = timedelta(seconds=seconds)
-    except (ValueError, OverflowError) as error:
-        raise ValueError("timeout is outside the supported duration range") from error
-    if value <= timedelta(0):
-        raise ValueError("activity timeouts must be positive")
-    return value
 
 
 @dataclass(frozen=True)
@@ -37,11 +23,10 @@ class ActivityTimeouts:
 
     Each is the activity's ``start_to_close_timeout``: a tool that opens a sandbox
     needs at least the sandbox's own open budget here. A run completion handler has
-    ``tool_s`` too. A tool call that stops
+    ``tool_s`` too. A tool call (its admission and what follows a run, too) that stops
     heartbeating for ``tool_heartbeat_s`` is treated as lost (its worker died), and a
-    model turn for ``turn_heartbeat_s``. The heartbeat cadence adapts to shorter
-    limits. Allow for network latency and the longest interval that application
-    code might block the event loop.
+    model turn or a compaction for ``turn_heartbeat_s``; set each longer than the activity's own beat,
+    every ``actant.infra.temporal.HEARTBEAT_EVERY_S``.
     """
 
     turn_s: float = 600.0
@@ -52,13 +37,8 @@ class ActivityTimeouts:
 
     def __post_init__(self) -> None:
         limits = (self.turn_s, self.compact_s, self.tool_s)
-        for seconds in (*limits, self.tool_heartbeat_s, self.turn_heartbeat_s):
-            positive_duration(seconds)
-
-
-#: The ``ApplicationError`` type a thread fails with when ``CompactionConfig.summarizer``
-#: names a client its worker never registered.
-UNREGISTERED_SUMMARIZER = "UnregisteredSummarizer"
+        if min(*limits, self.tool_heartbeat_s, self.turn_heartbeat_s) <= 0:
+            raise ValueError("activity timeouts must be positive")
 
 
 @dataclass(frozen=True)
@@ -151,8 +131,6 @@ class TemporalRuntimeConfig:
     address: str = "localhost:7233"
     namespace: str = "default"
     task_queue: str = "actant-runtime"
-    # Namespaces workflow IDs. Custom prefixes and ambiguous names are encoded.
-    # Use the ID returned by send_message or submit_message as the handle.
     workflow_id_prefix: str = "actant-thread"
     max_turns_per_run: int | None = None
     # Allow active activities to finish before worker shutdown requests cancellation.
@@ -178,6 +156,14 @@ class TemporalRuntimeConfig:
     # How long a model turn, a compaction and a tool call may each run. Copied
     # into ``ThreadInput`` like ``interleave_inbox``.
     activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
+    # How often a worker looks for its queue's threads that are owed something and have no
+    # workflow (a message never woke them, or their workflow was ended from outside), and
+    # how long it has to have been owed.
+    attend_every_s: float = 60.0
+
+    def __post_init__(self) -> None:
+        if self.attend_every_s <= 0:
+            raise ValueError("attend_every_s must be positive")
 
 
 # === Names ===
@@ -194,17 +180,17 @@ class ActivityName(StrEnum):
 
     START_RUN = "start_run"
     RUN_TURN = "run_turn"
-    CLAIM_INBOX = "claim_inbox"
     COMPACT_CONTEXT = "compact_context"
     SUMMARIZE_CONTEXT = "summarize_context"
     STORE_SUMMARY = "store_summary"
     ADMIT_TOOL = "admit_tool"
     EXECUTE_TOOL = "execute_tool"
     RESOLVE_TOOL = "resolve_tool"
-    SUMMARY_READY = "summary_ready"
     FINALIZE_TOOL_GROUP = "finalize_tool_group"
     FINALIZE_RUN = "finalize_run"
     NOTIFY_RUN_COMPLETED = "notify_run_completed"
+    UNSETTLED_RUNS = "unsettled_runs"
+    SETTLE_RUN = "settle_run"
     APPLY_THREAD_CANCELLATION = "apply_thread_cancellation"
 
 
@@ -217,25 +203,12 @@ class SignalName(StrEnum):
     them even when the workflow has not reached its wait condition yet.
     """
 
-    INBOUND = "inbound"
+    WAKE = "wake"
     CANCEL = "cancel"
-    CANCEL_RUN = "cancel_run"
     RESOLVE_TOOL = "resolve_tool"
 
 
 # === Outcomes ===
-
-
-class RunOutcome(StrEnum):
-    COMPLETED = "completed"
-    EXHAUSTED = "exhausted"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
-class ThreadOutcome(StrEnum):
-    STOPPED = "stopped"
-    CANCELLED = "cancelled"
 
 
 class AdmitDecision(StrEnum):
@@ -261,35 +234,9 @@ class ExecuteStatus(StrEnum):
 
     COMPLETED = "completed"
     FAILED = "failed"
-    PENDING = "pending"
 
 
 # === Workflow input ===
-
-
-@dataclass(frozen=True)
-class InboundMessage:
-    """Payload for the ``inbound`` workflow signal.
-
-    ``content`` mirrors the existing ``send_message`` API: either a plain
-    string or a list of multimodal content blocks.
-    """
-
-    content: str | list[dict[str, Any]]
-    source: str = "user"
-    correlation_id: str | None = None
-    # Stored on the message; ``CompactionConfig.keep`` names tags to keep.
-    tag: str | None = None
-    # The caller's operation key survives closure in the thread receipt.
-    key: str | None = None
-    # Absent on signals scheduled before durable admission.
-    request_id: str | None = None
-    position: int | None = None
-
-    @property
-    def legacy(self) -> bool:
-        """Only signals with neither field predate durable admission."""
-        return self.request_id is None and self.position is None
 
 
 @dataclass(frozen=True)
@@ -297,23 +244,13 @@ class ThreadInput:
     agent_id: str
     thread_id: str
     max_turns_per_run: int | None = None
-    #: Set when this thread is a subagent of another; recorded on the thread
-    #: row so its tools see ``CallContext.parent_thread_id``.
-    parent_thread_id: str | None = None
     external_resolution_timeout_seconds: int = 7 * 24 * 60 * 60
-    # Carry-forward state for continue_as_new. Empty on initial start.
-    carry_inbox: list[InboundMessage] = field(default_factory=list)
-    # Appended after carry_inbox to preserve the positional shape of the
-    # pre-0.1 payload while still carrying client configuration into the
-    # deterministic workflow.
     history_size_threshold: int = 5_000
     # Thread-level workflow state that must survive continue-as-new. The
     # per-agent-run turn budget intentionally does not carry forward.
     turn_count_total: int = 0
     # Deliver messages that arrive mid-run on the run's next turn, after the
     # previous turn's tool results, instead of holding them for the next run.
-    # Last and defaulted, like every field after carry_inbox: a history
-    # recorded before it existed decodes to False and replays the old path.
     interleave_inbox: bool = False
     # Model-context compaction for this thread; ``None`` never compacts. Last
     # and defaulted for the same reason as ``interleave_inbox``.
@@ -321,19 +258,10 @@ class ThreadInput:
     # Last and defaulted likewise: a history recorded before it existed decodes
     # to the defaults, which are the timeouts it ran with.
     activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
-    #: The id of a sandbox a product opened that this thread works in (recorded on the
-    #: thread as ``AgentThread.sandbox_id``); ``None`` gives it a sandbox of its own.
-    sandbox_id: str | None = None
-    #: What this thread may write in its sandbox (recorded on the thread as
-    #: ``AgentThread.sandbox_access``); ``None``: the agent definition's.
-    sandbox_access: SandboxAccess | None = None
     #: JSON its starter gives each of this run's tool calls (``CallContext.context``): what a
     #: tool would otherwise query its starter's workflow for, which a busy workflow refuses
     #: once its query buffer is full. Kept across ``continue_as_new``.
     context: dict[str, Any] = field(default_factory=dict)
-    #: The keys of the keyed messages the execution before took (``InboundMessage.key``),
-    #: carried across ``continue_as_new`` like ``carry_inbox``. Last and defaulted.
-    carry_keys: list[str] = field(default_factory=list)
 
 
 # === Activity I/O ===
@@ -345,23 +273,9 @@ class StartRunInput:
     thread_id: str
     run_id: str
     max_turns: int | None
-    parent_thread_id: str | None = None
-    sandbox_id: str | None = None
-    sandbox_access: SandboxAccess | None = None
     #: ``CompactionConfig.summarizer``, checked before the run opens: a name the worker
     #: never registered fails the thread once, rather than every run that compacts.
     summarizer: str | None = None
-    # An absent batch keeps the original local and legacy start contract.
-    opening: list[InboundMessage] | None = None
-
-
-@dataclass(frozen=True)
-class ClaimInboxInput:
-    agent_id: str
-    thread_id: str
-    run_id: str
-    batch_id: str
-    messages: list[InboundMessage]
 
 
 @dataclass(frozen=True)
@@ -369,16 +283,6 @@ class StartedRun:
     turn_count: int
     max_turns: int
     error: str | None = None
-    # No run was opened. The workflow must report a delivery failure.
-    conflict: bool = False
-    # A reordered wake can recover earlier input. A stale wake opens no run.
-    opening: list[InboundMessage] | None = None
-    skipped: bool = False
-    cancelled: bool = False
-    # Earlier histories drained legacy signals without scheduling a claim.
-    claim_interleaved: bool = False
-    # A released input can precede independent work covered by the same wake.
-    deferred: list[InboundMessage] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -386,9 +290,15 @@ class FinalizeRunInput:
     agent_id: str
     thread_id: str
     run_id: str
-    outcome: str  # RunOutcome value
+    outcome: RunOutcome
     turn_count: int
     stop_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class FinalizedRun:
+    outcome: RunOutcome  # as the run's row has it: a cancel may have come first
+    notify: bool  # a completion handler is still to be told, by ``notify_run_completed``
 
 
 @dataclass(frozen=True)
@@ -398,27 +308,20 @@ class RunTurnInput:
     run_id: str
     turn_id: str
     turn_index: int
-    # Inbox messages to apply before the turn. Only non-empty on the first
-    # turn of a run, unless the thread sets ``interleave_inbox``: then any
-    # turn carries whatever arrived since the previous one.
-    new_messages: list[InboundMessage] = field(default_factory=list)
-    # How many text-only turns this run has already answered with a
-    # reminder. Only meaningful for ``completion="terminal"`` agents.
-    text_only_turns: int = 0
+    # Take the thread's queued messages before the model call: a run's first turn, and
+    # every turn of a thread with ``interleave_inbox``.
+    take_queued: bool = False
     # The thread's compaction limits; ``None`` never measures the request.
     context_compaction: CompactionConfig | None = None
     # Set when the workflow calls this turn again after compacting for it:
-    # the turn must not ask to compact twice. Eligibility is checked again.
+    # the turn gate already admitted it, and it must not ask to compact twice.
     compacted: bool = False
     # A background summary that is ready: stored as the compaction row before
     # anything else this turn does (``ContextSummary``).
     summary: ContextSummary | None = None
-    # A previous attempt measured this turn. The retry can carry a larger
-    # batch after a summary. This flag confers no authority to call a model.
+    # The turn gate already admitted this turn (it is run again after waiting
+    # on a background summary); it is measured again.
     admitted: bool = False
-    # One-based within this run. Older scheduled activities have only the
-    # thread-wide turn_index, which may include several completed runs.
-    run_turn_index: int | None = None
 
 
 @dataclass(frozen=True)
@@ -435,11 +338,11 @@ class CompactionTrigger:
     tokens: int
     images: int
     carried: list[str] = field(default_factory=list)
-    # The last stored message the summary replaces. Older foreground
-    # triggers use the carried messages to infer this boundary.
+    # A background trigger's boundary: the last stored message the summary
+    # replaces. Later messages are all kept when it is stored.
     through: str | None = None
-    # Includes the last summary and the exact ordered prefix being replaced.
-    source_revision: str | None = None
+    # The compaction the request was built on: a later one has already done this.
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -473,7 +376,7 @@ class SummaryJob:
     summarize, and how long the summary call may take."""
 
     compact: CompactContextInput
-    compact_s: float
+    timeouts: ActivityTimeouts
 
 
 @dataclass(frozen=True)
@@ -483,13 +386,6 @@ class StoreSummaryInput:
     run_id: str
     summary: ContextSummary
     config: CompactionConfig = field(default_factory=CompactionConfig)
-
-
-@dataclass(frozen=True)
-class CompactionOutcome:
-    message_id: str
-    tokens_after: int
-    images_after: int
 
 
 @dataclass(frozen=True)
@@ -513,11 +409,10 @@ class TurnResult:
     turn_id: str
     turn_index: int
     tool_calls: list[ToolCallSpec] = field(default_factory=list)
-    # ``reminded``: a ``completion="terminal"`` agent answered without tool
-    # calls, the activity appended the reminder, and the run continues.
-    # ``stop_reason``: the run ends as exhausted -- that agent answered without
-    # tool calls twice, or the worker's turn gate refused the turn.
-    reminded: bool = False
+    # The run goes on though the turn asked for no tools.
+    goes_on: bool = False
+    # Why the run ends as exhausted: a task agent stopped without finishing, or the
+    # worker's turn gate refused the turn.
     stop_reason: str | None = None
     # The request this turn would send crosses a compaction limit. Nothing
     # was sent: the workflow compacts, then runs the turn again.
@@ -525,34 +420,6 @@ class TurnResult:
     # The request passed ``CompactionConfig.background``: the turn ran, and the
     # workflow starts a summary beside the next turns if none is running.
     summarize: CompactionTrigger | None = None
-    # The winning model request only covered a prefix of this batch.
-    unconsumed: int = 0
-    # A gate refusal consumes no model turn. Older payloads used stop_reason alone.
-    held: bool = False
-    # A durable stop won before a decision. The driver must run cancellation cleanup.
-    cancelled: bool = False
-
-
-@dataclass(frozen=True)
-class ToolGroupInput:
-    agent_id: str
-    thread_id: str
-    run_id: str
-    turn_id: str
-    group_id: str
-    call_ids: list[str]
-
-    @classmethod
-    def for_turn(cls, payload: ThreadInput, turn: TurnResult) -> ToolGroupInput:
-        first = turn.tool_calls[0]
-        return cls(
-            payload.agent_id,
-            payload.thread_id,
-            first.run_id,
-            turn.turn_id,
-            first.group_id,
-            [c.id for c in turn.tool_calls],
-        )
 
 
 @dataclass(frozen=True)
@@ -561,24 +428,17 @@ class AdmitInput:
     thread_id: str
     run_id: str
     tool_call_id: str
-    allow_wait: bool = True
 
 
 @dataclass(frozen=True)
 class AdmitOutcome:
-    """The winning admission. Application errors are stored as denials.
-
-    Storage errors propagate so the workflow can repair the whole group.
-    """
+    """Whether a call may run. What the tool's own check raises refuses it, as ``reason``."""
 
     tool_call_id: str
-    decision: str  # AdmitDecision value
+    decision: AdmitDecision
     reason: str | None = None
-    # Set when ``decision == WAIT``; the prompt the external resolver
-    # should display / use. Surfaces to ``on_tool_waiting`` hook.
+    # With ``AWAIT_HUMAN``: what the person is asked.
     wait_request: dict[str, Any] | None = None
-    # A stop can arrive while the host is publishing the approval prompt.
-    cancelled: bool = False
 
 
 @dataclass(frozen=True)
@@ -593,55 +453,27 @@ class ExecuteInput:
 
 @dataclass(frozen=True)
 class ExecuteOutcome:
-    """The saved outcome, or PENDING for a concurrent direct caller during invocation.
-
-    User code failures become results. Infrastructure failures can trigger activity retries.
-    """
+    """How a call ended. What the tool raises is a ``FAILED`` call, its error the result."""
 
     tool_call_id: str
-    status: str  # ExecuteStatus value
+    status: ExecuteStatus
     terminal: bool = False
 
 
 @dataclass(frozen=True)
-class DeferredToolResolution:
-    """External input delivered durably to a thread workflow."""
-
-    tool_call_id: str
-    approved: bool | None = None
-    answer: str = ""
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class ResolveToolInput:
-    """Persist a deferred tool result after its workflow is awakened.
-
-    ``resolution=None`` represents expiration of the durable workflow wait.
-    """
+    """Apply the answer on the call's row; with none there, the wait expired."""
 
     agent_id: str
     thread_id: str
     run_id: str
     tool_call_id: str
-    resolution: DeferredToolResolution | None
 
 
 @dataclass(frozen=True)
-class ApplyThreadCancellationInput:
-    """Thread-level cancel cleanup.
-
-    Idempotent. Walks open ``tool_calls`` and writes the
-    ``session_cancelled`` placeholder so the LLM transcript invariant
-    holds. Sets ``thread.status = CANCELLED`` and clears
-    ``active_run_id`` if the cancelled run still owns the thread. A
-    replacement run must keep its calls, descendants and sandbox.
-    """
-
+class ThreadRef:
     agent_id: str
     thread_id: str
-    # Older histories and cancellation before a run starts have no owner.
-    run_id: str | None = None
 
 
 # === Query views ===
@@ -651,9 +483,8 @@ class ApplyThreadCancellationInput:
 class ThreadStateView:
     agent_id: str
     thread_id: str
-    #: None when read from the stores, which cannot see a running
-    #: workflow's queue. Only a live workflow knows its own depth.
-    inbox_size: int | None
+    #: The messages no turn has taken.
+    inbox_size: int
     turn_count_total: int
     current_run_id: str | None
     cancelled: bool

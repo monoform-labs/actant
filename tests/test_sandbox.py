@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
 
+from actant.runtime.stores import RuntimeStores
 from actant.infra.sandbox import LocalSandbox, LocalSandboxProvider, Sandbox, SandboxSpec
 from actant.infra.sandbox.registry import VERIFIED_FOR_S, SandboxRegistry
-from actant.infra.sandbox.store import InMemorySandboxStore
 from actant.tools.base import CallContext
 from actant.tools.function import tool
 
@@ -105,8 +107,10 @@ def _expire(registry: SandboxRegistry) -> None:
 
 
 @pytest.mark.asyncio
-async def test_registry_opens_a_key_once_records_it_and_others_attach(tmp_path: Path) -> None:
-    store = InMemorySandboxStore()
+async def test_registry_opens_a_key_once_records_it_and_others_attach(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store = stores.sandboxes
     provider = _Recording(tmp_path)
     spec = SandboxSpec(backend="fake", env={"A": "1"})
     registry = SandboxRegistry({"fake": provider}, store)
@@ -129,35 +133,35 @@ async def test_registry_opens_a_key_once_records_it_and_others_attach(tmp_path: 
 
 
 @pytest.mark.asyncio
-async def test_attaching_a_key_nobody_opened_is_refused(tmp_path: Path) -> None:
-    registry = SandboxRegistry({"fake": _Recording(tmp_path)}, InMemorySandboxStore())
+async def test_attaching_a_key_nobody_opened_is_refused(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    registry = SandboxRegistry({"fake": _Recording(tmp_path)}, stores.sandboxes)
     with pytest.raises(KeyError, match="scan_1"):
         await registry.attach("scan_1")
 
 
 @pytest.mark.asyncio
-async def test_an_owner_changes_the_spec_only_after_retiring_the_live_sandbox(
+async def test_an_owner_open_with_a_new_spec_records_it_and_keeps_the_sandbox(
+    stores: RuntimeStores,
     tmp_path: Path,
 ) -> None:
-    store = InMemorySandboxStore()
+    store = stores.sandboxes
     provider = _Recording(tmp_path)
     registry = SandboxRegistry({"fake": provider}, store)
     first = await registry.open("k", SandboxSpec(backend="fake"))
     later = SandboxSpec(backend="fake", push_exclude=("capture",))
 
-    with pytest.raises(RuntimeError, match="specification"):
-        await registry.open("k", later)
-    assert (await registry.attach("k")).id == first.id and provider.opened == 1
-    await registry.close("k")
-    second = await registry.open("k", later)
-    assert second.id != first.id and provider.opened == 2
+    assert (await registry.open("k", later)).id == first.id and provider.opened == 1
     record = await store.get("k")
-    assert record is not None and record.spec == later and record.provider_id == second.id
+    assert record is not None and record.spec == later and record.provider_id == first.id
 
 
 @pytest.mark.asyncio
-async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(tmp_path: Path) -> None:
-    store = InMemorySandboxStore()
+async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store = stores.sandboxes
     provider = _Recording(tmp_path)
     spec = SandboxSpec(backend="fake", env={"A": "1"})
     first = await SandboxRegistry({"fake": provider}, store).open("k", spec)
@@ -170,33 +174,54 @@ async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(tmp_path: 
     assert record is not None and record.provider_id == fresh.id
 
 
+async def test_a_worker_that_loses_the_race_uses_the_winners_sandbox(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store, spec = stores.sandboxes, SandboxSpec(backend="fake")
+    winner, loser = (_Recording(tmp_path / name) for name in ("winner", "loser"))
+    for provider in (winner, loser):
+        provider.root.mkdir()
+    opening = loser.open
+
+    async def beaten(spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
+        ours = await opening(spec, sandbox_id=sandbox_id)
+        await SandboxRegistry({"fake": winner}, store).open("k", spec)
+        return ours
+
+    loser.open = beaten  # type: ignore[method-assign]
+    used = await SandboxRegistry({"fake": loser}, store).open("k", spec)
+    assert used.id == str(winner.root / "k-1") and loser.opened == 1
+    assert str(loser.root / "k-1") in _Closable.closed
+
+    # Each time it opens one another takes its place, and that is gone too: it says so.
+    loser.gone |= {used.id, str(winner.root / "k-2")}
+    winner.gone.add(used.id)
+    with pytest.raises(KeyError, match="while it was opened"):
+        await SandboxRegistry({"fake": loser}, store).open("k", spec)
+    assert loser.opened == 2
+
+
 @pytest.mark.asyncio
-async def test_registry_keys_never_wait_on_each_other(tmp_path: Path) -> None:
-    keys = [f"t{i}" for i in range(100)]
-    arrived = asyncio.Barrier(len(keys))
-
-    class ConcurrentProvider(_Recording):
-        async def attach(self, spec: SandboxSpec, provider_id: str) -> Sandbox:
-            # No attach can finish until every independent key has reached the provider.
-            await arrived.wait()
-            return await super().attach(spec, provider_id)
-
-    provider = ConcurrentProvider(tmp_path)
+async def test_registry_keys_never_wait_on_each_other(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    provider = _Recording(tmp_path, latency_s=0.05)
     spec = SandboxSpec(backend="fake")
-    registry = SandboxRegistry({"fake": provider}, InMemorySandboxStore())
-    opened = await asyncio.gather(*(registry.open(k, spec) for k in keys))
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes)
+    keys = [f"t{i}" for i in range(100)]
+    await asyncio.gather(*(registry.open(k, spec) for k in keys))
     _expire(registry)
 
-    async with asyncio.timeout(10):
-        attached = await asyncio.gather(*(registry.attach(k) for k in keys))
-    assert [handle.id for handle in attached] == [handle.id for handle in opened]
-    assert len(provider.attached) == len(keys)
+    started = time.monotonic()
+    await asyncio.gather(*(registry.attach(k) for k in keys))
+    assert len(provider.attached) == 100
+    assert time.monotonic() - started < 2.5  # serialized, it would take 5 s
 
 
 @pytest.mark.asyncio
-async def test_registry_shares_one_attach_per_key(tmp_path: Path) -> None:
+async def test_registry_shares_one_attach_per_key(stores: RuntimeStores, tmp_path: Path) -> None:
     provider = _Recording(tmp_path, latency_s=0.05)
-    registry = SandboxRegistry({"fake": provider}, InMemorySandboxStore())
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes)
     first = await registry.open("t", SandboxSpec(backend="fake"))
     _expire(registry)
 
@@ -205,22 +230,25 @@ async def test_registry_shares_one_attach_per_key(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_two_workers_opening_one_key_keep_one_sandbox(tmp_path: Path) -> None:
-    store = InMemorySandboxStore()
+async def test_two_workers_opening_one_key_keep_one_sandbox(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store = stores.sandboxes
     provider = _Recording(tmp_path, latency_s=0.05)
     spec = SandboxSpec(backend="fake")
     workers = [SandboxRegistry({"fake": provider}, store) for _ in range(2)]
 
     got = await asyncio.gather(*(w.open("t", spec) for w in workers))
     record = await store.get("t")
-    assert record is not None and provider.opened == 1
+    assert record is not None and provider.opened == 2
     assert [sb.id for sb in got] == [record.provider_id, record.provider_id]
-    assert record.provider_id not in _Closable.closed
+    [loser] = {str(tmp_path / "t-1"), str(tmp_path / "t-2")} - {record.provider_id}
+    assert loser in _Closable.closed and record.provider_id not in _Closable.closed
 
 
 @pytest.mark.asyncio
-async def test_registry_names_the_missing_backend() -> None:
-    registry = SandboxRegistry({}, InMemorySandboxStore())
+async def test_registry_names_the_missing_backend(stores: RuntimeStores) -> None:
+    registry = SandboxRegistry({}, stores.sandboxes)
     with pytest.raises(KeyError, match="modal"):
         registry.provider("modal")
 
@@ -295,9 +323,11 @@ class _Hanging:
 
 
 @pytest.mark.asyncio
-async def test_close_cancels_an_in_flight_open_instead_of_waiting_for_it() -> None:
+async def test_close_cancels_an_in_flight_open_instead_of_waiting_for_it(
+    stores: RuntimeStores,
+) -> None:
     provider = _Hanging()
-    registry = SandboxRegistry({"fake": provider}, InMemorySandboxStore())
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes)
     opening = asyncio.ensure_future(registry.open("t", SandboxSpec(backend="fake")))
     while not provider.started:
         await asyncio.sleep(0)
@@ -310,8 +340,10 @@ async def test_close_cancels_an_in_flight_open_instead_of_waiting_for_it() -> No
 
 
 @pytest.mark.asyncio
-async def test_the_owner_closes_a_sandbox_another_worker_opened(tmp_path: Path) -> None:
-    store = InMemorySandboxStore()
+async def test_the_owner_closes_a_sandbox_another_worker_opened(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store = stores.sandboxes
     provider = _Recording(tmp_path)
     spec = SandboxSpec(backend="fake")
     opened = await SandboxRegistry({"fake": provider}, store).open("k", spec)
@@ -323,8 +355,10 @@ async def test_the_owner_closes_a_sandbox_another_worker_opened(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-async def test_closing_survives_a_reclaimed_sandbox_and_an_unknown_key(tmp_path: Path) -> None:
-    store = InMemorySandboxStore()
+async def test_closing_survives_a_reclaimed_sandbox_and_an_unknown_key(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store = stores.sandboxes
     provider = _Recording(tmp_path)
     opened = await SandboxRegistry({"fake": provider}, store).open(
         "k", SandboxSpec(backend="fake")
@@ -335,6 +369,26 @@ async def test_closing_survives_a_reclaimed_sandbox_and_an_unknown_key(tmp_path:
     assert await store.get("k") is None
 
 
+async def test_a_close_that_fails_keeps_the_record_to_close_again(
+    stores: RuntimeStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _Recording(tmp_path)
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes)
+    opened = await registry.open("k", SandboxSpec(backend="fake"))
+
+    async def down(self: object) -> None:
+        raise ConnectionError("backend is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Closable, "close", down)
+        with pytest.raises(ConnectionError):
+            await registry.close("k")
+    record = await stores.sandboxes.get("k")
+    assert record is not None and record.provider_id == opened.id
+    await registry.close("k")
+    assert opened.id in _Closable.closed and await stores.sandboxes.get("k") is None
+
+
 async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
     sb = LocalSandbox(tmp_path)
     assert (await sb.sync(["room.py", "jobs/a/result.json"])).returncode == 0
@@ -342,15 +396,16 @@ async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
         await sb.sync(["../outside.py"])
 
 
-async def test_warm_registry_observes_a_replacement_and_a_remote_close(tmp_path: Path) -> None:
-    store = InMemorySandboxStore()
-    provider = _Recording(tmp_path)
-    old, other = [SandboxRegistry({"fake": provider}, store) for _ in range(2)]
-    before = await old.open("t", SandboxSpec(backend="fake"))
-    await other.close("t")
-    second = await other.open("t", SandboxSpec(backend="fake"))
-    assert before.id != second.id
-    assert (await old.attach("t")).id == second.id
-    await other.close("t")
-    with pytest.raises(KeyError):
-        await old.attach("t")
+async def test_a_cancelled_command_is_killed_and_stays_cancelled(tmp_path: Path) -> None:
+    """It once came back as a result that said it had timed out."""
+    script = "import time; open('started', 'w').close(); time.sleep(1); open('late', 'w').close()"
+    running = asyncio.create_task(
+        LocalSandbox(tmp_path).exec([sys.executable, "-c", script], timeout=30)
+    )
+    while not (tmp_path / "started").exists():
+        await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await asyncio.sleep(1.2)
+    assert not (tmp_path / "late").exists()

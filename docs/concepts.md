@@ -20,8 +20,8 @@ execute its activities. The client process and worker process may be separate.
 ### Agent thread
 
 A thread is the durable address `(agent_id, thread_id)`. One
-`AgentThreadWorkflow` owns that address, serializes its work, and remains alive
-between runs. New messages are signals to the same workflow.
+`AgentThreadWorkflow` owns that address and serializes its work. It closes when nothing is
+queued; the next message is stored, then wakes it or starts it again under the same id.
 
 The thread is the right unit for cancellation, live state queries, conversation
 history, and parent/child relationships.
@@ -55,12 +55,11 @@ Calls emitted by the same turn are admitted in parallel. Allowed and waiting
 calls are then processed concurrently, and their results are finalized as one
 tool group before the next agent turn.
 
-### Projection stores
+### Stores
 
-Temporal is the coordination source of truth. Runtime stores are readable
-projections of threads, runs, messages, and tool calls. They make APIs,
-UIs, audits, and recovery practical without replaying a workflow history for
-every read.
+The stores are the record of threads, runs, messages and tool calls, and of what is still
+owed for them. Temporal decides when each step runs. A signal only says to look again, so
+one that is lost costs time, not work.
 
 The runtime writes conversation projections. Hooks announce events; they should
 not write duplicate messages.

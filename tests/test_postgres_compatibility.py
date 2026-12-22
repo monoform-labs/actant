@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
@@ -15,10 +16,9 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from runtime_fixtures import postgres_stores
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from actant.infra.assets import AssetReference
 from actant.cli import invalid_block_rows
@@ -32,7 +32,7 @@ from actant.infra.blocks import (
 )
 from actant.tools.base import ToolResult
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
-from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores
+from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
 from actant.runtime.types.threads import RunStatus
 from actant.infra.sandbox import SandboxSpec
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -45,19 +45,23 @@ def postgres_schema() -> str:
 
 @pytest.fixture
 async def stores(postgres_schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
-    async with postgres_stores(postgres_schema) as backend:
-        yield backend
-
-
-async def test_failed_schema_creation_leaves_the_existing_store_intact(
-    stores: SQLAlchemyRuntimeStores, postgres_schema: str
-) -> None:
-    original = await stores.threads.get_or_create("a", "t")
-    with pytest.raises(DBAPIError) as collision:
-        async with postgres_stores(postgres_schema):
-            pytest.fail("a second test must never share an existing schema")
-    assert getattr(collision.value.orig, "sqlstate", None) == "42P06"  # duplicate_schema
-    assert await stores.threads.get_or_create("a", "t") == original
+    raw = os.environ.get("ACTANT_TEST_POSTGRES_URL")
+    if not raw:
+        pytest.skip("requires disposable ACTANT_TEST_POSTGRES_URL")
+    url = make_url(raw)
+    if url.host not in {"localhost", "127.0.0.1"} or url.database != "actant_core_test":
+        raise ValueError("test requires local actant_core_test database")
+    schema = postgres_schema
+    engine = create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all)
+        yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
 
 
 async def test_typed_blocks_usage_and_tool_results_round_trip(
@@ -89,7 +93,7 @@ async def test_typed_blocks_usage_and_tool_results_round_trip(
         cache_read_tokens=5,
         tool_calls=[ToolCall(id="c", function=ToolCallFunction(name="look", arguments="{}"))],
     )
-    await stores.messages.append_assistant_with_tool_calls("a", "t", "turn", assistant, [call])
+    await stores.runs.save_turn("r", "turn", assistant, [call])
     result = ToolResult(output="picture", content_blocks=[asset]).to_dict()
     for _ in range(2):
         await stores.messages.append_tool_result("a", "t", "turn", "c", "look", result)
@@ -155,40 +159,11 @@ async def test_validate_blocks_reports_only_the_rows_that_do_not_validate(
     assert "image.source.type" in errors
 
 
-async def test_sandbox_compare_handles_a_legacy_spec_without_discarding_unknown_fields(
-    stores: SQLAlchemyRuntimeStores,
-) -> None:
-    from dataclasses import replace
-    from actant.infra.sandbox.postgres import ActantSandboxModel
-
-    async with stores.messages.session_factory() as session, session.begin():
-        for key, spec in [
-            ("legacy", {"backend": "test"}),
-            ("future", {"backend": "test", "future": True}),
-        ]:
-            session.add(ActantSandboxModel(sandbox_id=key, provider_id="one", spec=spec))
-    from actant.infra.sandbox.store import SandboxRecord
-
-    with pytest.raises(ValueError, match="unsupported"):
-        await stores.sandboxes.get("future")
-    for key in ("legacy", "future"):
-        current = (
-            await stores.sandboxes.get(key)
-            if key == "legacy"
-            else SandboxRecord(key, "one", SandboxSpec(backend="test"))
-        )
-        assert current
-        held = replace(current, lease_id="lease")
-        assert await stores.sandboxes.exchange(current, held) == (key == "legacy")
-        assert await stores.sandboxes.forget_if(held if key == "legacy" else current) == (
-            key == "legacy"
-        )
-
-
 async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:
     spec = SandboxSpec(backend="modal", env={"A": "1"}, region=("us-east", "us-west"))
+    await asyncio.gather(*[stores.sandboxes.reserve("scene_1", spec) for _ in range(4)])
     held = await asyncio.gather(
         *[
             stores.sandboxes.claim("scene_1", expected=None, provider_id=f"sb-{i}", spec=spec)
@@ -205,7 +180,7 @@ async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
         "scene_1", expected=first.provider_id, provider_id="sb-new", spec=spec
     )
     assert moved is not None and moved.provider_id == "sb-new"
-    await stores.sandboxes.forget("scene_1")
+    await stores.sandboxes.forget("scene_1", provider_id="sb-new")
     assert await stores.sandboxes.get("scene_1") is None
     gone = await stores.sandboxes.claim("scene_1", expected="sb-new", provider_id="y", spec=spec)
     assert gone is None
@@ -219,7 +194,6 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
     from local_temporal import start_temporal
 
     from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
-    from actant.runtime import effects as claims
     from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 
     effects = tmp_path / "effects.txt"
@@ -270,9 +244,6 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
                 results = [m for m in messages if m.role == "tool"]
                 assert len(results) == 1 and results[0].tool_call_id == "effect"
                 assert TOOL_INTERRUPTED in str(results[0].content)
-                async with stores.thread_transaction("a", "t") as tx:
-                    claim = await claims.lookup(tx, "effect")
-                    assert claim and claim.state == claims.EffectState.UNRESOLVED
                 assert messages[-1].content == "recovered"
                 assert effects.read_text().splitlines() == ["effect"]
             finally:
@@ -280,39 +251,6 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
                     if process.returncode is None:
                         process.kill()
                     await process.wait()
-
-
-async def test_terminal_tool_transition_is_atomic(stores: SQLAlchemyRuntimeStores) -> None:
-    """Competing repair/completion workers must agree on one immutable outcome."""
-    await stores.tool_calls.save(
-        ToolCallRecord(
-            id="race",
-            group_id="g",
-            run_id="r",
-            agent_id="a",
-            thread_id="t",
-            turn_id="turn",
-            turn_index=1,
-            name="slow",
-            args={},
-            status=ToolCallStatus.RUNNING,
-        )
-    )
-    candidates = [ToolCallStatus.COMPLETED, ToolCallStatus.FAILED] * 6
-    won = await asyncio.gather(
-        *[
-            stores.tool_calls.update_status("race", status, result={"winner": i})
-            for i, status in enumerate(candidates)
-        ]
-    )
-    assert sum(won) == 1
-    winner = won.index(True)
-    record = await stores.tool_calls.get("race")
-    assert record.status is candidates[winner]
-    assert record.result == {"winner": winner}
-    # Even a delayed admission cannot reopen the terminal call.
-    assert not await stores.tool_calls.update_status("race", ToolCallStatus.WAITING)
-    assert (await stores.tool_calls.get("race")).result == {"winner": winner}
 
 
 async def test_list_for_model_stops_at_the_latest_compaction_row_and_adds_its_kept_rows(
@@ -351,25 +289,6 @@ async def test_list_for_model_stops_at_the_latest_compaction_row_and_adds_its_ke
     full = await messages.list_for_thread("a", "t")
     assert [m.kind for m in full].count("compaction") == 2 and len(full) == 7
     assert await messages.list_for_model("a", "other") == []
-
-
-async def test_child_lineage_crosses_agents(stores: SQLAlchemyRuntimeStores) -> None:
-    child = await stores.threads.get_or_create("child-agent", "child")
-    child.parent_thread_id = "parent"
-    await stores.threads.update(child)
-    await stores.threads.get_or_create("other-agent", "unrelated")
-    children = await stores.threads.list_children("parent")
-    assert [(row.agent_id, row.id) for row in children] == [("child-agent", "child")]
-    assert await stores.threads.list_children("missing") == []
-
-
-async def test_creating_a_run_again_returns_the_first_unchanged(
-    stores: SQLAlchemyRuntimeStores,
-) -> None:
-    await stores.threads.get_or_create("a", "t")
-    await stores.runs.create("a", "t", run_id="r", max_turns=3)
-    again = await stores.runs.create("a", "t", run_id="r", max_turns=9)
-    assert again.id == "r" and again.max_turns == 3
 
 
 async def test_list_for_turn_returns_only_that_turns_messages_in_order(

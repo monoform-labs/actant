@@ -11,14 +11,16 @@ handle it can supervise instead of stopping until the subagent is done.
 
 from __future__ import annotations
 
+from actant.runtime.types.threads import ThreadLinks
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.tool_grants import offered
 from runtime_fixtures import static_agents
 
 from dataclasses import dataclass, field
 
 import pytest
 
+from typing import Any, cast
 
 from actant.agents import AgentDefinition
 from actant.core import JSONObject
@@ -62,6 +64,7 @@ class _CapturingSpawner:
         message: str,
         context: JSONObject,
         parent_thread_id: str,
+        parent_run_id: str | None,
     ) -> str:
         self.spawns.append(
             _RecordedSpawn(
@@ -223,48 +226,29 @@ async def test_the_sub_thread_id_survives_the_event_a_viewer_sees() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_runtime_hands_a_tool_its_call_context() -> None:
+async def test_the_runtime_hands_a_tool_its_call_context(
+    stores: RuntimeStores,
+) -> None:
     """Every build receives the call's context, so delegation knows its thread.
 
     Exercised through the activity's own context builder rather than
     ``TaskTool.build`` directly: if the runtime stopped passing the thread,
     every delegation would fail at runtime against a fully green suite.
     """
-    from actant.runtime.stores.in_memory import InMemoryRuntimeStores
     from actant.runtime.temporal.activities.tools import ToolActivities
 
     spawner = _CapturingSpawner()
     tool = TaskTool(spawner=spawner)
-    from actant.llm.providers.fake import FakeLLM
-    from actant.runtime.temporal.activities.runs import RunActivities
-    from actant.runtime.temporal.types import StartRunInput
-    from actant.tools import ToolRegistry
+    record = _FakeCall(
+        id="tc_1",
+        thread_id="thread_from_the_record",
+        args={"subagent": "researcher", "message": "go"},
+    )
+    await stores.threads.get_or_create("demo", "thread_from_the_record")
+    activities = ToolActivities(ActivityContext(stores=stores, resolve_agent=static_agents({})))
+    agent = cast(Any, None)  # no sandbox is requested, so the agent is never consulted
 
-    record = ToolCallRecord(
-        "tc_1",
-        "g",
-        "run",
-        "demo",
-        "thread_from_the_record",
-        "turn",
-        1,
-        "task",
-        {"subagent": "researcher", "message": "go"},
-    )
-    stores = InMemoryRuntimeStores()
-    agent = AgentDefinition(
-        id="demo", name="Demo", persona="", llm=FakeLLM([]), tools=ToolRegistry([tool])
-    )
-    context = ActivityContext(stores=stores, resolve_agent=static_agents({"demo": agent}))
-    await RunActivities(context).start_run(
-        StartRunInput("demo", record.thread_id, record.run_id, 5)
-    )
-    await stores.tool_calls.save(record)
-    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-        grant = await offered(tx, record)
-    assert grant is not None
-    ctx = await ToolActivities(context)._call_context(agent, tool, record, grant=grant)
-    assert ctx is not None
+    ctx = await activities._call_context(agent, tool, cast(ToolCallRecord, record))
     invocation = await tool.build(record.args, ctx)
     result = await invocation.execute()
 
@@ -283,34 +267,20 @@ async def test_a_subagent_cannot_spawn_subagents() -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_parent_passed_at_thread_start_reaches_the_call_context() -> None:
-    from actant.runtime.stores.in_memory import InMemoryRuntimeStores
-    from actant.runtime.temporal.activities.runs import RunActivities
+async def test_the_parent_passed_at_thread_start_reaches_the_call_context(
+    stores: RuntimeStores,
+) -> None:
     from actant.runtime.temporal.activities.tools import ToolActivities
-    from actant.runtime.temporal.types import StartRunInput
 
-    stores = InMemoryRuntimeStores()
-    from actant.llm.providers.fake import FakeLLM
-    from actant.tools import ToolRegistry
-
-    agent = AgentDefinition(
-        id="demo", name="Demo", persona="", llm=FakeLLM([]), tools=ToolRegistry([])
-    )
-    await RunActivities(
-        ActivityContext(stores=stores, resolve_agent=static_agents({"demo": agent}))
-    ).start_run(
-        StartRunInput(
-            agent_id="demo", thread_id="child", run_id="r1", max_turns=5, parent_thread_id="root"
-        )
-    )
-    record = ToolCallRecord("tc-9", "g", "r1", "demo", "child", "turn", 1, "task", {})
-    await stores.tool_calls.save(record)
-    async with stores.thread_transaction(record.agent_id, record.thread_id) as tx:
-        grant = await offered(tx, record)
-    assert grant is not None
+    await stores.threads.get_or_create("demo", "child", ThreadLinks(parent_thread_id="root"))
+    record = _FakeCall(id="tc-9", thread_id="child")
     ctx = await ToolActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({}))
-    )._call_context(agent, TaskTool(spawner=_CapturingSpawner()), record, grant=grant)
-    assert ctx and ctx.parent_thread_id == "root"
+    )._call_context(
+        cast(AgentDefinition, object()),
+        TaskTool(spawner=_CapturingSpawner()),
+        cast(ToolCallRecord, record),
+    )
+    assert ctx.parent_thread_id == "root"
     with pytest.raises(ValueError, match="cannot spawn"):
         await TaskTool(spawner=_CapturingSpawner()).build({"name": "x", "message": "y"}, ctx)

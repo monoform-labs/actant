@@ -7,6 +7,7 @@ name = "actant"
 version = "0.43.3"
 source = { editable = "../../../" }
 dependencies = [
+    { name = "asyncpg" },
     { name = "httpx" },
     { name = "pydantic" },
     { name = "sqlalchemy", extra = ["asyncio"] },
@@ -29,7 +30,7 @@ requires-dist = [
     { name = "alembic", marker = "extra == 'dev'", specifier = ">=1.16" },
     { name = "anthropic", marker = "extra == 'anthropic'", specifier = ">=0.40" },
     { name = "anthropic", marker = "extra == 'providers'", specifier = ">=0.40" },
-    { name = "asyncpg", marker = "extra == 'dev'", specifier = ">=0.30" },
+    { name = "asyncpg", specifier = ">=0.30" },
     { name = "awscrt", marker = "extra == 'dev'", specifier = ">=0.27" },
     { name = "awscrt", marker = "extra == 's3'", specifier = ">=0.27" },
     { name = "boto3", marker = "extra == 'dev'", specifier = ">=1.35" },

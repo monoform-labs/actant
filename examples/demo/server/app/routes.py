@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from actant.tools.calls import ToolCallStatus
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -16,8 +17,13 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from actant.runtime import DeliveryPending, MessageConflict
-from actant.runtime.exceptions import ToolCallNotFoundError, ToolCallNotWaitingError
+from temporalio.service import RPCError
+
+from actant.runtime.exceptions import (
+    MessageConflict,
+    ToolCallNotFoundError,
+    ToolCallNotWaitingError,
+)
 
 from app.agents import AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID
 from app.coordinator import DemoCoordinator
@@ -77,7 +83,7 @@ async def list_threads(request: Request) -> list[dict[str, Any]]:
             {
                 "id": t.id,
                 "agent_id": t.agent_id,
-                "status": t.status.value if hasattr(t.status, "value") else str(t.status),
+                "status": t.status,
                 "turn_count": t.turn_count,
                 "message_count": len(messages),
                 "preview": preview,
@@ -119,7 +125,7 @@ async def get_waiting_tool_calls(thread_id: str, request: Request) -> list[dict[
             "wait_request": r.wait_request,
         }
         for r in records
-        if r.status.value == "waiting"
+        if r.status is ToolCallStatus.WAITING
     ]
 
 
@@ -152,10 +158,10 @@ async def send_message(thread_id: str, body: SendMessageBody, request: Request) 
     key = f"demo/{body.request_id}" if body.request_id else None
     try:
         run_id = await coord.runtime.send_message(AGENT_ID, thread_id, body.content, key=key)
-    except DeliveryPending as pending:
+    except RPCError:
         # The input is committed. The worker recovers the wake without a second user turn.
         return {
-            "run_id": pending.receipt.workflow_id,
+            "run_id": coord.runtime.workflow_id(AGENT_ID, thread_id),
             "thread_id": thread_id,
             "delivery": "pending",
         }

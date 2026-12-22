@@ -5,18 +5,10 @@ from __future__ import annotations
 import json
 
 from actant.infra.blocks import BLOCKS, Block, PromptBlock
+from actant.core import JSONObject
 from actant.llm.arguments import parse_arguments
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime.types.session import MessagePart, PartKind, WaitStatus
-
-
-def referenced_call_ids(rows: list[Message], candidates: set[str]) -> set[str]:
-    used: set[str] = set()
-    for message in rows:
-        if message.tool_call_id is not None and message.tool_call_id in candidates:
-            used.add(message.tool_call_id)
-        used.update(call.id for call in message.tool_calls or [] if call.id in candidates)
-    return used
 
 
 def message_to_parts(message: Message) -> list[MessagePart]:
@@ -52,7 +44,7 @@ def message_to_parts(message: Message) -> list[MessagePart]:
                 kind=PartKind.TOOL_CALL,
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.function.name,
-                args=parse_arguments(tool_call.function.arguments),
+                args=_readable_arguments(tool_call.function.arguments),
                 signature=tool_call.thought_signature,
             )
         )
@@ -164,11 +156,6 @@ def _flush_assistant(
     tool_results.clear()
 
 
-def tool_result_payload(result: object) -> dict[str, object]:
-    """Match the object envelope in existing SQL tool-result parts."""
-    return result if isinstance(result, dict) else {"value": result}
-
-
 def tool_result_blocks(result: object) -> list[Block] | None:
     """The blocks under a tool result's ``content_blocks`` key (:meth:`ToolResult.to_dict`),
     validated; ``None`` when it has none."""
@@ -185,3 +172,11 @@ def tool_result_content(result: object) -> str | list[PromptBlock]:
     :func:`~actant.llm.assets.prepare_messages` later resolves, otherwise its JSON."""
     blocks = tool_result_blocks(result)
     return list(blocks) if blocks else json.dumps(result)
+
+
+def _readable_arguments(arguments: str) -> JSONObject:
+    """``{}`` for a call whose arguments cannot be read: its result says so to the model."""
+    try:
+        return parse_arguments(arguments or "{}")
+    except ValueError:
+        return {}

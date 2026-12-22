@@ -1,4 +1,20 @@
 services:
+  postgres:
+    image: "${ACTANT_POSTGRES_IMAGE:-postgres:17}"
+    environment:
+      POSTGRES_USER: actant
+      POSTGRES_PASSWORD: actant
+      POSTGRES_DB: actant
+    ports:
+      - "127.0.0.1:${ACTANT_POSTGRES_PORT:-55436}:5432"
+    volumes:
+      - actant-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U actant -d actant"]
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
   temporal-postgres:
     image: "${ACTANT_TEMPORAL_POSTGRES_IMAGE:-postgres:17}"
     environment:
@@ -54,4 +70,5 @@ services:
       - "${ACTANT_TEMPORAL_UI_PORT:-8233}:8080"
 
 volumes:
+  actant-data:
   temporal-data:

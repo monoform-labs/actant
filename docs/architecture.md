@@ -11,13 +11,14 @@ you are trying to change or debug the runtime, start here.
 
 Actant uses one logical Temporal workflow ID for each `(agent_id, thread_id)`.
 Executions close when idle; later messages reopen the same logical thread.
-The workflow is the durable coordinator. Activities perform all work that can
-touch the outside world.
+The database holds the truth: what was said, what ran, and what is still owed. The
+workflow decides what runs next, and activities do it. A signal carries no facts, only
+"go and read your rows", so one that is lost or repeated does no harm.
 
 ```text
 AgentRuntime (client API)
     |
-    | signal-with-start / resolve signal / cancel / query
+    | store the message, then signal-with-start / resolve signal / cancel signal
     v
 AgentThreadWorkflow (durable decisions)
     |
@@ -45,6 +46,7 @@ The central invariant is:
    - `AgentThreadWorkflow._run_tool_group`: the group barrier.
 2. `actant/runtime/temporal/activities/`
    - `runs.py`: run lifecycle and one model turn.
+   - `compaction.py`: context summaries, and when a turn needs one.
    - `tools.py`: admission, execution, resolution, and group finalization.
    - `threads.py`: thread-level cancellation repair.
    - `context.py`: dependencies shared by worker-bound activities.
@@ -78,7 +80,7 @@ agent thread (stable workflow ID; executions close when idle)
 ```
 
 - An **agent thread** remains addressable between user messages.
-- An **agent run** starts after the workflow drains its inbox, advances through
+- An **agent run** starts when the thread has queued messages, advances through
   turns and tool groups, and ends on completion, exhaustion, failure, or
   cancellation.
 - An **agent turn** is one model call and its assistant output.
@@ -93,23 +95,17 @@ The following pseudocode mirrors `AgentThreadWorkflow` intentionally. Keep the
 documentation and method order aligned when changing the algorithm.
 
 ```python
+settle_earlier_runs()  # what an execution that was ended from outside left undone
 while True:
-    await wait_for_message_or_cancellation()
-    if cancelled:
+    if not start_run():  # no message is owed a run
         break
-
-    new_messages = drain_inbox()
-    start_run()
 
     turns_remaining = max_turns_per_run
     while turns_remaining > 0:
-        if interleave_inbox:
-            new_messages += drain_inbox()
-        turn = await run_turn(new_messages)
+        turn = await run_turn()  # takes the queued messages
         if turn.compaction:
             await compact_context(turn.compaction)
-            turn = await run_turn(new_messages, compacted=True)
-        new_messages = []
+            turn = await run_turn(compacted=True)
         turns_remaining -= 1
 
         if turn.has_no_tool_calls:
@@ -120,9 +116,9 @@ while True:
             break
 
     finalize_run()
+    apply_thread_cancellation()  # only after a cancel: children, open calls, sandbox
     notify_run_completed()  # only with a completion handler
-    if not inbox:
-        break
+    settle_run()  # nothing more is owed for it
     rotate_temporal_history_if_needed()
 ```
 
@@ -131,38 +127,28 @@ streams provider output, and persists the resulting assistant message. The
 workflow sees only its durable `TurnResult`. When the worker has a `TurnGate`,
 `run_turn` consults it before the model call; a refusal returns a `TurnResult`
 with a `stop_reason` and no model call, which ends the run as exhausted.
-The refused turn retains the inbound messages even with `context_compaction`.
-If an earlier worker committed a shorter batch while the workflow was
-compacting, the recovered turn reports how many trailing messages it did
-not consume. The workflow puts them at the front of its inbox, retaining
-their tags, keys and order. A stopped run leaves them for the next run.
-For an admitted turn with compaction enabled, `run_turn` measures the request
-before storing the new messages. A request over the limit returns a `TurnResult` with
-`compaction` set. The trigger fixes the last message the summary may replace.
-The writer checks ownership and the visible message IDs under the thread
-lock after preparing assets. Direct appends after that boundary stay visible.
-The workflow summarizes (`compact_context`, which appends
+With `context_compaction`, `run_turn` also measures the request before sending
+or storing anything; one that would cross a limit returns a `TurnResult` with
+`compaction` set, and the workflow summarizes (`compact_context`, which appends
 a compaction row) and runs the same turn again, whose new messages land after
-that row. The branch is taken only on that activity result, so a history
-recorded without compaction replays unchanged.
+that row.
 
 ### Tool-group algorithm
 
 For every tool call in one turn:
 
 ```text
-1. Schedule admit_tool for every call.
-2. Await all admission outcomes in completion order.
-3. For each outcome:
-   EXECUTE -> schedule execute_tool
-   AWAIT_HUMAN  -> suspend until a resolve_tool signal arrives
-   DENY -> no second activity; admission already persisted a terminal result
-4. Await every tool outcome in completion order.
-5. Run finalize_tool_group once.
-6. Return control to the agent run for its next agent turn.
+1. For every call, at once:
+   admit_tool
+   EXECUTE -> execute_tool
+   AWAIT_HUMAN  -> suspend until the call's answer is stored, then resolve_tool
+   DENY -> nothing more; admission already stored a terminal result
+2. Wait for every call.
+3. Run finalize_tool_group once.
+4. Return control to the agent run for its next agent turn.
 ```
 
-Admission and execution use `workflow.as_completed`. Completion order does not
+A call slow to be admitted holds up no other. Completion order does not
 control transcript order: `finalize_tool_group` materializes results in a
 deterministic order after the whole group has resolved.
 
@@ -187,10 +173,10 @@ Deferred tools use a durable workflow signal and condition:
 1. Admission persists `WAITING` and publishes the wait request.
 2. The workflow suspends on `workflow.wait_condition`; no Python task or
    worker slot remains occupied.
-3. `AgentRuntime.resolve_tool_call` signals the owning thread workflow.
-4. Temporal records the signal durably and wakes the workflow.
-5. A short `resolve_tool` activity transforms and persists the result.
-6. The group barrier closes only when every sibling outcome is terminal.
+3. `AgentRuntime.resolve_tool_call` stores the answer on the call's row, where the first
+   one stands, then signals the thread's workflow with the call's id.
+4. A `resolve_tool` activity reads the answer, transforms it and persists the result.
+5. The group barrier closes only when every sibling outcome is terminal.
 
 Signals may arrive before the workflow reaches its condition. Temporal retains
 them in workflow history, so deferred resolution has no registration race and
@@ -204,15 +190,16 @@ therefore needs an explicit idempotency expectation.
 
 | Activity | Responsibility | External effects | Idempotency key/expectation |
 |---|---|---|---|
-| `start_run` | Open a projected run | Thread/run writes | `run_id`; safe to observe an existing run |
+| `start_run` | Open a projected run | Thread/run writes | `run_id`; a run opened again is the same run |
 | `run_turn` | Produce one agent turn | Message reads/writes, model call, live events | `turn_id` identifies the logical turn; model calls are not inherently idempotent |
 | `admit_tool` | Classify one call | Tool construction/policy, tool-call write, event | `tool_call_id`; terminal failure conversion at activity boundary |
-| `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Only `retry_safe` tools can repeat after worker loss. Tools own external idempotency. |
-| `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; first workflow signal wins |
+| `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Tool implementations own external idempotency; a call lost with its worker is reported as interrupted unless the tool is `retry_safe` |
+| `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; the first stored answer stands; a tool that is not `retry_safe` is not run again after a lost worker |
 | `finalize_tool_group` | Append tool results | Message writes, resolved events | `group_id`; message stores must prevent duplicate materialization |
 | `finalize_run` | Close run projection | Run/thread writes; the completion event when no handler is set | `run_id`; terminal writes are repeatable |
+| `unsettled_runs` / `settle_run` | List the ended runs still owed their follow-ups; mark one as owed nothing | Run writes | `run_id`; repeatable |
 | `notify_run_completed` | Tell the completion handler, when one is set | The handler's own effects, completion event | `run_id`; handlers must be idempotent |
-| `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Agent, thread and latest run ID distinguish a successor from a retry |
+| `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Thread identity; explicitly idempotent |
 
 Activity code converts expected tool/admission failures into typed outcomes so
 one failed tool does not fail the entire workflow task. Infrastructure failures
@@ -240,7 +227,7 @@ would see an invalid assistant/tool-message sequence.
 
 ### Temporal workflow state
 
-Authoritative for execution: inbox contents, current run, cancellation,
+Authoritative for execution: which step comes next,
 pending resolution signals, and whether the group barrier has closed. Workflow
 code must stay deterministic because Temporal reconstructs it by replay.
 
@@ -250,23 +237,27 @@ Authoritative for product reads: threads, runs, messages, tool-call status,
 wait requests, and results. APIs and viewers query these
 stores instead of replaying workflow history.
 
-Projection state describes execution; it must not independently decide that a
-workflow may continue.
+It is also authoritative for messages and for whether a run is open. A message is a row
+before the workflow hears of it. Its `position` is its place in the transcript, given when a
+turn reads it: a message sent while a tool runs belongs after that tool's result, so its place
+is not the time it was sent. Without one it is queued. Its `run_id` is the run opened for it;
+without one it is owed a run.
 
-Two workers can overlap when an activity times out. The first answer to commit
-while its run owns the thread wins. The answer, calls, finish reminder and
-both counters share a transaction. A retry recovers the tool IDs in model
-order. Model requests, stream events and callbacks run outside the transaction.
-Both attempts may have sent a provider request. A gate, preparation or
-provider error only fails the turn if no answer or refusal was committed
-when the failing worker checked. A cancellation still interrupts the request.
+A thread has at most one open run, held by a unique index. An ended run with no `settled_at`
+is still owed its follow-ups. One scan in each worker (`attend_every_s`) starts, or signals
+again, the threads of its queue that are owed something.
 
-The public API and the workflow can observe cancellation in either order.
-Cancellation of an awaited activity follows the same cleanup path as
-cancellation of a workflow wait. The workflow alone schedules completion.
-It reports the stored cancellation even if the interrupted activity reported
-a failure. A run that completed before cancellation keeps its result.
-Completion handlers must deduplicate retries by `run_id`.
+Every write that opens, advances or ends a run holds the lock on the thread's row. A turn's
+answer, tool calls and counts are saved together, once, and only while its run is open, so a
+reply that arrives after a cancel is refused. The first end a run is given stands. A child
+thread is stored with its first message, and only while the parent's run that asked is open.
+
+### Sandboxes
+
+`actant.infra.sandbox` knows nothing of threads, runs or Temporal workflows, and a test keeps
+its imports that way. The runtime holds a sandbox id and asks a `SandboxRegistry` to open,
+attach or close it. The registry owns the record of which backend sandbox an id has: a close
+stops that sandbox before forgetting the record, and raises if it could not.
 
 ### Live events
 
@@ -324,6 +315,20 @@ resume.
 
 See [subagents](subagents.md) for the public patterns and
 [coordinator guide](coordinator-guide.md) for application wiring.
+
+## Tests by layer
+
+`tests/layers/` states what each layer promises, one behavior per test, so a failure names the
+layer that broke.
+
+| File | Layer | What is real |
+|---|---|---|
+| `test_rows.py` | Stores: facts are saved whole, whoever writes first | Postgres |
+| `test_steps.py` | Activities: one run again leaves the same rows | Postgres |
+| `test_order.py` | Workflow: what runs next, and beside what | Temporal |
+| `test_client.py` | `AgentRuntime`: rows first, signals after | Postgres |
+
+The other runtime tests drive the layers together.
 
 ## Change checklist
 

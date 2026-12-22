@@ -26,8 +26,9 @@ there. Read it from here instead, before invoking a command:
 ``heads``, plural: with Actant's branch alongside the application's there is
 more than one, and ``head`` raises rather than guessing.
 
-When adopting untracked tables, verify their layout and stamp the matching
-revision only. Stamping the head on an older database skips later DDL.
+On a database that already has these tables, stamp instead of running::
+
+    command.stamp(config, "actant@head")
 """
 
 from __future__ import annotations

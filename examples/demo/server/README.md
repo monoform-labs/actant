@@ -39,10 +39,17 @@ Open `http://localhost:8181/docs` for the OpenAPI page.
 
 ### Existing demo databases
 
-Start normally with `just demo` from the repository root. The server runs
+Finish open approvals and runs on the old version before switching to
+the new runtime. Stop the old server and back up the Postgres database.
+Then run `just demo` from the repository root. The server runs
 Actant's Alembic migrations before it starts the worker, including for older
 demo volumes created without a revision marker. Keep the volume and its
 history. The demo expects its own Postgres database.
+
+The old demo recorded cancellation notices even though it had no
+cancellation listener. Only notices matching a fully confirmed stop are
+archived by the demo. Other pending work blocks the
+[one-way upgrade](../../../docs/actant-runtime-guide.md#moving-from-the-inbox-to-the-message-queue).
 
 The server checks the upgraded tables before committing the transaction.
 If the layout is unrecognized, check `ACTANT_DEMO_DATABASE_URL` and back up

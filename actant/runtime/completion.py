@@ -5,6 +5,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from actant.runtime.types.threads import RunOutcome
+
 
 @dataclass(frozen=True)
 class RunCompletion:
@@ -18,18 +20,13 @@ class RunCompletion:
     agent_id: str
     thread_id: str
     run_id: str
-    outcome: str
+    outcome: RunOutcome
     stop_reason: str | None = None
     artifacts: tuple[dict[str, object], ...] = field(default_factory=tuple)
 
     @property
-    def delivery_id(self) -> str:
-        """Deduplicate callbacks at the destination, including after an acknowledgement loss."""
-        return self.run_id
-
-    @property
     def succeeded(self) -> bool:
-        return self.outcome == "completed"
+        return self.outcome is RunOutcome.COMPLETED
 
 
 class RunCompletionHandler(Protocol):

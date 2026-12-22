@@ -1,14 +1,10 @@
-"""Postgres projection schema and SQLAlchemy store implementations.
-
-Schema, transactional stores, and pure conversion functions live in
-separate modules so migration code does not depend on query implementation.
-"""
+"""The runtime stores on Postgres: the rows (``models``), the writes to them (``stores``), and
+the conversions between rows and values, which migrations need not import."""
 
 from actant.runtime.stores.postgres.models import (
     ACTANT_RUNTIME_METADATA,
     ActantMessageModel,
     ActantMessagePartModel,
-    ActantReceiptModel,
     ActantRunModel,
     ActantRuntimeBase,
     ActantThreadModel,
@@ -27,7 +23,6 @@ __all__ = [
     "ACTANT_RUNTIME_METADATA",
     "ActantMessageModel",
     "ActantMessagePartModel",
-    "ActantReceiptModel",
     "ActantRunModel",
     "ActantRuntimeBase",
     "ActantThreadModel",

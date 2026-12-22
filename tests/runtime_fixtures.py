@@ -1,61 +1,29 @@
-"""Shared resolvers, isolated PostgreSQL schemas and local Temporal workers."""
+"""Static agent definitions, isolated Postgres schemas and workers for tests."""
 
+import asyncio
 import os
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
-from typing import Any
-from unittest.mock import AsyncMock, Mock
+from dataclasses import dataclass, field
 from uuid import uuid4
 
 import pytest
-from sqlalchemy.schema import CreateSchema, DropSchema
+from temporalio import activity
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
-from temporalio.client import WorkflowExecutionStatus
-from temporalio.service import RPCError, RPCStatusCode
-from local_temporal import start_temporal
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
+from sqlalchemy.schema import CreateSchema, DropSchema
+from temporalio.client import Client
 from temporalio.worker import Worker
 
-from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
 from actant.agents import AgentDefinition
-from actant.runtime import AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
-from actant.runtime.temporal.activities.context import AgentResolver
-from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.temporal.types import ThreadStateView
-from actant.runtime.addresses import legacy
-
-
-def legacy_handle(
-    agent: str, thread: str, run: str, execution: str, *, closes: bool = False
-) -> Mock:
-    """Supply the full identity and the transition from running to closed on a lost cancel."""
-    config = TemporalRuntimeConfig()
-
-    def description(closed=False):
-        return Mock(
-            id=legacy(config.workflow_id_prefix, agent, thread),
-            run_id=execution,
-            namespace=config.namespace,
-            task_queue=config.task_queue,
-            workflow_type=AgentThreadWorkflow.__name__,
-            status=WorkflowExecutionStatus.COMPLETED
-            if closed
-            else WorkflowExecutionStatus.RUNNING,
-            close_time=1 if closed else None,
-        )
-
-    handle = Mock(
-        run_id=execution,
-        describe=AsyncMock(return_value=description()),
-        query=AsyncMock(return_value=ThreadStateView(agent, thread, 0, 0, run, False)),
-        execute_update=AsyncMock(return_value=True),
-        cancel=AsyncMock(),
-    )
-    if closes:
-        handle.describe.side_effect = [description(), description(True)]
-        handle.cancel.side_effect = RPCError("closed", RPCStatusCode.NOT_FOUND, b"")
-    return handle
+from actant.infra.blocks import Block
+from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
+from actant.runtime.stores import RuntimeStores
+from actant.runtime.temporal.activities import TemporalRuntimeActivities
+from actant.runtime.temporal.activities.context import ActivityContext, AgentResolver
+from actant.runtime.temporal.types import ThreadInput
+from actant.runtime.temporal.workflow import WORKFLOWS, AgentThreadWorkflow
+from actant.runtime.types.threads import AgentRun
 
 
 def static_agents(agents: Mapping[str, AgentDefinition]) -> AgentResolver:
@@ -65,35 +33,30 @@ def static_agents(agents: Mapping[str, AgentDefinition]) -> AgentResolver:
     return resolve
 
 
-@asynccontextmanager
-async def running_runtime(
-    context: ActivityContext,
-    *replacements: Callable[..., Any],
-    **options: Any,
-) -> AsyncIterator[AgentRuntime]:
-    """Run a local server with selected activity boundaries under test control."""
-    activities = TemporalRuntimeActivities(context)
-    by_name = {fn.__name__: fn for fn in replacements}
-    config = TemporalRuntimeConfig(task_queue=uuid4().hex, **options)
-    async with await start_temporal() as env:
-        async with Worker(
-            env.client,
-            task_queue=config.task_queue,
-            workflows=[AgentThreadWorkflow],
-            activities=[by_name.get(fn.__name__, fn) for fn in activities.all],
-        ):
-            yield AgentRuntime(client=env.client, stores=context.stores, config=config)
-
-
-@asynccontextmanager
-async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+def _engine(schema: str) -> AsyncEngine:
     raw = os.environ.get("ACTANT_TEST_POSTGRES_URL")
     if not raw:
         pytest.skip("requires disposable ACTANT_TEST_POSTGRES_URL")
     url = make_url(raw)
     if url.host not in {"localhost", "127.0.0.1"} or url.database != "actant_core_test":
         raise ValueError("test requires local actant_core_test database")
-    engine = create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
+    return create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
+
+
+@asynccontextmanager
+async def open_schema(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+    """The stores of a schema another process made."""
+    engine = _engine(schema)
+    try:
+        yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+    finally:
+        await engine.dispose()
+
+
+@asynccontextmanager
+async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+    """The stores of a new schema, dropped at the end."""
+    engine = _engine(schema)
     try:
         async with engine.begin() as connection:
             await connection.execute(CreateSchema(schema))
@@ -110,16 +73,60 @@ async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]
         await engine.dispose()
 
 
-def lose_first_turn_heartbeats(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Model a lost worker while allowing its delayed Python task to reappear."""
-    from temporalio import activity
+@dataclass
+class Host:
+    """Workers on the shared Temporal server, each on a queue of its own, stopped with the test."""
 
+    client: Client
+    stores: RuntimeStores
+    workers: list[Worker] = field(default_factory=list)
+
+    async def serve(self, context: ActivityContext) -> str:
+        """The task queue of a new worker over ``context``."""
+        queue = uuid4().hex
+        worker = Worker(
+            self.client,
+            task_queue=queue,
+            workflows=WORKFLOWS,
+            activities=TemporalRuntimeActivities(context).all,
+        )
+        await worker.__aenter__()
+        self.workers.append(worker)
+        return queue
+
+    async def run(
+        self,
+        queue: str,
+        payload: ThreadInput,
+        content: str | list[Block],
+        *,
+        tag: str | None = None,
+    ) -> AgentRun:
+        """One message to a closed thread, and the run that answered it."""
+        await self.stores.messages.enqueue(payload.agent_id, payload.thread_id, content, tag=tag)
+        await asyncio.wait_for(
+            self.client.execute_workflow(
+                AgentThreadWorkflow.run,
+                payload,
+                id=f"{queue}-{payload.thread_id}",
+                task_queue=queue,
+            ),
+            30,
+        )
+        return (await self.stores.runs.list_for_thread(payload.agent_id, payload.thread_id))[0]
+
+    async def stop(self) -> None:
+        for worker in self.workers:
+            await worker.shutdown()
+
+
+def lose_first_turn_heartbeats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first attempt of a turn stops beating, as if its worker had died."""
     deliver = activity.heartbeat
 
     def heartbeat(*details: object) -> None:
         info = activity.info()
-        if info.activity_type == "run_turn" and info.attempt == 1:
-            return
-        deliver(*details)
+        if info.activity_type != "run_turn" or info.attempt > 1:
+            deliver(*details)
 
     monkeypatch.setattr(activity, "heartbeat", heartbeat)

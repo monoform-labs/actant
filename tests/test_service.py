@@ -21,6 +21,7 @@ from urllib.parse import urlsplit
 import pytest
 
 from actant.infra.blocks import InlineImageBlock
+from actant.infra.sandbox.local import launch_host
 from actant.infra.sandbox import Endpoint, LocalSandbox, LocalSandboxProvider, SandboxSpec
 from actant.infra.sandbox import LocalRunner, RemoteRunner, SandboxRunner, call_host
 from actant.infra.sandbox import StorageStatus, host
@@ -437,13 +438,13 @@ async def test_attach_reuses_the_running_host_and_close_stops_it(tmp_path: Path)
     try:
         attached = await provider.attach(spec, opened.id)
         endpoint = await opened.endpoint()
-        assert attached is opened and endpoint is not None
+        assert endpoint is not None and await attached.endpoint() == endpoint
         await _call(RemoteRunner(endpoint, "counter", key="k"), "bump")
     finally:
         await opened.close()
     restarted = await provider.attach(spec, opened.id)
     try:
-        assert restarted is not opened and await restarted.endpoint() != await opened.endpoint()
+        assert await restarted.endpoint() != await opened.endpoint()
     finally:
         await restarted.close()
 
@@ -456,28 +457,19 @@ async def pushing_host(
     log = tmp_path / "pushes"
     restore = [sys.executable, "-c", "open('restored.txt', 'w').write('from storage')"]
     push = [sys.executable, "-c", f"open({str(log)!r}, 'a').write('push\\n'); raise SystemExit(3)"]
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "actant.infra.sandbox.entry",
+    process, port = await launch_host(
         EntryConfig(
             restore=RestoreConfig(argv=restore),
             host=HostConfig(
                 services={"counter": "service_fixtures:Counter"},
-                port=0,
                 bind="127.0.0.1",
                 push=PushConfig(argv=push),
             ),
-        ).model_dump_json(),
+        ),
         cwd=tmp_path,
         env={"PYTHONPATH": TESTS, "PATH": "/usr/bin:/bin"},
-        stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-    assert process.stdout is not None
-    line = (await asyncio.wait_for(process.stdout.readline(), 30)).decode()
-    prefix, _, port = line.strip().partition(" ")
-    assert prefix == host.READY_PREFIX, line
     yield Endpoint(f"http://127.0.0.1:{port}"), log, process
     if process.returncode is None:
         process.terminate()
@@ -548,29 +540,19 @@ sys.exit(int(open('code').read()) if os.path.exists('code') else 0)
 
 
 async def _start_host(tmp_path: Path) -> tuple[Endpoint, asyncio.subprocess.Process]:
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "actant.infra.sandbox.entry",
+    process, port = await launch_host(
         EntryConfig(
             host=HostConfig(
                 services={"counter": "service_fixtures:Counter"},
-                port=0,
                 bind="127.0.0.1",
                 push=PushConfig(
                     argv=[sys.executable, "-c", PUSH_SCRIPT], interval_s=0.3, timeout_s=1
                 ),
             )
-        ).model_dump_json(),
+        ),
         cwd=tmp_path,
         env={"PYTHONPATH": TESTS, "PATH": "/usr/bin:/bin"},
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
     )
-    assert process.stdout is not None
-    line = (await asyncio.wait_for(process.stdout.readline(), 30)).decode()
-    prefix, _, port = line.strip().partition(" ")
-    assert prefix == host.READY_PREFIX, line
     return Endpoint(f"http://127.0.0.1:{port}"), process
 
 
@@ -810,7 +792,7 @@ def test_stamp_gives_restored_files_their_object_mtimes(tmp_path: Path) -> None:
     assert int((tmp_path / "changed.txt").stat().st_mtime) > stamp
 
 
-def test_entry_imports_services_and_lists_the_stamp_while_the_restore_runs(
+async def test_entry_imports_services_and_lists_the_stamp_while_the_restore_runs(
     tmp_path: Path,
 ) -> None:
     """The restore finishes only once the service module was imported and the stamp's
@@ -840,19 +822,12 @@ def test_entry_imports_services_and_lists_the_stamp_while_the_restore_runs(
         ),
         host=HostConfig(services={"svc": "slow_service:Svc"}, port=0, bind="127.0.0.1"),
     )
-    process = subprocess.Popen(
-        [sys.executable, "-m", "actant.infra.sandbox.entry", config.model_dump_json()],
-        cwd=tmp_path, env={"PYTHONPATH": str(tmp_path), "PATH": "/usr/bin:/bin"},
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )  # fmt: skip
-    try:
-        assert process.stdout is not None
-        line = process.stdout.readline()
-        assert line.startswith(host.READY_PREFIX), process.stderr and process.stderr.read()
-        assert int((tmp_path / "restored.txt").stat().st_mtime) == 1767323045
-    finally:
-        process.terminate()
-        process.wait()
+    process, _ = await launch_host(
+        config, cwd=tmp_path, env={"PYTHONPATH": str(tmp_path), "PATH": "/usr/bin:/bin"}
+    )
+    assert int((tmp_path / "restored.txt").stat().st_mtime) == 1767323045
+    process.terminate()
+    await process.wait()
 
 
 def _script(code: str) -> list[str]:

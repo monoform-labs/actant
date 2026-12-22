@@ -11,13 +11,10 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from actant.migrations import versions_path
-from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, create_schema
+from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA
 
 
 async def migrate(engine: AsyncEngine) -> None:
-    if engine.dialect.name == "sqlite":
-        await create_schema(engine)
-        return
     async with engine.begin() as connection:
         await connection.run_sync(_upgrade)
 
@@ -56,14 +53,11 @@ def _unversioned_revision(connection: Connection) -> str | None:
     tables = set(inspector.get_table_names())
     if not tables.intersection(ACTANT_RUNTIME_METADATA.tables):
         return None
+    if "actant_receipts" in tables:
+        raise RuntimeError("This Actant demo database is from the inbox runtime: no upgrade yet.")
 
-    # The old startup could add the receipts table to an older database
-    # without adding any of the later columns to existing tables.
     for table, column, revision in (
-        ("actant_runs", "position", "962b5b472b9e"),
-        ("actant_messages", "position", "e6cf01ec67c1"),
-        ("actant_sandboxes", "lease_id", "58c735c8432f"),
-        ("actant_receipts", "key", "69db1792b415"),
+        ("actant_runs", "settled_at", "3f9a6c0d71be"),
         ("actant_threads", "sandbox_user", "2c17f5c373e8"),
         ("actant_messages", "cache_read_tokens", "a4f2c8e61b07"),
     ):

@@ -91,18 +91,14 @@ def test_a_finished_seed_copy_is_marked_and_reopens_as_an_existing_run(
     push = [arg.replace(DISK_PATH, str(first)) for arg in provider.sync_argv(SandboxSpec(), "t1")]
     (first / "a.txt").unlink()
     pushed = subprocess.run(push, capture_output=True, text=True, check=True).stdout
-    # Push copies changed files. It never mirrors a local deletion to the bucket.
-    assert "--delete" not in push
-    assert not pushed.strip()
-    assert _keys(endpoint, f"s3://{bucket}/sandboxes/t1/*") == sorted(SEED)
+    assert pushed.split() == ["rm", f"s3://{bucket}/sandboxes/t1/a.txt"]
     assert _s5(endpoint, "ls", provider.seed_marker(SandboxSpec(), "t1")).returncode == 0
 
-    # The retained file returns. A new file added to the seed does not.
+    # Reopened: the run's own files, not the seed's (a.txt stays deleted).
     assert _s5(endpoint, "cp", f"{first}/d/b.txt", f"s3://{bucket}/seed/new.txt").returncode == 0
     second = tmp_path / "second"
     assert restore(_restore(provider, second))
-    assert _files(second) == sorted(SEED)
-    assert (second / "a.txt").read_text() == SEED["a.txt"]
+    assert _files(second) == ["d/b.txt", "d/e/c.bin"]
 
 
 def test_an_interrupted_seed_copy_fails_every_later_startup(
@@ -162,7 +158,7 @@ def test_a_two_entry_plan_restores_both_and_pushes_only_its_own(
     config = EntryConfig.model_validate_json(raw).restore
     assert config is not None and restore(config)
     assert _files(disk) == ["capture/scan.json", "room.py"]
-    assert capsys.readouterr().err.splitlines().count("restore: 1/1 objects") == 2
+    assert "restore: 1/1 objects (attempt 1/3)" in capsys.readouterr().err
 
     (disk / "new.txt").write_text("new")
     (disk / "capture" / "mask.png").write_text("mask")

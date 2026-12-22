@@ -21,7 +21,7 @@ parent that wants to look before then.
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Protocol
 
 from actant.core import JSONObject
 
@@ -29,7 +29,7 @@ from actant.core import JSONObject
 # and JSONObject expands to a form naming JSONValue, which get_type_hints
 # looks up in this module's globals.
 from actant.core import JSONValue as JSONValue  # noqa: F401
-from actant.tools.base import CallContext, Tool
+from actant.tools.base import Tool
 from actant.tools.function import FunctionTool
 
 __all__ = ["SubagentSupervisor", "supervision_tools"]
@@ -48,13 +48,6 @@ class SubagentSupervisor(Protocol):
 
     async def stop(self, thread_id: str) -> None:
         """Cancel a sub-thread. Must be safe to call on one already finished."""
-        ...
-
-
-@runtime_checkable
-class _ReportsStop(Protocol):
-    async def stop_result(self, thread_id: str, ctx: CallContext) -> JSONObject:
-        """Return the host's acknowledgement, including any remaining uncertainty."""
         ...
 
 
@@ -79,14 +72,12 @@ def supervision_tools(supervisor: SubagentSupervisor) -> list[Tool]:
         await supervisor.send(thread_id, message)
         return {"thread_id": thread_id, "delivered": True}
 
-    async def stop_subagent(thread_id: str, ctx: CallContext) -> JSONObject:
+    async def stop_subagent(thread_id: str) -> JSONObject:
         """Stop a subagent whose work is no longer wanted.
 
         Args:
             thread_id: The id returned when the subagent was started.
         """
-        if isinstance(supervisor, _ReportsStop):
-            return {**await supervisor.stop_result(thread_id, ctx), "thread_id": thread_id}
         await supervisor.stop(thread_id)
         return {"thread_id": thread_id, "stopped": True}
 

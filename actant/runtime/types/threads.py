@@ -1,8 +1,6 @@
 """Agent thread lifecycle models.
 
-Temporal owns single-writer execution, so projection rows only need
-enough state to answer "is this thread alive, and how did the last run
-end."
+The rows say what is so and what is owed; Temporal only does the work they name.
 """
 
 from __future__ import annotations
@@ -11,6 +9,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from actant.infra.sandbox.access import SandboxAccess
+from actant.llm.messages import Message
+from actant.tools.calls import ToolCallRecord
+
+#: Why a run ended when a later execution or run found it open.
+ABANDONED = "the workflow running it ended first"
 
 
 class ThreadStatus(StrEnum):
@@ -34,6 +37,15 @@ class RunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class RunOutcome(StrEnum):
+    """How a run ended."""
+
+    COMPLETED = "completed"
+    EXHAUSTED = "exhausted"
+    FAILED = "failed"
+    CANCELLED = "cancelled"
+
+
 @dataclass
 class AgentThread:
     id: str
@@ -41,6 +53,8 @@ class AgentThread:
     status: ThreadStatus = ThreadStatus.IDLE
     turn_count: int = 0
     active_run_id: str | None = None
+    #: The queue of the workers that run it: where its last message was sent through.
+    task_queue: str | None = None
     parent_thread_id: str | None = None
     parent_turn_id: str | None = None
     parent_tool_call_id: str | None = None
@@ -53,6 +67,30 @@ class AgentThread:
     sandbox_access: SandboxAccess | None = None
 
 
+@dataclass(frozen=True)
+class ThreadLinks:
+    """What a thread is tied to, recorded with the message that opens it; the first of each
+    stands, but for ``task_queue`` and the parent's run and call, which are the last
+    message's."""
+
+    task_queue: str | None = None
+    parent_thread_id: str | None = None
+    #: The parent's run this is sent for. Nothing is stored once that run has ended.
+    parent_run_id: str | None = None
+    #: The parent's tool call that sent it, for an app to read back.
+    parent_tool_call_id: str | None = None
+    sandbox_id: str | None = None
+    sandbox_access: SandboxAccess | None = None
+
+
+@dataclass(frozen=True)
+class StoredTurn:
+    """A turn as its rows have it: a call whose id was taken has another."""
+
+    answer: Message
+    tool_calls: list[ToolCallRecord]
+
+
 @dataclass
 class AgentRun:
     id: str
@@ -62,13 +100,8 @@ class AgentRun:
     turn_count: int = 0
     max_turns: int = 25
     #: Why a run ended when the status alone does not say (an exhausted task
-    #: agent that stopped without finishing, for one). A gate refusal records
-    #: this before finalization so a surviving activity cannot add an answer.
+    #: agent that stopped without finishing, for one).
     stop_reason: str | None = None
-
-    @property
-    def remaining_turns(self) -> int:
-        return max(0, self.max_turns - self.turn_count)
 
 
 @dataclass(frozen=True)

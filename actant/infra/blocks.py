@@ -67,6 +67,8 @@ class CompactionBlock(_Block):
     type: Literal["compaction"] = "compaction"
     summary: str
     kept: list[str] = Field(default_factory=list)
+    #: The last message the summary's writer had read; every later one stays in view.
+    seen: str | None = None
     reason: str
     tokens_before: int
     tokens_after: int

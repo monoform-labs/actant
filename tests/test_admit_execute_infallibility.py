@@ -16,7 +16,10 @@ result. The new contract makes that impossible.
 from __future__ import annotations
 
 from actant.runtime.temporal.activities.context import ActivityContext
-from runtime_fixtures import static_agents
+from actant import tool
+from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
+from actant.runtime.types.threads import RunStatus
+from runtime_fixtures import Host, static_agents
 
 import asyncio
 import uuid
@@ -24,8 +27,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 
 import pytest
-from local_temporal import start_temporal
 from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
@@ -34,11 +37,10 @@ from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.types import (
-    InboundMessage,
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.tools.admission import (
     ToolCallView,
     ToolDecision,
@@ -97,17 +99,17 @@ async def _wait_for(
 @dataclass
 class _RunSetup:
     env: WorkflowEnvironment
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     activities: TemporalRuntimeActivities
     task_queue: str
 
 
 async def _run(
+    stores: RuntimeStores,
     test: Callable[[_RunSetup, object], Awaitable[None]],
     *,
     agent: AgentDefinition,
 ) -> None:
-    stores = InMemoryRuntimeStores()
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
@@ -153,7 +155,7 @@ class _CanExecuteRaisesTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_admit_tool_swallows_can_execute_exception() -> None:
+async def test_admit_tool_swallows_can_execute_exception(stores: RuntimeStores) -> None:
     """``can_execute`` raising must NOT break the workflow.
 
     The buggy old behavior: gather() re-raises → _run_tool_group
@@ -178,13 +180,13 @@ async def test_admit_tool_swallows_can_execute_exception() -> None:
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "boom")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="boom")],
+            start_signal="wake",
         )
 
         async def two_assistants() -> bool:
@@ -207,7 +209,7 @@ async def test_admit_tool_swallows_can_execute_exception() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === execute that raises ===
@@ -230,7 +232,7 @@ class _ExecuteRaisesTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_execute_tool_swallows_execute_exception() -> None:
+async def test_execute_tool_swallows_execute_exception(stores: RuntimeStores) -> None:
     """An exception in ``invocation.execute()`` is caught inside
     ``execute_tool`` and converted to ``status=FAILED`` with the
     error captured. Workflow keeps moving."""
@@ -246,13 +248,13 @@ async def test_execute_tool_swallows_execute_exception() -> None:
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "boom")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="boom")],
+            start_signal="wake",
         )
 
         async def two_assistants() -> bool:
@@ -273,7 +275,7 @@ async def test_execute_tool_swallows_execute_exception() -> None:
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 # === mixed group: one ok, one explodes ===
@@ -292,55 +294,33 @@ class _OkTool(BaseDeclarativeTool):
         return _OkInvocation(params)
 
 
-@pytest.mark.asyncio
-async def test_mixed_group_one_explodes_one_succeeds() -> None:
-    """Critical case the old design got wrong: when one tool's admit
-    raises in a multi-tool group, the OTHER tools in the group
-    previously got cancelled by ``asyncio.gather`` and the whole
-    group's finalize was skipped — leaving orphans for every tool.
+async def test_a_call_whose_result_could_not_be_stored_is_not_reported_as_never_run(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
 
-    With the activity-boundary catch, each tool's outcome is
-    independent. The exploding one gets BLOCKED + admission_error;
-    the working one runs to COMPLETED. Both end up in the transcript."""
-    boom = _tool_call("can_execute_raises")
-    ok = _tool_call("ok_tool", '{"x": 1}')
-    agent = _agent(
-        FakeLLM(
-            [
-                FakeResponse(tool_calls=[boom, ok]),
-                FakeResponse(text="recovered"),
-            ]
-        ),
-        tools=[_CanExecuteRaisesTool(), _OkTool()],
+    @tool
+    async def place() -> str:
+        """Place the order."""
+        ran.append("placed")
+        return "placed"
+
+    store = host.stores.tool_calls
+    update_status, failures = store.update_status, [ConnectionError("database restarted")]
+
+    async def once_down(tc_id: str, status: ToolCallStatus, **values: object) -> bool:
+        if status is ToolCallStatus.COMPLETED and failures:
+            raise failures.pop()
+        return await update_status(tc_id, status, **values)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "update_status", once_down)
+    llm = FakeLLM([FakeResponse(tool_calls=[_tool_call("place")]), FakeResponse(text="done")])
+    agent = AgentDefinition(id=_AGENT, name="a", persona="p", llm=llm, tools=ToolRegistry([place]))
+    queue = await host.serve(
+        ActivityContext(stores=host.stores, resolve_agent=static_agents({_AGENT: agent}))
     )
-
-    async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
-        handle = await client.start_workflow(
-            AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
-            id=f"thread-{uuid.uuid4().hex}",
-            task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="mixed")],
-        )
-
-        async def two_assistants() -> bool:
-            msgs = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in msgs if m.role == "assistant") >= 2
-
-        await _wait_for(two_assistants)
-
-        boom_rec = await s.stores.tool_calls.get(boom.id)
-        ok_rec = await s.stores.tool_calls.get(ok.id)
-        assert boom_rec.status == ToolCallStatus.BLOCKED
-        assert ok_rec.status == ToolCallStatus.COMPLETED
-
-        # Both tools have matching tool_result messages — transcript whole.
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        tool_msgs = [m for m in messages if m.role == "tool"]
-        tool_call_ids = {m.tool_call_id for m in tool_msgs}
-        assert tool_call_ids == {boom.id, ok.id}
-
-        await asyncio.wait_for(handle.result(), timeout=5.0)
-
-    await _run(body, agent=agent)
+    run = await host.run(queue, ThreadInput(_AGENT, _THREAD), "go")
+    messages = await host.stores.messages.list_for_thread(_AGENT, _THREAD)
+    assert run.status is RunStatus.IDLE and ran == ["placed"] and not failures
+    assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert TOOL_INTERRUPTED in str(messages[2].content)

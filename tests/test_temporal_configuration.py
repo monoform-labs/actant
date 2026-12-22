@@ -12,7 +12,7 @@ import temporalio.worker
 
 from actant.agents import AgentDefinition
 from actant.runtime import AgentRuntime
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.types import TemporalRuntimeConfig, ThreadInput
 from actant.runtime.temporal.workflow import _history_rotation_threshold
 
@@ -38,6 +38,7 @@ def test_history_rotation_threshold_has_a_safe_minimum() -> None:
 
 
 async def test_worker_takes_its_activity_cap_from_the_config(
+    stores: RuntimeStores,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     caps: list[int | None] = []
@@ -57,7 +58,7 @@ async def test_worker_takes_its_activity_cap_from_the_config(
     monkeypatch.setattr(temporalio.worker, "Worker", RecordingWorker)
     runtime = AgentRuntime(
         client=cast(temporalio.client.Client, object()),
-        stores=InMemoryRuntimeStores(),
+        stores=stores,
         config=TemporalRuntimeConfig(max_concurrent_activities=12),
         resolve_agent=resolve,
     )
