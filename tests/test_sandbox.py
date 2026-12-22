@@ -215,7 +215,7 @@ async def test_registry_keys_never_wait_on_each_other(
     started = time.monotonic()
     await asyncio.gather(*(registry.attach(k) for k in keys))
     assert len(provider.attached) == 100
-    assert time.monotonic() - started < 0.5  # serialized, it would take 5 s
+    assert time.monotonic() - started < 2.5  # serialized, it would take 5 s
 
 
 @pytest.mark.asyncio

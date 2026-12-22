@@ -45,13 +45,16 @@ async def test_the_store_sets_an_id_only_over_the_one_expected(
     stores: RuntimeStores,
 ) -> None:
     store, spec = stores.sandboxes, SandboxSpec(backend="local", image=object())
+    assert await store.claim("s", expected=None, provider_id="a", spec=spec) is None
+    assert (await store.reserve("s", spec)).provider_id is None
     first = await store.claim("s", expected=None, provider_id="a", spec=spec)
     assert first is not None and first.provider_id == "a" and first.spec.image is None
+    assert await store.reserve("s", spec) == first
     lost = await store.claim("s", expected=None, provider_id="b", spec=spec)
     assert lost == first
     moved = await store.claim("s", expected="a", provider_id="c", spec=spec)
     assert moved is not None and moved.provider_id == "c"
-    await store.forget("s", provider_id="another")
+    assert not await store.forget("s", provider_id="another")
     assert await store.get("s") is not None
     record = await store.get("s")
     assert record is not None

@@ -163,6 +163,7 @@ async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:
     spec = SandboxSpec(backend="modal", env={"A": "1"}, region=("us-east", "us-west"))
+    await asyncio.gather(*[stores.sandboxes.reserve("scene_1", spec) for _ in range(4)])
     held = await asyncio.gather(
         *[
             stores.sandboxes.claim("scene_1", expected=None, provider_id=f"sb-{i}", spec=spec)

@@ -3,19 +3,21 @@ again after a lost worker leaves what a single run leaves. Real rows, no workflo
 
 from __future__ import annotations
 
+import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable
 
 import pytest
 from temporalio.testing import ActivityEnvironment
 
-from actant.runtime.types.threads import RunOutcome
+from actant.runtime.types.threads import RunOutcome, RunStatus
 from actant import tool
+from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.stores import RuntimeStores
-from actant.runtime.temporal.activities import RunActivities, ToolActivities
+from actant.runtime.temporal.activities import RunActivities, ToolActivities, runs
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     AdmitInput,
@@ -159,3 +161,45 @@ async def test_an_answer_is_acted_on_once_unless_the_tool_may_run_again(
     assert acted == ([True] if runs else [])
     status = (await stores.tool_calls.get("c1")).status
     assert status is (ToolCallStatus.COMPLETED if runs else ToolCallStatus.FAILED)
+
+
+async def test_an_answer_that_comes_as_the_wait_expires_stands(
+    stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    steps = _Steps(stores)
+    await stores.messages.enqueue(A, T, "go")
+    await steps.start()
+    await steps.turn()
+    for id in ("c1", "c2"):
+        await stores.tool_calls.update_status(id, ToolCallStatus.WAITING)
+    answer = stores.tool_calls.answer
+
+    async def beaten(id: str, resolution: JSONObject) -> None:
+        if id == "c1":
+            await answer(id, ToolResolution(answer="blue").to_dict())
+        await answer(id, resolution)
+
+    monkeypatch.setattr(stores.tool_calls, "answer", beaten)
+    for id in ("c1", "c2"):
+        await steps.tools.resolve_tool(ResolveToolInput(A, T, R, id))
+    won, expired = [await stores.tool_calls.get(id) for id in ("c1", "c2")]
+    assert won.status is ToolCallStatus.COMPLETED and "blue" in str(won.result)
+    assert expired.status is ToolCallStatus.FAILED and "timed out" in str(expired.result)
+
+
+@pytest.mark.parametrize("how", ["raises", "hangs"])
+async def test_an_agent_that_cannot_be_resolved_is_a_run_that_says_so(
+    stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch, how: str
+) -> None:
+    async def resolve(agent_id: str, thread_id: str) -> AgentDefinition:
+        if how == "hangs":
+            await asyncio.sleep(60)
+        raise ValueError("broken definition")
+
+    monkeypatch.setattr(runs, "_RESOLVE_S", 0.05)
+    await stores.messages.enqueue(A, T, "go")
+    steps = RunActivities(ActivityContext(stores=stores, resolve_agent=resolve))
+    started = await steps.start_run(StartRunInput(A, T, R, 5))
+    assert started is not None and started.error
+    assert how == "hangs" or started.error == "broken definition"
+    assert (await stores.runs.get(R)).status is RunStatus.ACTIVE

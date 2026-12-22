@@ -9,6 +9,7 @@ from typing import Any, cast
 
 from temporalio import activity
 
+from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 from actant.runtime.events.runtime import RuntimeEvents
@@ -41,6 +42,9 @@ TOOL_INTERRUPTED = (
     "interrupted: the worker running this call stopped before it returned, so it may or "
     "may not have taken effect. Check for its effect before calling it again."
 )
+
+#: What is stored as the answer of a call no one answered in time.
+_TIMED_OUT: JSONObject = {"timed_out": True}
 
 
 class ToolActivities:
@@ -162,7 +166,9 @@ class ToolActivities:
         ):
             return _outcome_from_record(await self.context.stores.tool_calls.get(record.id))
         events = await self._events(record)
-        await events.on_tool_result(record.id, result, record.turn_id)
+        waited = record.status is ToolCallStatus.WAITING
+        announce = events.on_tool_resolved if waited else events.on_tool_result
+        await announce(record.id, result, record.turn_id)
         return _outcome(record.id, result)
 
     async def _events(self, record: ToolCallRecord) -> RuntimeEvents:
@@ -252,23 +258,18 @@ class ToolActivities:
             reason = f"Tool call is {record.status}, not waiting"
             return await self._save_result(record, ToolResult.fail(reason))
 
-        if record.resolution is None:
-            result = ToolResult.fail("Deferred tool resolution timed out")
-        else:
-            async with heartbeating():
-                result = await self._apply_resolution(
-                    record, ToolResolution.from_dict(record.resolution)
-                )
-
-        result.tool_call_id = record.id
-        status = ToolCallStatus.COMPLETED if result.is_success() else ToolCallStatus.FAILED
-        if not await self.context.stores.tool_calls.update_status(
-            record.id, status, result=result.to_dict()
-        ):
-            return _outcome_from_record(await self.context.stores.tool_calls.get(record.id))
-        events = await self._events(record)
-        await events.on_tool_resolved(record.id, result, record.turn_id)
-        return _outcome(record.id, result)
+        if record.resolution is None:  # an answer that came just now still stands
+            await self.context.stores.tool_calls.answer(record.id, _TIMED_OUT)
+            record = await self.context.stores.tool_calls.get(record.id)
+        if record.resolution is None or record.resolution == _TIMED_OUT:
+            return await self._save_result(
+                record, ToolResult.fail("Deferred tool resolution timed out")
+            )
+        async with heartbeating():
+            result = await self._apply_resolution(
+                record, ToolResolution.from_dict(record.resolution)
+            )
+        return await self._save_result(record, result)
 
     async def _apply_resolution(
         self, record: ToolCallRecord, resolution: ToolResolution

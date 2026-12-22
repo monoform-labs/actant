@@ -28,6 +28,11 @@ WORKFLOW_RUNNER = SandboxedWorkflowRunner(
 HEARTBEAT_EVERY_S = 30.0
 
 
+def worker_stopping() -> bool:
+    """Whether this is an activity its worker is leaving to another to finish."""
+    return activity.in_activity() and activity.is_worker_shutdown()
+
+
 @contextlib.asynccontextmanager
 async def heartbeating(every_s: float | None = None) -> AsyncIterator[None]:
     """Heartbeat the current activity while the body runs: every ``every_s``

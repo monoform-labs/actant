@@ -45,7 +45,7 @@ class ActivityContext:
         artifact_sink: ArtifactSink | None = None,
         compaction_instructions: str = "",
         summarizers: Mapping[str, LLMClient] | None = None,
-        cancel_children: Callable[[str], Awaitable[None]] | None = None,
+        cancel_children: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self.cancel_children = cancel_children
         self.stores = stores

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from dataclasses import dataclass, replace
@@ -31,7 +32,7 @@ from actant.runtime.temporal.activities.compaction import (
 )
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
-    ApplyThreadCancellationInput,
+    ThreadRef,
     ActivityName,
     CompactionTrigger,
     ContextSummary,
@@ -42,7 +43,6 @@ from actant.runtime.temporal.types import (
     StartedRun,
     ToolCallSpec,
     TurnResult,
-    UNREGISTERED_SUMMARIZER,
 )
 from actant.runtime.types.threads import ABANDONED, AgentThread, RunStatus
 from actant.tools.base import MetadataKey, ToolResult
@@ -56,6 +56,8 @@ FINISH_REMINDER = (
 )
 STOPPED_WITHOUT_FINISHING = "stopped without finishing"
 _REMINDER = "finish_reminder"
+#: How long an app may take to say what an agent is, inside a run's 30 s to open.
+_RESOLVE_S = 20.0
 
 logger = logging.getLogger(__name__)
 
@@ -112,30 +114,10 @@ class RunActivities:
         store has the real count, and this activity already runs once before
         every run, so reading it here costs nothing extra.
         """
-        if payload.summarizer is not None and payload.summarizer not in self.context.summarizers:
-            # Configuration, not a run that failed: no run opens, and the workflow fails.
-            raise ApplicationError(
-                f"no summarizer named {payload.summarizer!r} is registered: "
-                "CompactionConfig.summarizer names a client the worker registers "
-                "(AgentRuntime(summarizers=...))",
-                type=UNREGISTERED_SUMMARIZER,
-                non_retryable=True,
-            )
         runs = self.context.stores.runs
         if not await runs.wanted(payload.agent_id, payload.thread_id, payload.run_id):
             return None
-        resolution_error = None
-        try:
-            agent = await self.context.agent(payload.agent_id, payload.thread_id)
-            max_turns = max(1, agent.max_turns_per_thread)
-        except ApplicationError as error:
-            if not error.non_retryable:
-                raise
-            # An invalid definition is a terminal run, not an unprojected failed workflow.
-            resolution_error = str(error)
-            max_turns = max(1, payload.max_turns or 1)
-        if payload.max_turns is not None:
-            max_turns = min(max_turns, max(1, payload.max_turns))
+        max_turns, error = await self._budget(payload)
         # Idempotent: a retried start finds the run its first attempt created.
         run = await runs.create_for_queued(
             payload.agent_id, payload.thread_id, run_id=payload.run_id, max_turns=max_turns
@@ -143,7 +125,25 @@ class RunActivities:
         if run is None:
             return None
         thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
-        return StartedRun(thread.turn_count, run.max_turns, resolution_error)
+        return StartedRun(thread.turn_count, run.max_turns, error)
+
+    async def _budget(self, payload: StartRunInput) -> tuple[int, str | None]:
+        """The run's turns, and why it cannot take any: a thread set up wrong gets a failed
+        run that says so."""
+        asked = max(1, payload.max_turns or 1)
+        if payload.summarizer is not None and payload.summarizer not in self.context.summarizers:
+            return asked, (
+                f"no summarizer named {payload.summarizer!r} is registered: "
+                "CompactionConfig.summarizer names a client the worker registers "
+                "(AgentRuntime(summarizers=...))"
+            )
+        try:
+            async with asyncio.timeout(_RESOLVE_S):
+                agent = await self.context.agent(payload.agent_id, payload.thread_id)
+        except Exception as error:  # noqa: BLE001 -- the app's own code
+            return asked, str(error) or repr(error)
+        own = max(1, agent.max_turns_per_thread)
+        return own if payload.max_turns is None else min(own, asked), None
 
     @activity.defn(name=ActivityName.RUN_TURN)
     async def run_turn(self, payload: RunTurnInput) -> TurnResult:
@@ -408,9 +408,7 @@ class RunActivities:
         await self._on_complete(thread, payload)
 
     @activity.defn(name=ActivityName.UNSETTLED_RUNS)
-    async def unsettled_runs(
-        self, payload: ApplyThreadCancellationInput
-    ) -> list[FinalizeRunInput]:
+    async def unsettled_runs(self, payload: ThreadRef) -> list[FinalizeRunInput]:
         """What an earlier execution of the thread's workflow left owed. A run it left open
         failed when that execution ended."""
         runs = await self.context.stores.runs.unsettled(payload.agent_id, payload.thread_id)

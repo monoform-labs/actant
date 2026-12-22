@@ -11,17 +11,18 @@ from temporalio.exceptions import WorkflowAlreadyStartedError
 from temporalio.service import RPCError, RPCStatusCode
 
 from actant.infra.sandbox.access import SandboxAccess
+from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime import AgentRuntime
 from actant.runtime.temporal.activities import ThreadActivities
 from actant.runtime.temporal.types import (
-    ApplyThreadCancellationInput,
+    FinalizeRunInput,
     TemporalRuntimeConfig,
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from actant.runtime.stores import RuntimeStores
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
-from actant.runtime.types.threads import RunStatus, ThreadLinks
+from actant.runtime.types.threads import RunOutcome, RunStatus, ThreadLinks
 
 A, T = "a", "t"
 
@@ -138,7 +139,8 @@ async def test_a_cancel_reaches_every_descendant_and_no_one_else(
 ) -> None:
     family = {"root": None, "child": "root", "finished": "root", "grandchild": "finished"}
     for id, parent in {**family, "unrelated": None}.items():
-        await stores.threads.get_or_create(id, id, ThreadLinks(parent_thread_id=parent))
+        links = ThreadLinks(parent_thread_id=parent, parent_run_id=parent)
+        await stores.threads.get_or_create(id, id, links)
         await stores.runs.create(id, id, run_id=id, max_turns=5)
     await stores.runs.finish("finished", RunStatus.IDLE)
     temporal = _Temporal()
@@ -147,7 +149,7 @@ async def test_a_cancel_reaches_every_descendant_and_no_one_else(
         await runtime.cancel_thread("root", "root")
     else:
         await ThreadActivities(runtime._context).apply_thread_cancellation(
-            ApplyThreadCancellationInput("root", "root")
+            FinalizeRunInput("root", "root", "root", RunOutcome.CANCELLED, 0)
         )
     ended = {id for id in family if (await stores.runs.get(id)).status is RunStatus.CANCELLED}
     stopped = {"child", "grandchild"} | ({"root"} if by == "client" else set())
@@ -194,3 +196,40 @@ async def test_one_scan_sees_to_every_thread_owed_something(stores: RuntimeStore
     assert started == {"unread"}
     signalled = temporal.client.get_workflow_handle.return_value.signal
     signalled.assert_awaited_with(AgentThreadWorkflow.cancel, "r")
+
+
+async def test_a_late_clean_up_leaves_the_newer_runs_work_alone(stores: RuntimeStores) -> None:
+    sandboxes = AsyncMock()
+    runtime = AgentRuntime(client=_Temporal().client, stores=stores, sandboxes=sandboxes)
+    clean_up = ThreadActivities(runtime._context).apply_thread_cancellation
+    for run in ("r1", "r2"):
+        await stores.runs.create(A, T, run_id=run, max_turns=5)
+        links = ThreadLinks(parent_thread_id=T, parent_run_id=run)
+        await stores.threads.get_or_create(A, f"child of {run}", links)
+        await stores.runs.create(A, f"child of {run}", run_id=f"c-{run}", max_turns=5)
+        await stores.runs.finish(run, RunStatus.CANCELLED)
+    await clean_up(FinalizeRunInput(A, T, "r1", RunOutcome.CANCELLED, 0))
+    assert (await stores.runs.get("c-r1")).status is RunStatus.CANCELLED
+    assert (await stores.runs.get("c-r2")).status is RunStatus.ACTIVE
+    sandboxes.close.assert_not_awaited()
+    await clean_up(FinalizeRunInput(A, T, "r2", RunOutcome.CANCELLED, 0))
+    sandboxes.close.assert_awaited_once_with(T)
+
+
+async def test_an_answer_whose_signal_was_lost_is_signalled_again(stores: RuntimeStores) -> None:
+    await stores.runs.create(A, T, run_id="r", max_turns=5)
+    record = ToolCallRecord("c", "g", "r", A, T, "n", 1, "x", {})
+    asked = Message(
+        role="assistant", tool_calls=[ToolCall("c", ToolCallFunction(name="x", arguments="{}"))]
+    )
+    await stores.runs.save_turn("r", "n", asked, [record])
+    await stores.tool_calls.update_status("c", ToolCallStatus.WAITING)
+    temporal = _Temporal(failures=1)
+    runtime = AgentRuntime(client=temporal.client, stores=stores)
+    with pytest.raises(RPCError):
+        await runtime.resolve_tool_call(A, T, "c", approved=True)
+    temporal.client.start_workflow.side_effect = WorkflowAlreadyStartedError("w", "t")
+    await runtime._attend_to(await stores.threads.get(A, T))
+    signalled = temporal.client.get_workflow_handle.return_value.signal
+    signalled.assert_awaited_with(AgentThreadWorkflow.resolve_tool, "c")
+    assert temporal.taken == 1  # the scan's; the first was refused

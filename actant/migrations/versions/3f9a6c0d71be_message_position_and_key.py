@@ -1,5 +1,6 @@
 """A message has a place in its transcript, or is queued, and may have a sender's key; a
-thread names its workers' queue; a run says when nothing more is owed for it
+thread names its workers' queue and the run it works for; a run says when nothing more is owed
+for it; a sandbox is recorded before it is open
 
 Revision ID: 3f9a6c0d71be
 Revises: 2c17f5c373e8
@@ -45,6 +46,8 @@ def upgrade() -> None:
         postgresql_where=sa.text("position IS NULL"),
     )
     op.add_column("actant_threads", sa.Column("task_queue", sa.Text(), nullable=True))
+    op.add_column("actant_threads", sa.Column("parent_run_id", sa.Text(), nullable=True))
+    op.alter_column("actant_sandboxes", "provider_id", nullable=True)
     op.add_column("actant_runs", sa.Column("settled_at", sa.DateTime(timezone=True)))
     # Threads finish before this upgrade: a run still open was abandoned, long ago perhaps.
     op.execute(
@@ -77,6 +80,9 @@ def downgrade() -> None:
     op.drop_column(_TABLE, "run_id")
     op.drop_index("ix_actant_runs_unsettled", "actant_runs")
     op.drop_column("actant_runs", "settled_at")
+    op.execute("DELETE FROM actant_sandboxes WHERE provider_id IS NULL")
+    op.alter_column("actant_sandboxes", "provider_id", nullable=False)
+    op.drop_column("actant_threads", "parent_run_id")
     op.drop_column("actant_threads", "task_queue")
     op.drop_index("ix_actant_messages_queued", _TABLE)
     op.drop_index("ix_actant_messages_key", _TABLE)

@@ -76,7 +76,7 @@ class SQLAlchemyThreadStore:
                 return thread_from_row(thread)
 
     async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
-        T, M, R = ActantThreadModel, ActantMessageModel, ActantRunModel
+        T, M, R, C = ActantThreadModel, ActantMessageModel, ActantRunModel, ActantToolCallModel
         before = func.now() - timedelta(seconds=older_than_s)
         since = func.now() - ATTENDED_FOR
         unread = exists().where(
@@ -92,9 +92,15 @@ class SQLAlchemyThreadStore:
             R.settled_at.is_(None),
             R.updated_at.between(since, before),
         )
+        answered = exists().where(  # however long the person took
+            C.agent_id == T.agent_id,
+            C.thread_id == T.thread_id,
+            C.status == ToolCallStatus.WAITING,
+            C.resolution.is_not(None),
+        )
         async with self.session_factory() as session:
             rows = await session.scalars(
-                select(T).where(T.task_queue == task_queue, or_(unread, unsettled))
+                select(T).where(T.task_queue == task_queue, or_(unread, unsettled, answered))
             )
             return [thread_from_row(row) for row in rows]
 
@@ -106,6 +112,7 @@ class SQLAlchemyThreadStore:
                 if thread is None:
                     raise KeyError(thread_id)
                 await _end_open_run(session, thread, RunStatus.CANCELLED, None)
+                thread.status = ThreadStatus.CANCELLED
                 for message_id in await session.scalars(_queued(agent_id, thread_id)):
                     await _take(session, message_id)
                 return await session.scalar(
@@ -123,25 +130,13 @@ class SQLAlchemyThreadStore:
                 raise KeyError(thread_id)
             return thread_from_row(thread)
 
-    async def update(self, thread: AgentThread) -> None:
+    async def list_children(self, thread_id: str, run_id: str | None = None) -> list[AgentThread]:
+        T = ActantThreadModel
+        children = select(T).where(T.parent_thread_id == thread_id)
+        if run_id is not None:
+            children = children.where(T.parent_run_id == run_id)
         async with self.session_factory() as session:
-            async with session.begin():
-                model = await _get_or_create_thread(session, thread.agent_id, thread.id)
-                model.status = thread.status
-                model.turn_count = thread.turn_count
-                model.active_run_id = thread.active_run_id
-                model.task_queue = thread.task_queue
-                model.parent_thread_id = thread.parent_thread_id
-                model.parent_turn_id = thread.parent_turn_id
-                model.parent_tool_call_id = thread.parent_tool_call_id
-                model.sandbox_id = thread.sandbox_id
-                set_thread_access(model, thread.sandbox_access)
-
-    async def list_children(self, thread_id: str) -> list[AgentThread]:
-        async with self.session_factory() as session:
-            rows = await session.scalars(
-                select(ActantThreadModel).where(ActantThreadModel.parent_thread_id == thread_id)
-            )
+            rows = await session.scalars(children)
             return [thread_from_row(row) for row in rows]
 
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]:
@@ -451,6 +446,7 @@ class SQLAlchemyMessageStore:
     ) -> MessageRecord:
         async with self.session_factory() as session:
             async with session.begin():
+                await _lock_thread(session, agent_id, thread_id)
                 row = _add_message(session, agent_id, thread_id, turn_id, message)
         return MessageRecord(row.message_id, agent_id, thread_id, message)
 
@@ -581,6 +577,8 @@ async def _linked_thread(
     thread = await _get_or_create_thread(session, agent_id, thread_id)
     thread.task_queue = links.task_queue or thread.task_queue
     thread.parent_thread_id = thread.parent_thread_id or links.parent_thread_id
+    thread.parent_run_id = links.parent_run_id or thread.parent_run_id
+    thread.parent_tool_call_id = links.parent_tool_call_id or thread.parent_tool_call_id
     thread.sandbox_id = thread.sandbox_id or links.sandbox_id
     if thread.sandbox_user is None:
         set_thread_access(thread, links.sandbox_access)
@@ -756,12 +754,9 @@ async def _add_calls(
 
 
 async def _add_call(session: AsyncSession, call: ToolCallRecord) -> ToolCallRecord:
-    C = ActantToolCallModel
-    values = {
-        column.key: value
-        for column in C.__table__.columns
-        if (value := getattr(tool_call_row(call), column.key)) is not None
-    }
+    C, row = ActantToolCallModel, tool_call_row(call)
+    given = {column.key: getattr(row, column.key) for column in C.__table__.columns}
+    values = {name: value for name, value in given.items() if value is not None}
     added = await session.scalar(
         insert(C).values(values).on_conflict_do_nothing().returning(C.tool_call_id)
     )

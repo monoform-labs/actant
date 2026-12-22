@@ -28,7 +28,7 @@ from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.types import (
-    ApplyThreadCancellationInput,
+    FinalizeRunInput,
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
@@ -184,9 +184,11 @@ async def test_a_thread_works_in_the_sandbox_it_names_and_never_closes_it(
         thread = await s.stores.threads.get(_AGENT, _THREAD)
         assert thread.sandbox_id == "scan_1"
         assert await s.stores.sandboxes.get(_THREAD) is None  # no sandbox of its own
+        [run] = await s.stores.runs.list_for_thread(_AGENT, _THREAD)
+        cancelled = FinalizeRunInput(_AGENT, _THREAD, run.id, RunOutcome.CANCELLED, 0)
         await ThreadActivities(
             ActivityContext(stores=s.stores, sandboxes=s.sandboxes)
-        ).apply_thread_cancellation(ApplyThreadCancellationInput(_AGENT, _THREAD))
+        ).apply_thread_cancellation(cancelled)
         record = await s.stores.sandboxes.get("scan_1")
         assert record is not None and record.provider_id == opened.id
         await asyncio.wait_for(handle.result(), timeout=5.0)

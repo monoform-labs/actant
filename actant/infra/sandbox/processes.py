@@ -324,8 +324,8 @@ class Slot:
             return None
 
     async def close(self) -> None:
-        if self._current is not None and not self._spent():
-            await (await self._current).close()
+        if not self._spent() and (worker := await self.worker()) is not None:
+            await worker.close()
 
 
 class Workers:

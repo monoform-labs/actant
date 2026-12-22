@@ -132,17 +132,20 @@ class SandboxRegistry:
     async def _resolve(self, sandbox_id: str, spec: SandboxSpec | None) -> Sandbox:
         """The recorded sandbox, or a new one if there is none its backend still has. When
         another worker records one first, that one is used and ours is closed."""
-        record = await self._store.get(sandbox_id)
-        use = spec or (record.spec if record is not None else None)
-        if use is None:
+        if spec is None:
+            record = await self._store.get(sandbox_id)
+        else:
+            record = await self._store.reserve(sandbox_id, spec)
+        if record is None:
             raise KeyError(f"no sandbox is open under {sandbox_id!r}")
-        if record is not None and (live := await self._adopt(record, spec)) is not None:
+        use = spec or record.spec
+        if (live := await self._adopt(record, spec)) is not None:
             return live
         opened = await self.provider(use.backend).open(use, sandbox_id=sandbox_id)
         try:
             held = await self._store.claim(
                 sandbox_id,
-                expected=record.provider_id if record is not None else None,
+                expected=record.provider_id,
                 provider_id=opened.id,
                 spec=use,
             )
@@ -157,8 +160,10 @@ class SandboxRegistry:
         raise KeyError(f"sandbox {sandbox_id} was closed or replaced while it was opened")
 
     async def _adopt(self, record: SandboxRecord, spec: SandboxSpec | None) -> Sandbox | None:
-        """The recorded sandbox, its owner's new ``spec`` recorded with it. None when its
-        backend no longer has it, or it was closed or replaced meanwhile."""
+        """The recorded sandbox, its owner's new ``spec`` recorded with it. None when none is
+        open yet, its backend no longer has it, or it was closed or replaced meanwhile."""
+        if record.provider_id is None:
+            return None
         use = spec or record.spec
         provider = self.provider(use.backend)
         try:
@@ -202,7 +207,11 @@ class SandboxRegistry:
         self._recorded.pop(sandbox_id, None)
         self._live.pop(sandbox_id, None)
         record = await self._store.get(sandbox_id)
-        if record is None:
+        if record is not None and record.provider_id is None:
+            if await self._store.forget(sandbox_id, provider_id=None):
+                return  # whoever is opening it finds no record, and closes what it opened
+            record = await self._store.get(sandbox_id)
+        if record is None or record.provider_id is None:
             return
         provider = self.provider(record.spec.backend)
         sandbox = None

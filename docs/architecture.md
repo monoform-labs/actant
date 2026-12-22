@@ -138,18 +138,17 @@ that row.
 For every tool call in one turn:
 
 ```text
-1. Schedule admit_tool for every call.
-2. Await all admission outcomes in completion order.
-3. For each outcome:
-   EXECUTE -> schedule execute_tool
-   AWAIT_HUMAN  -> suspend until a resolve_tool signal arrives
-   DENY -> no second activity; admission already persisted a terminal result
-4. Await every tool outcome in completion order.
-5. Run finalize_tool_group once.
-6. Return control to the agent run for its next agent turn.
+1. For every call, at once:
+   admit_tool
+   EXECUTE -> execute_tool
+   AWAIT_HUMAN  -> suspend until the call's answer is stored, then resolve_tool
+   DENY -> nothing more; admission already stored a terminal result
+2. Wait for every call.
+3. Run finalize_tool_group once.
+4. Return control to the agent run for its next agent turn.
 ```
 
-Admission and execution use `workflow.as_completed`. Completion order does not
+A call slow to be admitted holds up no other. Completion order does not
 control transcript order: `finalize_tool_group` materializes results in a
 deterministic order after the whole group has resolved.
 

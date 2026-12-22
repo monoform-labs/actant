@@ -27,11 +27,9 @@ from actant.runtime.compaction import (
 )
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
-    UNREGISTERED_SUMMARIZER,
     ActivityName,
     CompactContextInput,
     CompactionConfig,
-    CompactionOutcome,
     CompactionTrigger,
     ContextSummary,
     StoreSummaryInput,
@@ -47,28 +45,29 @@ class CompactionActivities:
         self.context = context
 
     @activity.defn(name=ActivityName.COMPACT_CONTEXT)
-    async def compact_context(self, payload: CompactContextInput) -> CompactionOutcome:
+    async def compact_context(self, payload: CompactContextInput) -> None:
         """Summarize the model's view before the carried turn, on the agent's own model
         with no tools, and append the compaction row. No stored message changes.
 
         The summary call carries at most what the last request carried, so it is
         under the image limit, and its output is capped to the window's margin. If
         the call fails the activity fails, retryable, and the thread keeps its full
-        context.
+        context. One already compacted since, by an attempt whose worker was lost, is done.
         """
-        summary = await self._summarize(payload)
-        outcome = await self.store(
+        rows = await self.context.stores.messages.list_for_model(
+            payload.agent_id, payload.thread_id
+        )
+        if _latest_compaction(rows) != payload.trigger.base:
+            return
+        await self.store(
             payload.agent_id,
             payload.thread_id,
             payload.run_id,
-            summary,
+            await self._summarize(payload),
             payload.config.keep,
             turn_id=payload.turn_id,
             turn_index=payload.turn_index,
         )
-        if outcome is None:
-            raise ApplicationError("the context was compacted meanwhile", non_retryable=True)
-        return outcome
 
     @activity.defn(name=ActivityName.SUMMARIZE_CONTEXT)
     async def summarize_context(self, payload: CompactContextInput) -> ContextSummary:
@@ -189,7 +188,6 @@ class CompactionActivities:
         if llm is None:
             raise ApplicationError(
                 f"no summarizer named {config.summarizer!r} is registered",
-                type=UNREGISTERED_SUMMARIZER,
                 non_retryable=True,
             )
         window = _limit(llm, "context_window_tokens")
@@ -258,13 +256,13 @@ class CompactionActivities:
         *,
         turn_id: str | None = None,
         turn_index: int | None = None,
-    ) -> CompactionOutcome | None:
+    ) -> None:
         """Append the compaction row for ``summary``. It replaces the messages through
         its boundary; every message the model sees after the boundary is kept, with
-        the latest one of each ``keep`` tag before it. ``None``, storing nothing, when
-        the context was compacted since the summary started."""
+        the latest one of each ``keep`` tag before it. Nothing is stored when the context was
+        compacted since the summary started."""
         rows = await self.context.stores.messages.list_for_model(agent_id, thread_id)
-        latest = next((m.id for m in reversed(rows) if m.kind == "compaction"), None)
+        latest = _latest_compaction(rows)
         if latest != summary.base:
             logger.info(
                 "actant.compaction.stale agent=%s thread=%s base=%s latest=%s",
@@ -273,7 +271,7 @@ class CompactionActivities:
                 summary.base,
                 latest,
             )
-            return None
+            return
         # The one full-history read: the latest message of each kept tag may be
         # older than any compaction since.
         history = await self.context.stores.messages.list_for_thread(agent_id, thread_id)
@@ -307,7 +305,10 @@ class CompactionActivities:
         thread = await self.context.stores.threads.get_or_create(agent_id, thread_id)
         events = self.context.events(thread, run_id=run_id, turn_id=turn_id, turn_index=turn_index)
         await events.on_context_compacted(record.id, block)
-        return CompactionOutcome(record.id, block.tokens_after, block.images_after)
+
+
+def _latest_compaction(rows: list[Message]) -> str | None:
+    return next((m.id for m in reversed(rows) if m.kind == "compaction"), None)
 
 
 def _cut(view: ModelView, trigger: CompactionTrigger) -> int:
@@ -371,7 +372,11 @@ def compaction_trigger(
         if through is None:
             return None
         return CompactionTrigger(
-            reason=reason, tokens=measure.tokens, images=measure.images, through=through
+            reason=reason,
+            tokens=measure.tokens,
+            images=measure.images,
+            through=through,
+            base=model_view.compaction_id,
         )
     if start <= floor:
         # Nothing stored before the pending messages but the last summary: a new
@@ -386,5 +391,9 @@ def compaction_trigger(
         return None
     carried = [i for i in model_view.ids[start:] if i is not None]
     return CompactionTrigger(
-        reason=reason, tokens=measure.tokens, images=measure.images, carried=carried
+        reason=reason,
+        tokens=measure.tokens,
+        images=measure.images,
+        carried=carried,
+        base=model_view.compaction_id,
     )

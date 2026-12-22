@@ -41,11 +41,6 @@ class ActivityTimeouts:
             raise ValueError("activity timeouts must be positive")
 
 
-#: The ``ApplicationError`` type a thread fails with when ``CompactionConfig.summarizer``
-#: names a client its worker never registered.
-UNREGISTERED_SUMMARIZER = "UnregisteredSummarizer"
-
-
 @dataclass(frozen=True)
 class CompactionConfig:
     """When to compact the model's context, and what survives it verbatim.
@@ -191,7 +186,6 @@ class ActivityName(StrEnum):
     ADMIT_TOOL = "admit_tool"
     EXECUTE_TOOL = "execute_tool"
     RESOLVE_TOOL = "resolve_tool"
-    SUMMARY_READY = "summary_ready"
     FINALIZE_TOOL_GROUP = "finalize_tool_group"
     FINALIZE_RUN = "finalize_run"
     NOTIFY_RUN_COMPLETED = "notify_run_completed"
@@ -347,6 +341,8 @@ class CompactionTrigger:
     # A background trigger's boundary: the last stored message the summary
     # replaces. Later messages are all kept when it is stored.
     through: str | None = None
+    # The compaction the request was built on: a later one has already done this.
+    base: str | None = None
 
 
 @dataclass(frozen=True)
@@ -393,13 +389,6 @@ class StoreSummaryInput:
 
 
 @dataclass(frozen=True)
-class CompactionOutcome:
-    message_id: str
-    tokens_after: int
-    images_after: int
-
-
-@dataclass(frozen=True)
 class ToolCallSpec:
     """Subset of ``ToolCallRecord`` that the workflow needs to fan out tools.
 
@@ -443,15 +432,12 @@ class AdmitInput:
 
 @dataclass(frozen=True)
 class AdmitOutcome:
-    """Structured output of ``admit_tool``. Activity is infallible —
-    any unexpected exception is mapped to ``decision=BLOCK`` with the
-    exception text in ``reason``."""
+    """Whether a call may run. What the tool's own check raises refuses it, as ``reason``."""
 
     tool_call_id: str
     decision: AdmitDecision
     reason: str | None = None
-    # Set when ``decision == WAIT``; the prompt the external resolver
-    # should display / use. Surfaces to ``on_tool_waiting`` hook.
+    # With ``AWAIT_HUMAN``: what the person is asked.
     wait_request: dict[str, Any] | None = None
 
 
@@ -467,10 +453,7 @@ class ExecuteInput:
 
 @dataclass(frozen=True)
 class ExecuteOutcome:
-    """Structured output of ``execute_tool`` and ``resolve_tool``.
-    Activities are infallible — any
-    unexpected exception is mapped to ``status=FAILED`` with the
-    error captured in ``result``."""
+    """How a call ended. What the tool raises is a ``FAILED`` call, its error the result."""
 
     tool_call_id: str
     status: ExecuteStatus
@@ -488,16 +471,7 @@ class ResolveToolInput:
 
 
 @dataclass(frozen=True)
-class ApplyThreadCancellationInput:
-    """Thread-level cancel cleanup.
-
-    Idempotent. Walks open ``tool_calls`` and writes the
-    ``session_cancelled`` placeholder so the LLM transcript invariant
-    holds. Sets ``thread.status = CANCELLED`` and clears
-    ``active_run_id``. Always called on workflow cancel — even when
-    there's no active run for ``finalize_run`` to handle.
-    """
-
+class ThreadRef:
     agent_id: str
     thread_id: str
 
@@ -509,9 +483,8 @@ class ApplyThreadCancellationInput:
 class ThreadStateView:
     agent_id: str
     thread_id: str
-    #: None when read from the stores, which cannot see a running
-    #: workflow's queue. Only a live workflow knows its own depth.
-    inbox_size: int | None
+    #: The messages no turn has taken.
+    inbox_size: int
     turn_count_total: int
     current_run_id: str | None
     cancelled: bool

@@ -11,11 +11,10 @@ from __future__ import annotations
 import asyncio
 import logging
 import uuid
-from collections.abc import Sequence
+from collections.abc import Awaitable, Callable, Sequence
 
 import pytest
 from temporalio.client import WorkflowFailureError, WorkflowHistory
-from temporalio.exceptions import ApplicationError
 from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
@@ -37,13 +36,14 @@ from actant.runtime.compaction import (
 )
 from actant.runtime.events.streaming import StreamListener
 from actant.runtime.stores import RuntimeStores
-from actant.runtime.temporal.activities import TemporalRuntimeActivities
+from actant.runtime.temporal.activities import CompactionActivities, TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
+    CompactContextInput,
+    CompactionTrigger,
     CompactionConfig,
     TemporalRuntimeConfig,
     ThreadInput,
-    UNREGISTERED_SUMMARIZER,
 )
 from actant.runtime.types.threads import RunStatus
 from actant.runtime.temporal.workflow import AgentThreadWorkflow, ContextSummaryWorkflow
@@ -1021,15 +1021,12 @@ async def _in_a_workflow(
     return stores, None
 
 
-async def test_the_workflow_fails_once_on_an_unregistered_summarizer_and_opens_no_run(
-    stores: RuntimeStores,
-) -> None:
+async def test_an_unregistered_summarizer_fails_the_run_and_says_so(stores: RuntimeStores) -> None:
     llm = FakeLLM([_call("a", input_tokens=9_500)], context_window_tokens=10_000)
     stores, failed = await _in_a_workflow(stores, llm, CompactionConfig(summarizer="nope"))
-    cause = failed  # start_run is a local activity: its failure is the workflow's cause
-    assert isinstance(cause, ApplicationError) and cause.type == UNREGISTERED_SUMMARIZER
-    assert "no summarizer named 'nope'" in str(cause)
-    assert llm.calls == [] and await stores.runs.list_for_thread(_AGENT, _THREAD) == []
+    [run] = await stores.runs.list_for_thread(_AGENT, _THREAD)
+    assert failed is None and llm.calls == [] and run.status is RunStatus.FAILED
+    assert "no summarizer named 'nope'" in (run.stop_reason or "")
 
 
 class _FlakySummaryLLM(FakeLLM):
@@ -1086,3 +1083,64 @@ async def test_a_summarizer_that_fails_falls_back_to_the_agents_model(
     assert await s.run("first", CompactionConfig(summarizer="down")) is RunStatus.IDLE
     [(_, block)] = await s.compactions()
     assert block.summary == "SUMMARY" and len(down.calls) == 1
+
+
+async def test_a_cancel_leaves_the_summary_in_flight_and_the_thread_goes_on(host: Host) -> None:
+    replies = [_call("a", input_tokens=6_000), _call("b", input_tokens=9_500), _says("next done")]
+    llm = _AheadLLM(replies)
+    llm.release.clear()
+    agent = AgentDefinition(id=_AGENT, name="a", persona="p", llm=llm, tools=ToolRegistry([note]))
+    runtime = AgentRuntime(
+        client=host.client,
+        stores=host.stores,
+        resolve_agent=static_agents({_AGENT: agent}),
+        config=TemporalRuntimeConfig(task_queue=uuid.uuid4().hex, context_compaction=_AHEAD),
+    )
+
+    async def runs() -> list[RunStatus]:
+        found = await host.stores.runs.list_for_thread(_AGENT, _THREAD)
+        return [run.status for run in found]
+
+    async def until(ready: Callable[[], Awaitable[bool]]) -> None:
+        async with asyncio.timeout(20):
+            while not await ready():
+                await asyncio.sleep(0.05)
+
+    async def held() -> bool:  # past the hard limit, waiting on the summary
+        calls = await host.stores.tool_calls.get_open_for_thread(_AGENT, _THREAD)
+        return len(llm.turns) == 2 and len(llm.summaries) == 1 and not calls
+
+    async def answered() -> bool:
+        return await runs() == [RunStatus.IDLE, RunStatus.CANCELLED]
+
+    worker = asyncio.create_task(runtime.run_worker())
+    try:
+        await runtime.send_message(_AGENT, _THREAD, "first")
+        await until(held)
+        await asyncio.sleep(0.5)
+        await runtime.cancel_thread(_AGENT, _THREAD)
+        await runtime.send_message(_AGENT, _THREAD, "next")
+        await asyncio.sleep(0.2)
+        llm.release.set()
+        await until(answered)
+        assert len(llm.summaries) == 1  # the one that was in flight, not a second
+    finally:
+        await runtime.shutdown()
+        await worker
+
+
+async def test_a_compaction_made_again_after_a_lost_worker_changes_nothing(
+    stores: RuntimeStores,
+) -> None:
+    llm = _AheadLLM([])
+    agent = AgentDefinition(id=_AGENT, name="a", persona="p", llm=llm, tools=ToolRegistry([note]))
+    context = ActivityContext(stores=stores, resolve_agent=static_agents({_AGENT: agent}))
+    await stores.messages.append_user(_AGENT, _THREAD, "first")
+    await stores.runs.create(_AGENT, _THREAD, run_id="r", max_turns=5)
+    payload = CompactContextInput(
+        _AGENT, _THREAD, "r", "n", 1, CompactionTrigger("tokens", 9_500, 0), CompactionConfig()
+    )
+    for _ in range(2):
+        await CompactionActivities(context).compact_context(payload)
+    kinds = [m.kind for m in await stores.messages.list_for_thread(_AGENT, _THREAD)]
+    assert kinds.count("compaction") == 1 and len(llm.summaries) == 1

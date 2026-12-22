@@ -11,6 +11,10 @@ from pathlib import Path
 from typing import NamedTuple
 
 
+#: How long a killed command's last output is waited for.
+KILLED_WAIT_S = 2.0
+
+
 class Finished(NamedTuple):
     #: ``None``: killed at the timeout.
     returncode: int | None
@@ -38,17 +42,37 @@ async def run_command(
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
+    stdout, stderr = bytearray(), bytearray()
+    ending = asyncio.ensure_future(_to_its_end(process, stdin, stdout, stderr))
     try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout)
-    except TimeoutError:
-        signal_group(process, signal.SIGKILL)
-        stdout, stderr = await process.communicate()
-        return Finished(None, stdout or b"", stderr)
-    except asyncio.CancelledError:
-        signal_group(process, signal.SIGKILL)
-        await process.wait()
-        raise
-    return Finished(process.returncode, stdout or b"", stderr)
+        ended, _ = await asyncio.wait([ending], timeout=timeout)
+    finally:
+        if not ending.done():
+            signal_group(process, signal.SIGKILL)
+            # Something it started may have left the group and still hold its pipes.
+            await asyncio.wait([ending], timeout=KILLED_WAIT_S)
+            ending.cancel()
+    if ended:
+        ending.result()
+    return Finished(process.returncode if ended else None, bytes(stdout), bytes(stderr))
+
+
+async def _to_its_end(
+    process: asyncio.subprocess.Process, stdin: bytes | None, stdout: bytearray, stderr: bytearray
+) -> None:
+    async def feed() -> None:
+        if process.stdin is not None and stdin is not None:
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):  # it did not read it
+                process.stdin.write(stdin)
+                await process.stdin.drain()
+            process.stdin.close()
+
+    async def read(pipe: asyncio.StreamReader | None, into: bytearray) -> None:
+        while pipe is not None and (data := await pipe.read(65536)):
+            into += data
+
+    await asyncio.gather(feed(), read(process.stdout, stdout), read(process.stderr, stderr))
+    await process.wait()
 
 
 def signal_group(process: asyncio.subprocess.Process, signum: int) -> None:

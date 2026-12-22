@@ -91,7 +91,7 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
             assert (await stores.threads.get("a", "t")).status is ThreadStatus.FAILED
             assert not await stores.tool_calls.get_open_for_thread("a", "t")
             assert failures == [boundary]
-            assert calls == (["ok"] if boundary == "execute" else [])
+            assert calls == ["ok"]  # its sibling's failure is not its own
             assert (await stores.tool_calls.get("broken")).status is ToolCallStatus.FAILED
             messages = await runtime.thread("a", "t").messages()
             assert [m.role for m in messages] == ["user", "assistant", "tool", "tool"]

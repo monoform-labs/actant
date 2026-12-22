@@ -2,6 +2,7 @@
 
 from examples.demo.server.app.events import DemoEvents, EventBroker
 from actant.runtime.stores import RuntimeStores
+from actant.runtime.types.threads import ThreadLinks
 
 
 async def test_fresh_demo_router_publishes_grandchild_to_root(stores: RuntimeStores) -> None:
@@ -10,9 +11,8 @@ async def test_fresh_demo_router_publishes_grandchild_to_root(stores: RuntimeSto
         ("researcher", "child", "root"),
         ("summarizer", "leaf", "child"),
     ]:
-        thread = await stores.threads.get_or_create(agent_id, thread_id)
-        thread.parent_thread_id = parent
-        await stores.threads.update(thread)
+        links = ThreadLinks(parent_thread_id=parent)
+        await stores.threads.get_or_create(agent_id, thread_id, links)
     publisher = EventBroker()
     router = DemoEvents(stores.threads, publisher, ["root", "researcher", "summarizer"])
     await router.publish(

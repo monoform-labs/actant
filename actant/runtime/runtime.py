@@ -41,7 +41,7 @@ from actant.runtime.thread import ThreadHandle
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadLinks, ThreadStatus
 from actant.infra.sandbox.access import SandboxAccess
 from actant.tools.admission import ToolResolution
-from actant.tools.calls import TERMINAL, ToolCallStatus
+from actant.tools.calls import TERMINAL, ToolCallRecord, ToolCallStatus
 from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
 from actant.infra.assets import AssetResolver, AssetStore
@@ -184,7 +184,11 @@ class AgentRuntime:
         re-sending starts no new execution if one is already running.
         """
         links = ThreadLinks(
-            self.config.task_queue, parent_thread_id, parent_run_id, sandbox_id, sandbox_access
+            self.config.task_queue,
+            parent_thread_id,
+            parent_run_id,
+            sandbox_id=sandbox_id,
+            sandbox_access=sandbox_access,
         )
         queued = await self.stores.messages.enqueue(
             agent_id,
@@ -212,7 +216,8 @@ class AgentRuntime:
 
     async def _attend(self) -> None:
         """Until cancelled: see to the threads that are owed something. A sender stopped
-        before waking one, or its workflow was ended from outside or missed a cancel."""
+        before waking one, or its workflow was ended from outside, or missed a cancel or a
+        person's answer."""
         every_s = self.config.attend_every_s
         while True:
             await asyncio.sleep(every_s)
@@ -241,6 +246,11 @@ class AgentRuntime:
             for run in await self.stores.runs.unsettled(thread.agent_id, thread.id):
                 if run.status is RunStatus.CANCELLED:
                     await self._stop_workflow_run(thread.agent_id, thread.id, run.id)
+            for call in await self.stores.tool_calls.get_open_for_thread(
+                thread.agent_id, thread.id
+            ):
+                if call.status is ToolCallStatus.WAITING and call.resolution is not None:
+                    await self._say_answered(call)
         else:
             logger.warning("started thread %s for work it had left", thread.id)
 
@@ -310,16 +320,20 @@ class AgentRuntime:
             raise ToolCallNotWaitingError(tool_call_id, record.status)
         resolution = ToolResolution(approved, answer, payload or {})
         await self.stores.tool_calls.answer(tool_call_id, resolution.to_dict())
-        handle = self.client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
-        await handle.signal(AgentThreadWorkflow.resolve_tool, tool_call_id)
+        await self._say_answered(record)
+
+    async def _say_answered(self, call: ToolCallRecord) -> None:
+        handle = self.client.get_workflow_handle(self._workflow_id(call.agent_id, call.thread_id))
+        await handle.signal(AgentThreadWorkflow.resolve_tool, call.id)
 
     async def cancel_thread(self, agent_id: str, thread_id: str) -> None:
         """Stop a thread's run and its descendants', across agents and workers.
 
         The run has ended when this returns, its open tool calls closed, and no turn or
         tool still in flight can add to it. A message sent before the cancel is kept and
-        starts nothing; one sent after it starts the next run. A thread with no open run
-        is left as it is. One that raised can be made again.
+        starts nothing; one sent after it starts the next run. With no run open the thread is
+        cancelled all the same, so a child's late result does not start one. A cancel that
+        raised can be made again.
         """
         try:
             run_id = await self.stores.threads.cancel(agent_id, thread_id)
@@ -339,9 +353,10 @@ class AgentRuntime:
             if error.status is not temporalio.service.RPCStatusCode.NOT_FOUND:
                 raise  # NOT_FOUND: the workflow has closed, and nothing is in flight
 
-    async def _cancel_children(self, thread_id: str) -> None:
-        # A finished child may itself have running delegated work.
-        children = await self.stores.threads.list_children(thread_id)
+    async def _cancel_children(self, thread_id: str, run_id: str | None = None) -> None:
+        """All of a thread's children, or those ``run_id`` started. A finished child may
+        itself have running delegated work."""
+        children = await self.stores.threads.list_children(thread_id, run_id)
         await _each([self.cancel_thread(child.agent_id, child.id) for child in children])
 
     async def get_state(self, agent_id: str, thread_id: str) -> ThreadStateView:

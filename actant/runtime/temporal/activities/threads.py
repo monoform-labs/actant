@@ -6,7 +6,7 @@ from temporalio import activity
 
 from actant.infra.temporal import heartbeating
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.types import ActivityName, ApplyThreadCancellationInput
+from actant.runtime.temporal.types import ActivityName, FinalizeRunInput
 
 
 class ThreadActivities:
@@ -16,15 +16,17 @@ class ThreadActivities:
         self.context = context
 
     @activity.defn(name=ActivityName.APPLY_THREAD_CANCELLATION)
-    async def apply_thread_cancellation(self, payload: ApplyThreadCancellationInput) -> None:
-        """After a cancelled run: stop the thread's descendants and close its sandbox."""
+    async def apply_thread_cancellation(self, payload: FinalizeRunInput) -> None:
+        """After a cancelled run: stop the children it started and close the thread's sandbox.
+        Done late, it leaves alone what a newer run has started or works in."""
         async with heartbeating():
             if self.context.cancel_children is not None:
-                await self.context.cancel_children(payload.thread_id)
-            if self.context.sandboxes is not None:
-                # Only the thread's own sandbox: one it names belongs to whoever opened it.
-                thread = await self.context.stores.threads.get_or_create(
-                    payload.agent_id, payload.thread_id
-                )
-                if thread.sandbox_id is None:
-                    await self.context.sandboxes.close(payload.thread_id)
+                await self.context.cancel_children(payload.thread_id, payload.run_id)
+            if self.context.sandboxes is None:
+                return
+            stores = self.context.stores
+            thread = await stores.threads.get(payload.agent_id, payload.thread_id)
+            newest = (await stores.runs.list_for_thread(payload.agent_id, payload.thread_id))[0]
+            # A sandbox the thread names belongs to whoever opened it.
+            if thread.sandbox_id is None and newest.id == payload.run_id:
+                await self.context.sandboxes.close(payload.thread_id)

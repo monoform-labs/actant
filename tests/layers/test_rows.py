@@ -333,3 +333,40 @@ async def test_two_runs_are_never_open_on_one_thread(stores: RuntimeStores) -> N
     )
     runs = await stores.runs.list_for_thread(A, T)
     assert [run.status for run in runs].count(RunStatus.ACTIVE) == 1
+
+
+async def test_a_cancel_between_runs_still_cancels_the_thread(stores: RuntimeStores) -> None:
+    await opened(stores)
+    await stores.runs.finish("r", RunStatus.IDLE)
+    assert await stores.threads.cancel(A, T) is None
+    assert (await stores.threads.get(A, T)).status is ThreadStatus.CANCELLED
+    # so a child's late result starts nothing
+    assert not await stores.messages.enqueue(A, T, "result", wake_cancelled=False)
+
+
+async def test_a_child_belongs_to_the_run_that_last_sent_it_work(stores: RuntimeStores) -> None:
+    for run in ("r1", "r2"):
+        await stores.runs.create(A, T, run_id=run, max_turns=5)
+        for child in ("both", run):
+            links = ThreadLinks(None, T, run, parent_tool_call_id=f"call of {run}")
+            await stores.messages.enqueue(A, child, "work", links=links)
+        await stores.runs.finish(run, RunStatus.IDLE)
+    of = {run: await stores.threads.list_children(T, run) for run in ("r1", "r2", None)}
+    names = {run: {child.id for child in children} for run, children in of.items()}
+    assert (await stores.threads.get(A, "both")).parent_tool_call_id == "call of r2"
+    assert names == {"r1": {"r1"}, "r2": {"both", "r2"}, None: {"both", "r1", "r2"}}
+
+
+async def test_an_answer_no_workflow_took_is_owed(stores: RuntimeStores) -> None:
+    await stores.threads.get_or_create(A, T, ThreadLinks(task_queue="q"))
+    await opened(stores, "c")
+
+    async def owed() -> bool:
+        return bool(await stores.threads.unattended("q", older_than_s=3600))
+
+    await stores.tool_calls.update_status("c", ToolCallStatus.WAITING)
+    assert not await owed()
+    await stores.tool_calls.answer("c", {"approved": True})
+    assert await owed()
+    await stores.tool_calls.update_status("c", ToolCallStatus.COMPLETED, result={})
+    assert not await owed()

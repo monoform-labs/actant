@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     import httpx
 
 import actant.infra.sandbox.host as host
-from actant.infra.temporal import heartbeating
+from actant.infra.temporal import heartbeating, worker_stopping
 from actant.infra.sandbox.base import Endpoint, Sandbox
 from actant.infra.sandbox.protocol import CallRequest, CallResponse, CancelRequest, Route
 
@@ -270,7 +270,8 @@ async def _post(
             )
         status, data = response.status_code, response.content
     except asyncio.CancelledError:
-        await _abandon(endpoint, request.call_id, client)
+        if not worker_stopping():  # the next worker sends the call again, and attaches to it
+            await _abandon(endpoint, request.call_id, client)
         raise
     except (OSError, httpx.HTTPError) as error:
         await _abandon(endpoint, request.call_id, client)

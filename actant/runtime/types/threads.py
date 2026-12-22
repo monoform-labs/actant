@@ -70,12 +70,15 @@ class AgentThread:
 @dataclass(frozen=True)
 class ThreadLinks:
     """What a thread is tied to, recorded with the message that opens it; the first of each
-    stands, but for ``task_queue``, which is the last message's."""
+    stands, but for ``task_queue`` and the parent's run and call, which are the last
+    message's."""
 
     task_queue: str | None = None
     parent_thread_id: str | None = None
     #: The parent's run this is sent for. Nothing is stored once that run has ended.
     parent_run_id: str | None = None
+    #: The parent's tool call that sent it, for an app to read back.
+    parent_tool_call_id: str | None = None
     sandbox_id: str | None = None
     sandbox_access: SandboxAccess | None = None
 
@@ -99,10 +102,6 @@ class AgentRun:
     #: Why a run ended when the status alone does not say (an exhausted task
     #: agent that stopped without finishing, for one).
     stop_reason: str | None = None
-
-    @property
-    def remaining_turns(self) -> int:
-        return max(0, self.max_turns - self.turn_count)
 
 
 @dataclass(frozen=True)

@@ -64,7 +64,6 @@ from actant.runtime.temporal.types import (
     AdmitDecision,
     AdmitInput,
     AdmitOutcome,
-    ApplyThreadCancellationInput,
     CompactContextInput,
     CompactionConfig,
     CompactionTrigger,
@@ -78,6 +77,7 @@ from actant.runtime.temporal.types import (
     StoreSummaryInput,
     SummaryJob,
     ThreadInput,
+    ThreadRef,
     ToolCallSpec,
     TurnResult,
 )
@@ -110,16 +110,9 @@ _T = TypeVar("_T")
 
 @workflow.defn
 class AgentThreadWorkflow:
-    """The thread.
-
-    The workflow owns the durable lifetime of one agent thread. Each inbox
-    activation starts an agent run that continues until ``COMPLETED``,
-    ``EXHAUSTED``, ``FAILED``, or ``CANCELLED``. After finalization, the thread
-    workflow closes if its inbox is empty. A later message starts a new
-    execution with the same logical thread id and persisted transcript.
-
-    Exhaustion ends only the current agent run. The agent thread remains alive
-    and the next inbound message starts a fresh run with a fresh budget.
+    """One agent thread while it has work. Queued messages open a run, which goes on until
+    ``COMPLETED``, ``EXHAUSTED``, ``FAILED`` or ``CANCELLED``; with none queued the workflow
+    closes, and the next message starts it again on the same transcript.
     """
 
     def __init__(self) -> None:
@@ -190,7 +183,7 @@ class AgentThreadWorkflow:
         """Do what is owed for the runs of an execution that was ended from outside."""
         for left in await workflow.execute_local_activity_method(
             RunActivities.unsettled_runs,
-            ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
+            ThreadRef(payload.agent_id, payload.thread_id),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         ):
             await self._finalize_run(payload, left)
@@ -271,7 +264,7 @@ class AgentThreadWorkflow:
             if ended.outcome is RunOutcome.CANCELLED:
                 await workflow.execute_activity_method(
                     ThreadActivities.apply_thread_cancellation,
-                    ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
+                    finalized,
                     start_to_close_timeout=timeout,  # closing a sandbox pushes its disk first
                     heartbeat_timeout=heartbeat,
                     retry_policy=_AFTER_RUN_RETRY,
@@ -360,29 +353,29 @@ class AgentThreadWorkflow:
         )
 
     async def _run_tool_group(self, payload: ThreadInput, turn: TurnResult) -> bool:
-        """Admit every call at once, run every call at once, and store the results together.
-        Whether one of them ends the run.
+        """Run every call at once, then store their results together. Whether one of them
+        ends the run.
 
         What a tool raises is its result. A failure of Temporal's own fails the run, once
         the call's siblings are done.
         """
-        admitted = await _all([self._admit_tool(payload, call) for call in turn.tool_calls])
-        # Admission wrote a refused call's result: there is nothing to run.
-        running = [
-            self._execute_tool(payload, call)
-            if outcome.decision is AdmitDecision.EXECUTE
-            else self._resolve_tool(payload, call)
-            for call, outcome in zip(turn.tool_calls, admitted, strict=True)
-            if outcome.decision is not AdmitDecision.DENY
-        ]
-        finished = any(outcome.terminal for outcome in await _all(running))
+        ended = await _all([self._run_call(payload, call) for call in turn.tool_calls])
         await workflow.execute_local_activity_method(
             ToolActivities.finalize_tool_group,
             turn.tool_calls[0].group_id,
             start_to_close_timeout=_FINALIZE_TIMEOUT,
             retry_policy=RetryPolicy(maximum_attempts=2),
         )
-        return finished
+        return any(ended)
+
+    async def _run_call(self, payload: ThreadInput, call: ToolCallSpec) -> bool:
+        """Admit one call, then run it or wait for its answer. Whether it ends the run."""
+        admitted = await self._admit_tool(payload, call)
+        if admitted.decision is AdmitDecision.DENY:
+            return False  # admission stored the refusal as its result
+        if admitted.decision is AdmitDecision.EXECUTE:
+            return (await self._execute_tool(payload, call)).terminal
+        return (await self._resolve_tool(payload, call)).terminal
 
     async def _admit_tool(self, payload: ThreadInput, call: ToolCallSpec) -> AdmitOutcome:
         return await workflow.execute_activity_method(
@@ -441,12 +434,13 @@ class AgentThreadWorkflow:
             return
         job = SummaryJob(compact, payload.activity_timeouts)
         try:
-            self._summary_job = await workflow.start_child_workflow(
+            starting = workflow.start_child_workflow(
                 ContextSummaryWorkflow.run,
                 job,
                 id=f"{workflow.info().workflow_id}-summary",
                 parent_close_policy=ParentClosePolicy.ABANDON,
             )
+            self._summary_job = await asyncio.shield(starting)
         except WorkflowAlreadyStartedError:
             pass  # an earlier execution's, still being written: it lands on its own
 
@@ -467,16 +461,17 @@ class AgentThreadWorkflow:
     async def _take_summary(self) -> ContextSummary | None:
         """Wait for the background summary. A failed one changed nothing: the
         hard limit still compacts when it is reached."""
-        job, self._summary_job = self._summary_job, None
-        if self._summary_ready is None and job is not None:
+        if self._summary_ready is None and self._summary_job is not None:
             try:
-                self._summary_ready = await job
+                # A cancelled run leaves the summary to the next, still being written.
+                self._summary_ready = await asyncio.shield(self._summary_job)
             except ChildWorkflowError as error:
                 workflow.logger.warning(
                     "actant.compaction.background_failed thread=%s error=%s",
                     self._thread_id,
                     error.__cause__ or error,
                 )
+        self._summary_job = None
         return self._ready_summary()
 
     def _rotate_history_if_needed(self, payload: ThreadInput) -> None:

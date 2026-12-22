@@ -33,8 +33,8 @@ class ThreadStore(Protocol):
 
     async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
         """The queue's threads with something owed for that long, and for less than a day: a
-        message no run was opened for, or a run not settled. One whose workflow is running
-        may be among them."""
+        message no run was opened for, or a run not settled. Also those with a person's answer
+        no workflow has taken, however old. One whose workflow is running may be among them."""
         ...
 
     async def cancel(self, agent_id: str, thread_id: str) -> str | None:
@@ -45,10 +45,9 @@ class ThreadStore(Protocol):
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread: ...
 
-    async def update(self, thread: AgentThread) -> None: ...
-
-    async def list_children(self, thread_id: str) -> list[AgentThread]:
-        """Direct children across agents; parent thread IDs identify the lineage."""
+    async def list_children(self, thread_id: str, run_id: str | None = None) -> list[AgentThread]:
+        """The thread's direct children, across agents; with ``run_id``, those that run
+        last sent work to."""
         ...
 
     async def list_for_agent(self, agent_id: str) -> list[AgentThread]: ...

@@ -27,7 +27,8 @@ class SandboxRecord:
     reopened with when that one is gone."""
 
     sandbox_id: str
-    provider_id: str
+    #: ``None`` until one is open.
+    provider_id: str | None
     #: Without its ``image``: not data, and the backend's to supply (see :func:`spec_to_json`).
     spec: SandboxSpec
 
@@ -38,16 +39,20 @@ class SandboxStore(Protocol):
 
     async def get(self, sandbox_id: str) -> SandboxRecord | None: ...
 
+    async def reserve(self, sandbox_id: str, spec: SandboxSpec) -> SandboxRecord:
+        """The id's record, made before its first sandbox is opened, so a close meanwhile
+        has a record to remove."""
+        ...
+
     async def claim(
         self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
     ) -> SandboxRecord | None:
         """Record ``provider_id`` and ``spec`` for ``sandbox_id`` if it still holds
-        ``expected`` (``None``: no record yet); return its record after, ``None`` when it
-        has none."""
+        ``expected``; return its record after, ``None`` when it has none."""
         ...
 
-    async def forget(self, sandbox_id: str, *, provider_id: str) -> None:
-        """The sandbox's record removed, if it still holds ``provider_id``."""
+    async def forget(self, sandbox_id: str, *, provider_id: str | None) -> bool:
+        """The sandbox's record removed, if it still holds ``provider_id``; whether it was."""
         ...
 
 

@@ -11,8 +11,23 @@ from unittest.mock import AsyncMock, MagicMock
 import httpx
 import pytest
 
-from actant.infra.sandbox import Endpoint, LocalSandboxProvider, SandboxSpec, host, service
-from actant.infra.sandbox.protocol import CallRequest, CallResponse, PushConfig, Route
+from actant.infra.sandbox import (
+    Endpoint,
+    LocalSandboxProvider,
+    SandboxSpec,
+    host,
+    processes,
+    service,
+)
+from actant.infra.sandbox.protocol import (
+    CallRequest,
+    CallResponse,
+    PushConfig,
+    Route,
+    ServiceConfig,
+)
+from actant.infra.sandbox.registry import SandboxRegistry
+from actant.runtime.stores import RuntimeStores
 
 
 def _use(call_id: str) -> CallRequest:
@@ -165,3 +180,45 @@ async def test_callers_at_once_share_one_local_host(tmp_path: Path) -> None:
         assert len({(await sandbox.endpoint()).url for sandbox in opened}) == 1  # pyright: ignore
     finally:
         await opened[0].close()
+
+
+async def test_a_sandbox_closed_while_another_worker_opens_it_is_not_left_running(
+    stores: RuntimeStores,
+) -> None:
+    opening, go = asyncio.Event(), asyncio.Event()
+    opened = MagicMock(id="sb-1", close=AsyncMock())
+
+    async def open(*_: object, **__: object) -> object:
+        opening.set()
+        await go.wait()
+        return opened
+
+    provider = MagicMock(open=open, attach=AsyncMock(side_effect=KeyError("none")))
+    one, other = (SandboxRegistry({"local": provider}, stores.sandboxes) for _ in range(2))
+    first = asyncio.create_task(one.open("t", SandboxSpec(backend="local")))
+    await asyncio.wait_for(opening.wait(), 5)
+    await other.close("t")
+    go.set()
+    with pytest.raises(KeyError, match="closed"):
+        await first
+    opened.close.assert_awaited_once()
+    assert await stores.sandboxes.get("t") is None
+
+
+async def test_a_worker_that_cannot_start_does_not_stop_the_hosts_last_push() -> None:
+    placed = {"s": ServiceConfig(path="x:y", processes=1)}
+    push = PushConfig(argv=["true"], interval_s=9, timeout_s=5)
+    serving = host.Host({"s": object}, placed=placed, push=push)
+    serving.push_now = AsyncMock()
+
+    async def fails() -> processes.Worker:
+        await asyncio.sleep(0.1)
+        raise OSError("too many open files")
+
+    slot = serving.workers["s"].slots[0]
+    slot._start = fails
+    starting = asyncio.create_task(slot.worker())
+    await asyncio.sleep(0.02)
+    await serving.shutdown()
+    assert await starting is None
+    serving.push_now.assert_awaited()

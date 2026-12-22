@@ -1,7 +1,6 @@
-"""SQLAlchemy schema for Actant's queryable runtime projections.
+"""The rows a thread is made of: what was said, asked, answered, and is still owed.
 
-Temporal owns coordination. These tables expose thread, run, transcript, and
-tool-call state to applications without replaying workflow history.
+They are the record. Temporal decides when each step runs, and reads them to know what is left.
 """
 
 from __future__ import annotations
@@ -131,6 +130,8 @@ class ActantThreadModel(ActantRuntimeBase):
     active_run_id: Mapped[str | None] = mapped_column(Text)
     task_queue: Mapped[str | None] = mapped_column(Text)
     parent_thread_id: Mapped[str | None] = mapped_column(Text)
+    # The run that last sent it work: what that run's cancel stops.
+    parent_run_id: Mapped[str | None] = mapped_column(Text)
     parent_turn_id: Mapped[str | None] = mapped_column(Text)
     parent_tool_call_id: Mapped[str | None] = mapped_column(Text)
     sandbox_id: Mapped[str | None] = mapped_column(Text)
