@@ -88,7 +88,7 @@ async def test_a_child_that_could_not_be_reached_does_not_spare_its_siblings(
 
 def test_two_threads_never_share_a_workflow(stores: RuntimeStores) -> None:
     runtime = AgentRuntime(client=Mock(), stores=stores)
-    assert runtime._workflow_id("a-b", "c") != runtime._workflow_id("a", "b-c")
+    assert runtime.workflow_id("a-b", "c") != runtime.workflow_id("a", "b-c")
 
 
 async def test_an_answer_that_failed_is_kept_and_reaches_the_workflow_when_given_again(

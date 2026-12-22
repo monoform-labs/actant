@@ -10,6 +10,7 @@ import pytest
 
 from actant.core import JSONObject
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
+from actant.runtime.exceptions import MessageConflict
 from actant.runtime.interfaces.stores import RunClosedError
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.types.threads import RunStatus, StoredTurn, ThreadLinks, ThreadStatus
@@ -233,6 +234,10 @@ async def test_one_key_is_one_message_on_its_thread_even_after_it_was_read(
     await stores.runs.create(A, T, run_id="r", max_turns=5)
     await messages.take(await messages.queued(A, T), run_id="r", turn_id="n")
     await messages.enqueue(A, T, "hi", key="k")
+    with pytest.raises(MessageConflict):
+        await messages.enqueue(A, T, "changed", key="k")
+    with pytest.raises(MessageConflict):
+        await messages.enqueue(A, T, "hi", tag="changed", key="k")
     await messages.enqueue(A, "u", "hi", key="k")
     assert await messages.queued(A, T) == [] and len(await messages.queued(A, "u")) == 1
 

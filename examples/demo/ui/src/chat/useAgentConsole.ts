@@ -31,6 +31,8 @@ import { openActantStream } from './sseClient'
 
 export type StreamState = 'connecting' | 'open' | 'reconnecting' | 'error'
 
+type Attempt = { id: string; text: string }
+
 export type UseAgentConsoleOptions = {
   api: Api
   threadId: string
@@ -44,6 +46,9 @@ export type UseAgentConsoleReturn = {
   subThreads: SubThreadMap
   streamState: StreamState
   sending: boolean
+  sendError: string | null
+  retrySend: () => void
+  dismissError: () => void
   isLoadingHistory: boolean
   historyError: string | null
   isEmpty: boolean
@@ -65,6 +70,7 @@ export function useAgentConsole({
   const subThreadsRef = useRef<SubThreadMap>({})
   const [streamState, setStreamState] = useState<StreamState>('connecting')
   const [sending, setSending] = useState(false)
+  const [failed, setFailed] = useState<(Attempt & { error: string }) | null>(null)
   const [isLoadingHistory, setIsLoadingHistory] = useState(true)
   const [historyError, setHistoryError] = useState<string | null>(null)
 
@@ -85,6 +91,8 @@ export function useAgentConsole({
     subThreadsRef.current = {}
     setIsLoadingHistory(true)
     setHistoryError(null)
+    setSending(false)
+    setFailed(null)
     setStreamState('connecting')
 
     void bootstrap(myGen, ctrl.signal)
@@ -181,42 +189,34 @@ export function useAgentConsole({
     }
   }, [api, threadId])
 
-  const sendMessage = useCallback(
-    async (content: string) => {
-      const trimmed = content.trim()
-      if (!trimmed || sending) return
+  const submit = useCallback(
+    async ({ id, text }: Attempt) => {
+      const generation = generationRef.current
       setSending(true)
-      // Optimistically append the user message; SSE doesn't echo it.
-      setEntries((prev) => [
-        ...prev,
-        {
-          kind: 'user',
-          id: `user_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-          threadId,
-          text: trimmed,
-          timestamp: Date.now(),
-        },
-      ])
+      setFailed(null)
       try {
-        await api.sendMessage(threadId, trimmed)
+        await api.sendMessage(threadId, text, id)
         onMessageSentRef.current?.()
       } catch (err) {
-        setEntries((prev) => [
-          ...prev,
-          {
-            kind: 'event',
-            id: `event_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
-            threadId,
-            level: 'error',
-            text: err instanceof Error ? err.message : String(err),
-            timestamp: Date.now(),
-          },
-        ])
+        if (generation !== generationRef.current) return
+        setFailed({ id, text, error: err instanceof Error ? err.message : String(err) })
       } finally {
-        setSending(false)
+        if (generation === generationRef.current) setSending(false)
       }
     },
-    [api, sending, threadId],
+    [api, threadId],
+  )
+
+  const sendMessage = useCallback(
+    async (content: string) => {
+      const text = content.trim()
+      if (!text || sending || failed) return
+      const id = crypto.randomUUID()
+      // SSE doesn't echo user input. Append once, even if the HTTP reply gets lost.
+      setEntries((prev) => [...prev, { kind: 'user', id, threadId, text, timestamp: Date.now() }])
+      await submit({ id, text })
+    },
+    [failed, sending, submit, threadId],
   )
 
   const resolveTool = useCallback(
@@ -240,6 +240,9 @@ export function useAgentConsole({
     subThreads,
     streamState,
     sending,
+    sendError: failed?.error ?? null,
+    retrySend: () => { if (failed && !sending) void submit(failed) },
+    dismissError: () => setFailed(null),
     isLoadingHistory,
     historyError,
     isEmpty,

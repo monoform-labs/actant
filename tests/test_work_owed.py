@@ -72,7 +72,7 @@ class _App:
             await asyncio.Future()
 
     async def terminate(self) -> None:
-        id = self.runtime._workflow_id("a", "t")
+        id = self.runtime.workflow_id("a", "t")
         await self.runtime.client.get_workflow_handle(id).terminate()
 
     async def settled(self) -> None:

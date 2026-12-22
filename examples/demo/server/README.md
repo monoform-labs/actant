@@ -37,16 +37,39 @@ uv run python -m uvicorn app.main:app --port 8181 --reload
 
 Open `http://localhost:8181/docs` for the OpenAPI page.
 
+### Existing demo databases
+
+Finish open approvals and runs on the old version before switching to
+the new runtime. Stop the old server and back up the Postgres database.
+Then run `just demo` from the repository root. The server runs
+Actant's Alembic migrations before it starts the worker, including for older
+demo volumes created without a revision marker. Keep the volume and its
+history. The demo expects its own Postgres database.
+
+The old demo recorded cancellation notices even though it had no
+cancellation listener. Only notices matching a fully confirmed stop are
+archived by the demo. Other pending work blocks the
+[one-way upgrade](../../../docs/actant-runtime-guide.md#moving-from-the-inbox-to-the-message-queue).
+
+The server checks the upgraded tables before committing the transaction.
+If the layout is unrecognized, check `ACTANT_DEMO_DATABASE_URL` and back up
+the database before investigating the schema. Do not stamp the latest
+revision manually or delete the volume to bypass a failed check.
+
 ## API
 
 | Method | Path | Body | Purpose |
 |---|---|---|---|
 | `GET` | `/api/agent` | — | Single agent metadata (name, model, tools). |
-| `POST` | `/api/threads/{thread_id}/messages` | `{"content": str}` | Append a user message; runs idempotently per `(agent, thread)`. |
+| `POST` | `/api/threads/{thread_id}/messages` | `{"content": str, "request_id": str}` | Use a new ID for each send. Reuse it only to retry the same input on the same thread. |
 | `GET` | `/api/threads/{thread_id}/events` | — | SSE stream of raw runtime hook events. |
 | `GET` | `/api/threads/{thread_id}/state` | — | Current thread state snapshot. |
 | `DELETE` | `/api/threads/{thread_id}` | — | Cancel an in-flight thread. |
 | `POST` | `/api/threads/{thread_id}/tool_calls/{tool_call_id}/resolve` | `{"approved": bool, "answer": str, "payload": object}` | Resolve a deferred (WAIT) tool call. |
+
+HTTP 202 means the message is saved, including when `delivery` is `pending`
+and the worker still needs to reach Temporal. A changed message with the
+same ID returns 409. Omitting the ID creates a new input on every POST.
 
 ## SSE event types
 

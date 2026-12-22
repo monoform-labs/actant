@@ -68,7 +68,7 @@ export type Api = {
   fetchMessages: (threadId: string) => Promise<PersistedMessage[]>
   fetchWaitingToolCalls: (threadId: string) => Promise<WaitingToolCall[]>
   fetchSubThreads: (threadId: string) => Promise<SubThreadLink[]>
-  sendMessage: (threadId: string, content: string) => Promise<void>
+  sendMessage: (threadId: string, content: string, requestId: string) => Promise<void>
   resolveTool: (
     threadId: string,
     toolCallId: string,
@@ -104,8 +104,8 @@ export function createApi(baseUrl: string): Api {
       ),
     fetchSubThreads: (id) =>
       getJson<SubThreadLink[]>(`/api/threads/${encodeURIComponent(id)}/sub_threads`),
-    sendMessage: (id, content) =>
-      postJson(`/api/threads/${encodeURIComponent(id)}/messages`, { content }, 202),
+    sendMessage: (id, content, requestId) =>
+      postJson(`/api/threads/${encodeURIComponent(id)}/messages`, { content, request_id: requestId }, 202),
     resolveTool: (threadId, toolCallId, body) =>
       postJson(
         `/api/threads/${encodeURIComponent(threadId)}/tool_calls/${encodeURIComponent(toolCallId)}/resolve`,

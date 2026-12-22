@@ -133,7 +133,8 @@ class MessageStore(Protocol):
         links: ThreadLinks | None = None,
     ) -> bool:
         """Store a message for the thread's next turn to take; queued messages are in no
-        transcript read. A ``key`` the thread already has stores nothing. False when the
+        transcript read. Repeating a ``key`` stores nothing and raises ``MessageConflict``
+        if the content or tag differs. False when the
         thread was cancelled and not ``wake_cancelled``: the message is in the transcript,
         and nothing should run for it. ``links`` are recorded with it, or
         ``RunClosedError`` when their ``parent_run_id`` has ended."""

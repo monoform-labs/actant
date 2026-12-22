@@ -17,6 +17,7 @@ from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
 from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
+from actant.runtime.exceptions import MessageConflict
 from actant.runtime.session import message_to_parts
 from actant.runtime.stores.postgres.conversion import (
     message_from_header,
@@ -311,13 +312,17 @@ class SQLAlchemyMessageStore:
                 queue = wake_cancelled or thread.status is not ThreadStatus.CANCELLED
                 if key is not None:
                     sent = await session.scalar(
-                        select(ActantMessageModel.message_id).where(
+                        select(ActantMessageModel)
+                        .options(selectinload(ActantMessageModel.parts))
+                        .where(
                             ActantMessageModel.agent_id == agent_id,
                             ActantMessageModel.thread_id == thread_id,
                             ActantMessageModel.key == key,
                         )
                     )
                     if sent is not None:
+                        if sent.tag != tag or message_from_header(sent).content != content:
+                            raise MessageConflict("Message key already used for another input")
                         return queue
                 message = Message(
                     role="user",
