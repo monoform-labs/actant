@@ -217,6 +217,9 @@ def encode_output(output: object) -> CallResponse:
     by the LLM. Such an object with a true ``.terminal`` ends the agent's run
     (``CallResponse.terminal``). Other values are JSON-encoded.
     """
+    if isinstance(output, CallResponse):  # another host's answer, passed on
+        terminal = output.terminal and output.error is None
+        return output.model_copy(update={"terminal": terminal, "storage": None})
     if isinstance(output, str):
         return CallResponse(text=output)
     if hasattr(output, "text") and hasattr(output, "images"):
@@ -266,13 +269,18 @@ def current_service() -> str | None:
     return _CALL_SERVICE.get()
 
 
-async def call_method(instance: object, method: str, args: Mapping[str, object]) -> CallResponse:
+async def call_method(
+    instance: object, method: str, args: Mapping[str, object], *, finish_threads: bool = False
+) -> CallResponse:
     """Validate the arguments, run one service method, and encode its result or its exception.
 
     A plain ``def`` runs in a worker thread, so it never stalls other calls. An
     ``async def`` runs on the event loop: CPU-heavy or blocking work inside one
     stalls every concurrent call until it awaits, so such a method should be a
     plain ``def`` or hand the work to ``asyncio.to_thread`` itself.
+
+    A thread cannot be interrupted: with ``finish_threads`` a cancelled call ends when its
+    method does, so what owns the instance knows when nothing uses it any more.
     """
     try:
         params = parameters_model(type(instance), method).model_validate(args)
@@ -281,10 +289,20 @@ async def call_method(instance: object, method: str, args: Mapping[str, object])
         if inspect.iscoroutinefunction(function):
             output = await function(**kwargs)
         else:
-            output = await asyncio.to_thread(function, **kwargs)
-        return encode_output(output)
+            running = asyncio.ensure_future(asyncio.to_thread(function, **kwargs))
+            output = await (_to_its_end(running) if finish_threads else running)
+        return encode_output(await _maybe_await(output))
     except Exception as error:  # noqa: BLE001 -- a method failure is a result, not a crash
         return failure(error)
+
+
+async def _to_its_end(running: asyncio.Future[object]) -> object:
+    """``running``'s result. A cancelled caller waits for it to end, then is cancelled."""
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        await asyncio.wait([running])
+        raise
 
 
 async def _maybe_await(value: object) -> object:
@@ -404,6 +422,11 @@ class _Call:
     def finish(self, _: object) -> None:
         self.finished = time.monotonic()
 
+    def stop(self) -> None:
+        """Cancel the task once: a second cancel would cut short the method's cleanup."""
+        if isinstance(self.task, asyncio.Task) and not self.task.cancelling():
+            self.task.cancel()
+
 
 class Host:
     def __init__(
@@ -444,14 +467,14 @@ class Host:
         if future is None:
             opening = open_instance(self.services[service], init)
             future = self.instances[slot] = asyncio.ensure_future(opening)
-        try:
-            return await future
-        except BaseException:
-            # A failed ``open``: the next call retries it, unless a retry already replaced
-            # this one. A cancelled waiter leaves an ``open`` still running in place.
-            if future.done() and self.instances.get(slot) is future:
-                del self.instances[slot]
-            raise
+
+            def opened(done: asyncio.Future[object]) -> None:
+                if done.cancelled() or done.exception() is not None:
+                    del self.instances[slot]  # the next call opens it again
+
+            future.add_done_callback(opened)
+        # Shielded: a cancelled caller leaves the ``open`` it shares with others running.
+        return await asyncio.shield(future)
 
     async def call(self, request: CallRequest) -> tuple[HTTPStatus, CallResponse]:
         if request.service not in self.services:
@@ -495,7 +518,7 @@ class Host:
             return CallResponse(text="not running")
         if entry.task.done():
             return CallResponse(text="not running")
-        entry.task.cancel()
+        entry.stop()
         done, _ = await asyncio.wait([entry.task], timeout=CANCEL_GRACE_S)
         return CallResponse(text="cancelled" if done else "cancelling")
 
@@ -520,7 +543,9 @@ class Host:
             payload = await workers.call(request) if workers is not None else None
             if payload is None:
                 instance = await self.instance(request.service, request.key, request.init)
-                payload = await call_method(instance, request.method, request.args)
+                payload = await call_method(
+                    instance, request.method, request.args, finish_threads=True
+                )
         except Exception as error:  # noqa: BLE001 -- ``open`` failed; report, keep serving
             payload = failure(error)
         finally:
@@ -602,30 +627,27 @@ class Host:
         """HTTP/1.1 with keep-alive: requests on one connection are answered in turn."""
         self.writers.add(writer)
         try:
-            close = False
-            while not close:
-                try:
-                    head = await reader.readuntil(b"\r\n\r\n")
-                except asyncio.IncompleteReadError as error:
-                    if error.partial:  # anything but a clean close between requests
-                        await respond(
-                            writer, HTTPStatus.BAD_REQUEST, CallResponse(error="truncated")
-                        )
-                    return
-                except asyncio.LimitOverrunError:
-                    await respond(
-                        writer, HTTPStatus.BAD_REQUEST, CallResponse(error="head too large")
-                    )
-                    return
-                status, payload, close = await self.handle(head, reader)
-                await respond(writer, status, payload, close=close)
-                if self._shutdown is not None and self._shutdown.done() and close:
-                    self.stop.set()  # after the reply, so the caller sees shutdown finish
+            await self._answer(reader, writer)
         except ConnectionError:
             pass
         finally:
             self.writers.discard(writer)
             writer.close()
+
+    async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        close = False
+        while not close:
+            head, refused = await _read_head(reader)
+            if refused is not None:
+                await respond(writer, HTTPStatus.BAD_REQUEST, CallResponse(error=refused))
+            if head is None:
+                return
+            status, payload, close = await self.handle(head, reader)
+            try:
+                await respond(writer, status, payload, close=close)
+            finally:  # after the reply, so the caller sees shutdown finish, if it is there
+                if self._shutdown is not None and self._shutdown.done():
+                    self.stop.set()
 
     async def handle(
         self, head: bytes, reader: asyncio.StreamReader
@@ -658,18 +680,23 @@ class Host:
             return HTTPStatus.OK, await self.cancel(call_id), close
         if path == Route.SHUTDOWN:
             await self.shutdown()
-            return HTTPStatus.OK, CallResponse(text="stopped"), True
+            storage = self.storage_status() if self.push else None
+            return HTTPStatus.OK, CallResponse(text="stopped", storage=storage), True
         return *(await self.route(body)), close
 
     async def close_instances(self) -> None:
-        """Stop the calls still running, then close what they were running on."""
-        running = [entry.task for entry in self.calls.values() if not entry.task.done()]
-        for task in running:
-            task.cancel()
-        if running:
-            await asyncio.wait(running, timeout=CANCEL_GRACE_S)
+        """Stop the calls and opens still running, then close the instances. What has not
+        ended after :data:`CANCEL_GRACE_S` (a thread) is closed under: the push must run."""
+        running = [entry for entry in self.calls.values() if not entry.task.done()]
+        for entry in running:
+            entry.stop()
+        opening = [future for future in self.instances.values() if not future.done()]
+        for future in opening:
+            future.cancel()
+        if running or opening:
+            await asyncio.wait([*(e.task for e in running), *opening], timeout=CANCEL_GRACE_S)
         await asyncio.gather(*(workers.close() for workers in self.workers.values()))
-        for future in self.instances.values():
+        for future in list(self.instances.values()):
             if future.done() and not future.cancelled() and future.exception() is None:
                 closer = getattr(future.result(), "close", None)
                 if closer is not None:
@@ -687,6 +714,17 @@ class Host:
     async def _close_and_push(self) -> None:
         await self.close_instances()
         await self.push_now()
+
+
+async def _read_head(reader: asyncio.StreamReader) -> tuple[bytes | None, str | None]:
+    """The next request's head, or ``None`` with what was wrong, if it was not a clean close
+    between requests."""
+    try:
+        return await reader.readuntil(b"\r\n\r\n"), None
+    except asyncio.IncompleteReadError as error:
+        return None, "truncated" if error.partial else None
+    except asyncio.LimitOverrunError:
+        return None, "head too large"
 
 
 async def respond(

@@ -126,7 +126,7 @@ async def test_a_summary_never_hides_a_message_stored_beside_it(
     monkeypatch.setattr(stores.messages, "append_compaction", beside)
     trigger = CompactionTrigger(reason="tokens", tokens=1, images=0)
     summary = ContextSummary("a summary", through=first.id, base=None, trigger=trigger)
-    await _Steps(stores).runs.store_summary(StoreSummaryInput(A, T, R, summary))
+    await _Steps(stores).runs.compaction.store_summary(StoreSummaryInput(A, T, R, summary))
     seen = [str(m.content) for m in await stores.messages.list_for_model(A, T)]
     assert any("sent meanwhile" in content for content in seen)
 

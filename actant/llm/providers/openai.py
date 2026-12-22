@@ -6,12 +6,16 @@ import asyncio
 import logging
 import random
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
 import openai
-from openai.types.responses import Response
+from openai.lib.streaming.responses import (
+    AsyncResponseStream,
+    ResponseStreamEvent,
+)
+from openai.types.responses import Response, ResponseErrorEvent
 from openai.types.responses.response_create_params import (
     ResponseCreateParamsBase,
 )
@@ -344,7 +348,6 @@ class OpenAIProvider:
         params: RequestParams,
         listener: "StreamListener | None",
     ) -> tuple[Message, int]:
-        tool_stream_state = _OpenAIToolStreamState()
         manager = self.client.responses.stream(**params)
         # Each bound is a nested ``asyncio.timeout``, never ``asyncio.wait_for``: on
         # Python 3.11, ``wait_for`` returns the inner result when the turn budget's
@@ -353,68 +356,81 @@ class OpenAIProvider:
         async with asyncio.timeout(self.idle_s):
             stream = await manager.__aenter__()
         try:
-            events = stream.__aiter__()
-            stalled = _StalledCall()
-            emitting = False
-            # A gateway may fail a filtered request with ``response.failed`` (no error), then an
-            # ``error`` event naming why: the failure is raised at that event or stream end.
-            failed: Response | None = None
-            while True:
-                # Idle bounds follow the Responses streaming contract: while a
-                # message or function_call item is open the model is emitting
-                # tokens, so a silence longer than ``idle_s`` is a dead stream.
-                # Outside an open output item the server is queued or reasoning,
-                # which emits no events until a summary or item arrives, so the
-                # longer ``reasoning_idle_s`` applies.
-                gap = self.idle_s if emitting else self.reasoning_idle_s
-                try:
-                    async with asyncio.timeout(gap):
-                        event = await anext(events)
-                except StopAsyncIteration:
-                    break
-                if failed is not None and event.type != "error":
-                    continue
-                if listener is not None and listener.cancel_requested():
-                    raise StreamCancelled
-                if event.type == "response.output_item.added":
-                    emitting = event.item.type in ("message", "function_call")
-                    if event.item.type == "function_call":
-                        stalled.open(event.item, event.output_index)
-                elif event.type == "response.output_item.done":
-                    emitting = False
-                    stalled.close(event.output_index)
-                elif event.type == "error":
-                    if event.code == "content_policy_violation":
-                        raise ContentBlocked(event.message)
-                    raise StreamInterrupted(
-                        f"stream error {event.code}: {event.message}",
-                        retryable=event.code in _TRANSIENT_CODES,
-                    )
-                elif event.type == "response.failed" and event.response.error is None:
-                    failed = event.response
-                elif event.type == "response.failed" or event.type == "response.incomplete":
-                    raise _unfinished(event.response)
-                elif event.type == "response.function_call_arguments.delta":
-                    call = stalled.feed(event.item_id, event.output_index, event.delta or "")
-                    if call is not None:
-                        return Message(role="assistant", tool_calls=[call]), 0
-                if listener is None:
-                    continue
-                await _forward_stream_event(event, listener, tool_stream_state)
-            if failed is not None:
-                raise _unfinished(failed)
-            try:
-                async with asyncio.timeout(self.idle_s):
-                    response = await stream.get_final_response()
-            except RuntimeError as error:
-                raise StreamInterrupted(
-                    "stream closed without response.completed", retryable=True
-                ) from error
-            if response.status != "completed":
-                raise _unfinished(response)
+            answer = await self._read_stream(stream, listener)
         finally:
             await manager.__aexit__(None, None, None)
+        if isinstance(answer, ToolCall):
+            return Message(role="assistant", tool_calls=[answer]), 0
+        return await self._answer(answer, listener)
 
+    async def _read_stream(
+        self, stream: AsyncResponseStream[None], listener: "StreamListener | None"
+    ) -> Response | ToolCall:
+        """The completed response, or the one tool call its stream stalled in."""
+        tool_stream_state = _OpenAIToolStreamState()
+        events = stream.__aiter__()
+        stalled = _StalledCall()
+        emitting = False
+        # A gateway may fail a filtered request with ``response.failed`` (no error), then an
+        # ``error`` event naming why: the failure is raised at that event or stream end.
+        failed: Response | None = None
+        while (event := await self._next_event(events, emitting)) is not None:
+            if failed is not None and event.type != "error":
+                continue
+            if listener is not None and listener.cancel_requested():
+                raise StreamCancelled
+            if event.type == "response.output_item.added":
+                emitting = event.item.type in ("message", "function_call")
+                if event.item.type == "function_call":
+                    stalled.open(event.item, event.output_index)
+            elif event.type == "response.output_item.done":
+                emitting = False
+                stalled.close(event.output_index)
+            elif event.type == "error":
+                raise _stream_error(event)
+            elif event.type == "response.failed" and event.response.error is None:
+                failed = event.response
+            elif event.type == "response.failed" or event.type == "response.incomplete":
+                raise _unfinished(event.response)
+            elif event.type == "response.function_call_arguments.delta":
+                call = stalled.feed(event.item_id, event.output_index, event.delta or "")
+                if call is not None:
+                    return call
+            if listener is not None:
+                await _forward_stream_event(event, listener, tool_stream_state)
+        if failed is not None:
+            raise _unfinished(failed)
+        return await self._completed(stream)
+
+    async def _next_event(
+        self, events: AsyncIterator[ResponseStreamEvent[None]], emitting: bool
+    ) -> ResponseStreamEvent[None] | None:
+        """The next event, or ``None`` at the stream's end.
+
+        Idle bounds follow the Responses streaming contract: while a message or
+        function_call item is open the model is ``emitting`` tokens, so a silence longer
+        than ``idle_s`` is a dead stream. Outside one the server is queued or reasoning,
+        which emits no events until a summary or item arrives, so the longer
+        ``reasoning_idle_s`` applies."""
+        async with asyncio.timeout(self.idle_s if emitting else self.reasoning_idle_s):
+            return await anext(events, None)
+
+    async def _completed(self, stream: AsyncResponseStream[None]) -> Response:
+        try:
+            async with asyncio.timeout(self.idle_s):
+                response = await stream.get_final_response()
+        except RuntimeError as error:
+            raise StreamInterrupted(
+                "stream closed without response.completed", retryable=True
+            ) from error
+        if response.status != "completed":
+            raise _unfinished(response)
+        return response
+
+    async def _answer(
+        self, response: Response, listener: "StreamListener | None"
+    ) -> tuple[Message, int]:
+        """The response as a message, and the tokens the server counted for it."""
         text = ""
         thought = ""
         tool_calls: list[ToolCall] = []
@@ -496,6 +512,14 @@ class ContentBlocked(StreamInterrupted):
 
 # Response and stream error codes worth another attempt; the rest describe the request.
 _TRANSIENT_CODES = frozenset({"server_error", "rate_limit_exceeded"})
+
+
+def _stream_error(event: ResponseErrorEvent) -> Exception:
+    if event.code == "content_policy_violation":
+        return ContentBlocked(event.message)
+    return StreamInterrupted(
+        f"stream error {event.code}: {event.message}", retryable=event.code in _TRANSIENT_CODES
+    )
 
 
 def _unfinished(response: Response) -> StreamInterrupted:

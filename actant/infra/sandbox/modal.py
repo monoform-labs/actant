@@ -76,6 +76,7 @@ from actant.infra.sandbox.base import (
     inside as _inside,
 )
 from actant.infra.sandbox.protocol import (
+    CallResponse,
     EntryConfig,
     Header,
     HostConfig,
@@ -643,8 +644,9 @@ class ModalSandbox:
         """Stop the service host gracefully (its instances close and it pushes a ``disk_sync``
         disk), or push the disk here when there is no host; then terminate.
 
-        Bounded. A final push that fails is logged; a stop that fails raises. Modal's ``terminate``, ``timeout`` and ``idle_timeout``
-        kill the container outright, so this is the only path on which ``close`` runs.
+        Bounded. A final push that fails is logged; a stop that fails raises. Modal's
+        ``terminate``, ``timeout`` and ``idle_timeout`` kill the container outright, so this
+        is the only path on which ``close`` runs.
         """
         if not await self._stop_host() and self._sync_argv is not None:
             try:
@@ -661,7 +663,7 @@ class ModalSandbox:
             await asyncio.wait_for(self._sandbox.wait.aio(raise_on_termination=False), API_SLACK_S)
 
     async def _stop_host(self) -> bool:
-        """``POST /v1/shutdown``; whether the host confirmed it closed and pushed."""
+        """``POST /v1/shutdown``; whether the host closed and its final push succeeded."""
         if self._service_port is None:
             return False
         with contextlib.suppress(Exception):
@@ -670,11 +672,12 @@ class ModalSandbox:
                 assert endpoint is not None
                 # The host's final push may wait for a running one: two timeouts.
                 timeout = 2 * self._sync_timeout + API_SLACK_S
-                status, _ = await asyncio.to_thread(
+                status, data = await asyncio.to_thread(
                     host.post, endpoint, Route.SHUTDOWN, b"{}", timeout
                 )
                 if status != HTTPStatus.UNAUTHORIZED:
-                    return status == HTTPStatus.OK
+                    storage = CallResponse.model_validate_json(data).storage
+                    return storage is not None and not storage.pending
         return False
 
     def __repr__(self) -> str:

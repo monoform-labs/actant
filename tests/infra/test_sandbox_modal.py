@@ -18,6 +18,8 @@ from actant.infra.sandbox import host
 from actant.infra.sandbox.entry import READY_FILE, stamp_mtimes
 import actant.infra.sandbox.modal as modal_backend
 from actant.infra.sandbox.protocol import (
+    CallResponse,
+    StorageStatus,
     EntryConfig,
     Header,
     HostConfig,
@@ -252,12 +254,15 @@ async def test_service_with_disk_sync_restores_then_serves_behind_a_connect_toke
     assert fake.execs[0][0][-1] == "s3://b/sandboxes/t1/"
 
     # close asks the host to shut down (it closes instances and pushes); if the host
-    # cannot confirm, close pushes itself. Either way it terminates.
+    # cannot confirm that its push worked, close pushes itself. Either way it terminates.
+    def stopped(*, pending: bool) -> bytes:
+        return CallResponse(text="stopped", storage=StorageStatus(pending=pending)).to_json()
+
     posts: list[tuple[str, str]] = []
 
     def post(endpoint: Endpoint, path: str, body: bytes, timeout: float) -> tuple[int, bytes]:
         posts.append((endpoint.headers[Header.AUTHORIZATION], path))
-        return (401, b"") if len(posts) == 1 else (200, b"")
+        return (401, b"") if len(posts) == 1 else (200, stopped(pending=False))
 
     monkeypatch.setattr(host, "post", post)
     fake.execs.clear()
@@ -266,7 +271,9 @@ async def test_service_with_disk_sync_restores_then_serves_behind_a_connect_toke
     assert fake.execs == [] and fake.terminated
     monkeypatch.setattr(host, "post", lambda *_: (_ for _ in ()).throw(OSError("gone")))
     await sandbox.close()
-    assert list(fake.execs[0][0][2:]) == push
+    monkeypatch.setattr(host, "post", lambda *_: (200, stopped(pending=True)))
+    await sandbox.close()
+    assert [list(argv[2:]) for argv, _ in fake.execs] == [push, push]
     fake.sandbox.poll = _Aio(_async(0))
     with pytest.raises(KeyError):
         await provider.attach(spec, "sb-1")

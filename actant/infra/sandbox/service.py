@@ -277,11 +277,24 @@ async def _post(
         return None, CallResponse(
             error=f"service host call to {endpoint.url} failed and may have run: {error}"
         )
-    try:
-        return status, CallResponse.model_validate_json(data)
-    except ValidationError:
+    reply = _parsed(data)
+    if reply is None:
+        await _abandon(endpoint, request.call_id, client)
         tail = data[-1000:].decode(errors="replace")
-        return status, CallResponse(error=f"service host returned HTTP {status}: {tail}")
+        return status, CallResponse(
+            error=f"service host returned HTTP {status} and the call may have run: {tail}"
+        )
+    if status == HTTPStatus.OK or reply.error is not None:
+        return status, reply
+    return status, CallResponse(error=f"service host returned HTTP {status}")
+
+
+def _parsed(data: bytes) -> CallResponse | None:
+    """The host's answer, or ``None`` when something between here and it answered instead."""
+    try:
+        return CallResponse.model_validate_json(data)
+    except ValidationError:
+        return None
 
 
 async def _abandon(endpoint: Endpoint, call_id: str, client: httpx.AsyncClient) -> None:
@@ -290,12 +303,12 @@ async def _abandon(endpoint: Endpoint, call_id: str, client: httpx.AsyncClient) 
 
     async def send() -> None:
         with contextlib.suppress(Exception):
-            await client.post(
-                endpoint.url.rstrip("/") + Route.CANCEL,
-                content=CancelRequest(call_id=call_id).model_dump_json().encode(),
-                headers={"Content-Type": "application/json", **endpoint.headers},
-                timeout=CANCEL_SEND_S,
-            )
+            async with asyncio.timeout(CANCEL_SEND_S):  # httpx's own is per read, not in all
+                await client.post(
+                    endpoint.url.rstrip("/") + Route.CANCEL,
+                    content=CancelRequest(call_id=call_id).model_dump_json().encode(),
+                    headers={"Content-Type": "application/json", **endpoint.headers},
+                )
 
     # Shielded: a caller cancelled again stops waiting, and the cancel is still sent.
     await asyncio.shield(asyncio.ensure_future(send()))

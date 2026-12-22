@@ -15,6 +15,7 @@ import signal
 import socket
 import sys
 import tempfile
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -241,6 +242,7 @@ class LocalSandboxProvider:
     def __init__(self, root: Path | None = None) -> None:
         self.root = root
         self._hosts: dict[Path, ServiceHost] = {}
+        self._starting: defaultdict[Path, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
         base = Path(spec.mount) if spec.mount else (self.root or Path(tempfile.mkdtemp("-actant")))
@@ -258,7 +260,8 @@ class LocalSandboxProvider:
         root = root.resolve()
         if not spec.services:
             return LocalSandbox(root, spec.env, spec.scrub_env)
-        running = self._hosts.get(root)
-        if running is None or not running.running:
-            running = self._hosts[root] = await ServiceHost.start(spec, root)
+        async with self._starting[root]:  # one host per directory, however many ask at once
+            running = self._hosts.get(root)
+            if running is None or not running.running:
+                running = self._hosts[root] = await ServiceHost.start(spec, root)
         return LocalSandbox(root, spec.env, spec.scrub_env, service_host=running)

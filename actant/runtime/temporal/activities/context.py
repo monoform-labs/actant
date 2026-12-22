@@ -7,7 +7,9 @@ from collections.abc import Awaitable, Callable, Mapping
 from temporalio.exceptions import ApplicationError
 
 from actant.agents import AgentDefinition
-from actant.infra.assets import AssetResolver, AssetStore
+from actant.infra.assets import AssetContext, AssetResolver, AssetStore
+from actant.llm.assets import prepare_messages
+from actant.runtime.compaction import drop_oldest_images
 from actant.runtime.events.publisher import EventSink
 from actant.runtime.events.publisher import ScopedEventSink
 from actant.runtime.events.runtime import RuntimeEvents
@@ -62,6 +64,28 @@ class ActivityContext:
         # Model clients a compaction may summarize on (``CompactionConfig.summarizer``),
         # by name; each configured as the app wants a summary made (model, effort).
         self.summarizers: Mapping[str, LLMClient] = dict(summarizers or {})
+
+    async def prepare(
+        self,
+        messages: list[Message],
+        agent_id: str,
+        thread_id: str,
+        run_id: str,
+        turn_id: str,
+        *,
+        max_images: int | None = None,
+    ) -> list[Message]:
+        """The app's preprocessor, the oldest images past ``max_images`` dropped from
+        view, then assets resolved for one model call."""
+        if self.message_preprocessor is not None:
+            messages = await self.message_preprocessor(messages)
+        if max_images is not None:
+            messages = drop_oldest_images(messages, max_images)
+        return await prepare_messages(
+            messages,
+            self.assets,
+            AssetContext(agent_id, thread_id, run_id, turn_id),
+        )
 
     async def agent(self, agent_id: str, thread_id: str) -> AgentDefinition:
         if self.resolve_agent is None:

@@ -53,6 +53,7 @@ from temporalio.workflow import ParentClosePolicy
 
 with workflow.unsafe.imports_passed_through():
     from actant.runtime.temporal.activities import (
+        CompactionActivities,
         RunActivities,
         ThreadActivities,
         ToolActivities,
@@ -338,7 +339,7 @@ class AgentThreadWorkflow:
         if turn.compaction is None:
             return turn
         await workflow.execute_activity_method(
-            RunActivities.compact_context,
+            CompactionActivities.compact_context,
             _compaction(asked, turn.compaction),
             start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.compact_s),
             retry_policy=_COMPACT_RETRY,
@@ -528,7 +529,7 @@ class ContextSummaryWorkflow:
     @workflow.run
     async def run(self, job: SummaryJob) -> ContextSummary:
         summary = await workflow.execute_activity_method(
-            RunActivities.summarize_context,
+            CompactionActivities.summarize_context,
             job.compact,
             start_to_close_timeout=timedelta(seconds=job.compact_s),
             retry_policy=RetryPolicy(maximum_attempts=1),
@@ -548,7 +549,7 @@ class ContextSummaryWorkflow:
 async def _store(store: StoreSummaryInput) -> None:
     try:
         await workflow.execute_activity_method(
-            RunActivities.store_summary,
+            CompactionActivities.store_summary,
             store,
             start_to_close_timeout=_PROJECTION_TIMEOUT,
             retry_policy=RetryPolicy(maximum_attempts=1),
