@@ -20,7 +20,7 @@ from actant.agents import AgentDefinition
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.completion import RunCompletion
 from actant.runtime.stores.in_memory import InMemoryEventPublisher
-from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores, create_schema
+from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores
 from actant.runtime.types.threads import AgentThread
 from actant.tools.base import Tool
 from actant.tools.supervise import supervision_tools
@@ -36,6 +36,7 @@ from app.agents import (
 )
 from app.llm import COMPLETION_TAG, build_llm
 from app.events import DemoEvents
+from app.database import migrate
 
 
 # Subagent names the demo recognizes, mapped to their agent IDs in the
@@ -268,7 +269,11 @@ async def build_coordinator() -> DemoCoordinator:
     """Wires everything together. Call once at server startup."""
     database_url = os.getenv("ACTANT_DEMO_DATABASE_URL", DEFAULT_DATABASE_URL)
     engine = create_async_engine(database_url, future=True)
-    await create_schema(engine)
+    try:
+        await migrate(engine)
+    except BaseException:
+        await engine.dispose()
+        raise
     session_factory = async_sessionmaker(engine, expire_on_commit=False)
 
     stores = _DemoStores(session_factory)

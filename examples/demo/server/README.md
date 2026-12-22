@@ -37,6 +37,18 @@ uv run python -m uvicorn app.main:app --port 8181 --reload
 
 Open `http://localhost:8181/docs` for the OpenAPI page.
 
+### Existing demo databases
+
+Start normally with `just demo` from the repository root. The server runs
+Actant's Alembic migrations before it starts the worker, including for older
+demo volumes created without a revision marker. Keep the volume and its
+history. The demo expects its own Postgres database.
+
+The server checks the upgraded tables before committing the transaction.
+If the layout is unrecognized, check `ACTANT_DEMO_DATABASE_URL` and back up
+the database before investigating the schema. Do not stamp the latest
+revision manually or delete the volume to bypass a failed check.
+
 ## API
 
 | Method | Path | Body | Purpose |

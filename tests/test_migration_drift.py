@@ -8,6 +8,7 @@ own, compares the result with ACTANT_RUNTIME_METADATA, and drops the schema.
 from __future__ import annotations
 
 import os
+from collections.abc import Iterator
 from uuid import uuid4
 
 import pytest
@@ -23,7 +24,8 @@ from actant.migrations import versions_path
 from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA
 
 
-def test_applied_revisions_match_the_models() -> None:
+@pytest.fixture
+def postgres_schema() -> Iterator[Connection]:
     raw = os.environ.get("ACTANT_TEST_POSTGRES_URL")
     if not raw:
         pytest.skip("requires disposable ACTANT_TEST_POSTGRES_URL")
@@ -31,77 +33,124 @@ def test_applied_revisions_match_the_models() -> None:
     if url.host not in {"localhost", "127.0.0.1"} or url.database != "actant_core_test":
         raise ValueError("test requires local actant_core_test database")
     schema = "drift_" + uuid4().hex
-    script = ScriptDirectory(str(versions_path().parent), version_locations=[str(versions_path())])
     engine = create_engine(url.set(drivername="postgresql+psycopg2"))
     try:
         with engine.begin() as connection:
             connection.execute(text(f'CREATE SCHEMA "{schema}"'))
             connection.execute(text(f'SET search_path TO "{schema}"'))
-            context = MigrationContext.configure(connection)
-            with Operations.context(context):
-                for revision in reversed(list(script.walk_revisions("base", "heads"))):
-                    revision.module.upgrade()
-                assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
-                receipts = script.get_revision("69db1792b415")
-                leases = script.get_revision("58c735c8432f")
-                messages = script.get_revision("e6cf01ec67c1")
-                runs = script.get_revision("962b5b472b9e")
-                assert runs is not None
-                assert messages is not None
-                assert receipts is not None and leases is not None
-                runs.module.downgrade()
-                messages.module.downgrade()
-                leases.module.downgrade()
-                receipts.module.downgrade()
-                assert connection.scalar(text("SELECT to_regclass('actant_receipts')")) is None
-                assert connection.scalar(text("SELECT to_regclass('actant_threads')")) is not None
-                receipts.module.upgrade()
-                connection.execute(
-                    text(
-                        "INSERT INTO actant_sandboxes (sandbox_id, provider_id, spec) "
-                        "VALUES ('old', 'provider', '{}')"
-                    )
-                )
-                leases.module.upgrade()
-                connection.execute(
-                    text(
-                        "INSERT INTO actant_messages (message_id, agent_id, thread_id, role) "
-                        "VALUES ('m1', 'a', 't', 'user'), ('m2', 'a', 't', 'user')"
-                    )
-                )
-                messages.module.upgrade()
-                connection.execute(
-                    text(
-                        "INSERT INTO actant_runs (run_id, agent_id, thread_id, status) "
-                        "VALUES ('r1', 'a', 't', 'idle'), ('r2', 'a', 't', 'failed')"
-                    )
-                )
-                runs.module.upgrade()
-                assert (
-                    connection.scalar(
-                        text("SELECT count(*) FROM actant_runs WHERE position IS NULL")
-                    )
-                    == 2
-                )
-                assert (
-                    connection.scalar(
-                        text("SELECT count(*) FROM actant_messages WHERE position IS NULL")
-                    )
-                    == 2
-                )
-                assert tuple(
-                    connection.execute(
-                        text(
-                            "SELECT provider_id, owner_id, lease_id, transition FROM actant_sandboxes WHERE sandbox_id='old'"
-                        )
-                    ).one()
-                ) == ("provider", None, None, None)
-                assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
-                _protect_runtime_rows(connection, runs, messages, leases, receipts)
+            yield connection
     finally:
         with engine.begin() as connection:
             connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         engine.dispose()
+
+
+@pytest.mark.parametrize("layout", ["empty", "old", "partial", "current", "damaged"])
+def test_demo_migrates_existing_volumes(postgres_schema: Connection, layout: str) -> None:
+    from examples.demo.server.app.database import _upgrade
+
+    conn = postgres_schema
+    script = ScriptDirectory(str(versions_path().parent), version_locations=[str(versions_path())])
+    if layout != "empty":
+        # Older demos created the tables but never recorded an Alembic version.
+        with Operations.context(MigrationContext.configure(conn)):
+            for step in reversed(list(script.walk_revisions("base", "2c17f5c373e8"))):
+                step.module.upgrade()
+        conn.execute(
+            text(
+                "INSERT INTO actant_messages (message_id, agent_id, thread_id, role) "
+                "VALUES ('m', 'a', 't', 'user')"
+            )
+        )
+        if layout == "current":
+            with Operations.context(MigrationContext.configure(conn)):
+                for step in reversed(list(script.iterate_revisions("heads", "2c17f5c373e8"))):
+                    step.module.upgrade()
+        if layout == "partial":
+            ACTANT_RUNTIME_METADATA.create_all(conn)
+        if layout == "damaged":
+            conn.execute(text("ALTER TABLE actant_runs DROP COLUMN stop_reason"))
+            with (
+                pytest.raises(RuntimeError, match="Unexpected Actant demo schema"),
+                conn.begin_nested(),
+            ):
+                _upgrade(conn)
+            assert conn.scalar(text("SELECT to_regclass('alembic_version')")) is None
+            assert conn.scalar(text("SELECT to_regclass('actant_receipts')")) is None
+            assert conn.scalar(text("SELECT message_id FROM actant_messages")) == "m"
+            return
+
+    for _ in range(2):
+        _upgrade(conn)
+        assert (
+            conn.scalar(text("SELECT version_num FROM alembic_version"))
+            == script.get_current_head()
+        )
+        assert conn.scalar(
+            text("SELECT count(*) FROM actant_messages WHERE position IS NULL")
+        ) == int(layout != "empty")
+        assert compare_metadata(MigrationContext.configure(conn), ACTANT_RUNTIME_METADATA) == []
+
+
+def test_applied_revisions_match_the_models(postgres_schema: Connection) -> None:
+    connection = postgres_schema
+    script = ScriptDirectory(str(versions_path().parent), version_locations=[str(versions_path())])
+    context = MigrationContext.configure(connection)
+    with Operations.context(context):
+        for revision in reversed(list(script.walk_revisions("base", "heads"))):
+            revision.module.upgrade()
+        assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
+        receipts = script.get_revision("69db1792b415")
+        leases = script.get_revision("58c735c8432f")
+        messages = script.get_revision("e6cf01ec67c1")
+        runs = script.get_revision("962b5b472b9e")
+        assert runs is not None
+        assert messages is not None
+        assert receipts is not None and leases is not None
+        runs.module.downgrade()
+        messages.module.downgrade()
+        leases.module.downgrade()
+        receipts.module.downgrade()
+        assert connection.scalar(text("SELECT to_regclass('actant_receipts')")) is None
+        assert connection.scalar(text("SELECT to_regclass('actant_threads')")) is not None
+        receipts.module.upgrade()
+        connection.execute(
+            text(
+                "INSERT INTO actant_sandboxes (sandbox_id, provider_id, spec) "
+                "VALUES ('old', 'provider', '{}')"
+            )
+        )
+        leases.module.upgrade()
+        connection.execute(
+            text(
+                "INSERT INTO actant_messages (message_id, agent_id, thread_id, role) "
+                "VALUES ('m1', 'a', 't', 'user'), ('m2', 'a', 't', 'user')"
+            )
+        )
+        messages.module.upgrade()
+        connection.execute(
+            text(
+                "INSERT INTO actant_runs (run_id, agent_id, thread_id, status) "
+                "VALUES ('r1', 'a', 't', 'idle'), ('r2', 'a', 't', 'failed')"
+            )
+        )
+        runs.module.upgrade()
+        assert (
+            connection.scalar(text("SELECT count(*) FROM actant_runs WHERE position IS NULL")) == 2
+        )
+        assert (
+            connection.scalar(text("SELECT count(*) FROM actant_messages WHERE position IS NULL"))
+            == 2
+        )
+        assert tuple(
+            connection.execute(
+                text(
+                    "SELECT provider_id, owner_id, lease_id, transition FROM actant_sandboxes WHERE sandbox_id='old'"
+                )
+            ).one()
+        ) == ("provider", None, None, None)
+        assert compare_metadata(context, ACTANT_RUNTIME_METADATA) == []
+        _protect_runtime_rows(connection, runs, messages, leases, receipts)
 
 
 def _protect_runtime_rows(
