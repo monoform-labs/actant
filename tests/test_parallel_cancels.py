@@ -27,15 +27,19 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
     host: Host, seed: int
 ) -> None:
     moments = random.Random(seed)
-    running, crowded = 0, asyncio.Event()
+    running, most = 0, 0
+    overlap = asyncio.Event()
 
     async def work(n: str) -> str:
-        nonlocal running
+        nonlocal running, most
         running += 1
-        if running > CALLS:  # more than one thread's group is running
-            crowded.set()
+        most = max(most, running)
         try:
-            await crowded.wait()
+            # Hold the first wave until a second group's calls have joined it.
+            # Short sleeps alone can finish before a busy runner schedules them.
+            if running > CALLS:
+                overlap.set()
+            await overlap.wait()
             await asyncio.sleep(random.uniform(0.0, 0.2))
         finally:
             running -= 1
@@ -64,6 +68,7 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
 
     async def one(thread: str, moment: float) -> None:
         await runtime.send_message(AGENT, thread, "go")
+        await overlap.wait()  # Start the random delays during work, after worker startup.
         await asyncio.sleep(moment)
         await runtime.cancel_thread(AGENT, thread)
         workflow_id = await runtime.send_message(AGENT, thread, "go on")
@@ -77,6 +82,7 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
         await asyncio.wait_for(asyncio.gather(*work_on), 90)
         cancelled = [await _check(host, thread) for thread in threads]
         assert sum(cancelled) > _THREADS // 2  # the moments fell inside runs
+        assert most > CALLS  # groups of different threads overlapped too
     finally:
         await runtime.shutdown()
         await worker

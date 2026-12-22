@@ -153,10 +153,47 @@ application runs the shipped migrations instead.
 
 ## Migrating the schema
 
-Actant owns the five tables its SQLAlchemy stores read and write, so it ships
-their migrations: an Alembic branch labelled `actant`, whose revision files
-live in the installed package. Upgrading Actant brings the DDL with it, rather
-than leaving the application to notice that a dependency changed shape.
+Actant ships migrations for its runtime and sandbox tables on the `actant`
+Alembic branch. The revision files live in the installed package.
+
+### Moving from the inbox to the message queue
+
+Revision `3f9a6c0d71be` follows `962b5b472b9e`. Databases on `2c17f5c373e8`
+or any of the four intervening revisions use the same forward upgrade.
+Rehearse on a restored copy before scheduling the cutover. The new worker
+cannot replay the old Temporal histories.
+
+1. Pause new submissions. Leave the old workers and approval endpoints
+   running until open runs, tools and deliveries finish. Check for active
+   workflows in Temporal too. Let admitted notes finish and record pending
+   notes on idle threads with `record_notes` before stopping the old runtime.
+   Reconcile unresolved effects and release owned sandboxes.
+2. Stop old workers and API writers. Take a restorable backup. Ensure
+   the migration role can create a schema for archived records. Budget for
+   an exclusive lock and a rewrite of the message positions.
+3. Run `alembic upgrade actant@head` through the application's migration
+   environment. A busy table, unfinished work or an unmatched message key
+   stops the transaction. Resolve the reported issue on the old runtime
+   before retrying. Never stamp past a failed migration.
+4. Check `alembic current` and compare the thread and message counts with
+   the backup. Previously visible messages must have positions. Check an
+   old transcript and retry a keyed request on the rehearsal copy.
+   Start the ported API and workers together, then reopen submissions.
+
+The migration preserves the old transcript order, associates messages with
+their recorded runs and transfers sender keys from turn receipts. If an
+input was cancelled, failed or exhausted before a turn read it, its key
+stays in the archive only. Reusing that key submits new work.
+
+Historical receipts, run positions and lease IDs go to a separate schema named after
+the original schema with the suffix `_actant_962b` when there is data to
+archive. Include it in backups and apply the same retention and access
+rules as for transcripts. Fresh databases need no archive.
+
+The upgrade is one-way. To roll back before reopening writes, restore the
+pre-upgrade backup and restart the matching application and worker versions.
+
+### Embedding the migrations
 
 An application keeps its own revisions on its own branch and embeds Actant's
 as a second `version_locations` entry. Alembic resolves that while building
