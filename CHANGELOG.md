@@ -6,6 +6,7 @@ affect users.
 
 ## Unreleased
 
+- Breaking: `Tool` is a base class with defaults for `needs_sandbox`, `retry_safe`, `can_execute` and `on_resolve`, where the runtime looked for each on any object of the right shape. Every tool subclasses it (`ToolRegistry` refuses one that does not), and `on_resolve` always takes `ctx`. `BaseDeclarativeTool` is now `Tool`; `SandboxedTool` is gone: set `needs_sandbox = True`.
 - Breaking: the in-memory stores are gone (`InMemoryRuntimeStores` and its thread, run, message and tool-call stores, `InMemorySandboxStore`, `InMemoryEventPublisher`). Use `SQLAlchemyRuntimeStores` with Postgres. `actant server start` now also runs a local Postgres on port 55436 (`--postgres-port`), and `asyncpg` is a core dependency.
 - Breaking: `LocalThreadRuntime` and `LocalRun` are gone. A local run uses `AgentRuntime` against `actant server start`, the same loop as production.
 - `send_message` stores a message before waking its thread. A key identifies one message for the lifetime of the thread. Repeating the key with different content or a different tag raises `MessageConflict`. Use `AgentRuntime.workflow_id` to recover the handle after an interrupted wake.

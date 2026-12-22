@@ -13,6 +13,7 @@ from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONObject
 from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import Sandbox
+from actant.tools.admission import ToolCallView, ToolDecision, ToolResolution, TurnContextView
 
 if TYPE_CHECKING:
     from actant.infra.assets import AssetStore
@@ -144,26 +145,6 @@ def calling(ctx: CallContext) -> Iterator[None]:
         _CURRENT.reset(token)
 
 
-class Tool(Protocol):
-    """A tool. Optional attributes the runtime reads: ``needs_sandbox`` (see
-    :class:`SandboxedTool`) and ``retry_safe``, ``True`` when a call whose worker was
-    lost may simply run again; without it such a call ends as interrupted."""
-
-    name: str
-
-    @property
-    def schema(self) -> ToolSchema: ...
-
-    async def build(self, params: JSONObject, ctx: CallContext) -> ToolInvocation: ...
-
-
-class SandboxedTool(Tool, Protocol):
-    """A tool that runs in the thread's sandbox: ``needs_sandbox`` is ``True`` and
-    ``ctx.sandbox`` is set when ``build`` is called."""
-
-    needs_sandbox: bool
-
-
 class BaseToolInvocation(Generic[ParamsT, OutputT]):
     def __init__(self, params: ParamsT) -> None:
         self.params = params
@@ -175,7 +156,15 @@ class BaseToolInvocation(Generic[ParamsT, OutputT]):
         raise NotImplementedError
 
 
-class BaseDeclarativeTool:
+class Tool:
+    """What an agent can call. A tool gives a ``build``; the rest are defaults to override."""
+
+    #: Whether ``build`` needs ``ctx.sandbox``: the thread's sandbox is opened for it.
+    needs_sandbox: bool = False
+    #: Whether a call whose worker was lost may simply run again. Otherwise it ends as
+    #: interrupted.
+    retry_safe: bool = False
+
     def __init__(self, name: str, schema: ToolSchema) -> None:
         self.name = name
         self._schema = schema
@@ -186,3 +175,15 @@ class BaseDeclarativeTool:
 
     async def build(self, params: JSONObject, ctx: CallContext) -> ToolInvocation:
         raise NotImplementedError
+
+    async def can_execute(
+        self, call: ToolCallView, invocation: ToolInvocation, context: TurnContextView
+    ) -> ToolDecision:
+        """Whether this call runs, is denied, or waits for a person."""
+        return ToolDecision.execute()
+
+    async def on_resolve(
+        self, call: ToolCallView, resolution: ToolResolution, ctx: CallContext
+    ) -> ToolResult:
+        """The result of a call that waited, given the person's answer: the answer itself."""
+        return ToolResult.ok(resolution.output())

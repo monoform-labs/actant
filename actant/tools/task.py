@@ -45,6 +45,7 @@ from actant.tools.admission import (
 from actant.tools.base import (
     BaseToolInvocation,
     CallContext,
+    Tool,
     ToolInvocation,
     ToolResult,
     ToolSchema,
@@ -94,7 +95,7 @@ class InMemorySubagentRegistry:
 
 
 @dataclass
-class TaskTool:
+class TaskTool(Tool):
     """Delegate to a registered subagent.
 
     Pass exactly one of ``invoker`` (sync) or ``spawner`` (background).
