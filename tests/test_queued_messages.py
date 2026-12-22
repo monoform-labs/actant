@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from actant.llm.messages import Message
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
 from actant.runtime.stores import RuntimeStores
@@ -127,3 +128,13 @@ async def test_a_subagents_result_does_not_restart_a_cancelled_thread(
     assert client.start_workflow.await_count == (0 if cancelled else 2)
     assert await _texts(stores) == (["result"] if cancelled else [])
     assert len(await stores.messages.queued(_AGENT, _THREAD)) == (0 if cancelled else 1)
+
+
+async def test_saving_a_turn_moves_its_thread_to_the_top_of_the_list(
+    stores: RuntimeStores,
+) -> None:
+    for thread_id in ("first", "second"):
+        await stores.runs.create(_AGENT, thread_id, run_id=thread_id, max_turns=5)
+    assert [t.id for t in await stores.threads.list_for_agent(_AGENT)] == ["second", "first"]
+    await stores.runs.save_turn("first", "turn", Message(role="assistant", content="hi"), [])
+    assert [t.id for t in await stores.threads.list_for_agent(_AGENT)] == ["first", "second"]

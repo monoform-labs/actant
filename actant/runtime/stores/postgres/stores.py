@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import timedelta
 from typing import Any, cast
 
 from sqlalchemy import ColumnElement, Select, exists, func, null, or_, select, update
@@ -133,7 +133,6 @@ class SQLAlchemyThreadStore:
                 model.parent_tool_call_id = thread.parent_tool_call_id
                 model.sandbox_id = thread.sandbox_id
                 set_thread_access(model, thread.sandbox_access)
-                model.updated_at = datetime.now(UTC)
 
     async def list_children(self, thread_id: str) -> list[AgentThread]:
         async with self.session_factory() as session:
@@ -432,7 +431,7 @@ class SQLAlchemyToolCallStore:
         prompt: str | None = None,
         wait_request: JSONObject | None = None,
     ) -> bool:
-        values: dict[str, object] = {"status": status.value, "updated_at": datetime.now(UTC)}
+        values: dict[str, object] = {"status": status.value}
         if result is not None:
             values["result"] = result
         if prompt is not None:
@@ -470,11 +469,7 @@ class SQLAlchemyToolCallStore:
                         ActantToolCallModel.tool_call_id == tc_id,
                         ActantToolCallModel.status == ToolCallStatus.WAITING.value,
                     )
-                    .values(
-                        status=status.value,
-                        result=result,
-                        updated_at=datetime.now(UTC),
-                    )
+                    .values(status=status.value, result=result)
                 )
                 return cast(CursorResult[object], outcome).rowcount == 1
 
@@ -551,12 +546,14 @@ async def _get_or_create_thread(
     session: AsyncSession, agent_id: str, thread_id: str
 ) -> ActantThreadModel:
     """The thread's row, held until the transaction ends."""
-    await session.execute(
-        insert(ActantThreadModel)
-        .values(agent_id=agent_id, thread_id=thread_id, status=ThreadStatus.IDLE.value)
-        .on_conflict_do_nothing()
-    )
     thread = await _lock_thread(session, agent_id, thread_id)
+    if thread is None:
+        await session.execute(
+            insert(ActantThreadModel)
+            .values(agent_id=agent_id, thread_id=thread_id, status=ThreadStatus.IDLE.value)
+            .on_conflict_do_nothing()  # another transaction may be creating it too
+        )
+        thread = await _lock_thread(session, agent_id, thread_id)
     assert thread is not None
     return thread
 
@@ -603,7 +600,6 @@ async def _open_run(
         session.add(run)
         thread.active_run_id = run_id
         thread.status = ThreadStatus.ACTIVE.value
-        thread.updated_at = datetime.now(UTC)
     return run_from_row(run)
 
 
@@ -618,7 +614,6 @@ async def _finish_run(
     result, so every call of the run leaves with one."""
     run.status = status.value
     run.stop_reason = stop_reason
-    run.updated_at = datetime.now(UTC)
     calls = await session.scalars(
         select(ActantToolCallModel)
         .where(ActantToolCallModel.run_id == run.run_id)
@@ -634,7 +629,6 @@ async def _finish_run(
                 if cancelled
                 else {"error": f"run {status}; tool outcome uncertain: {stop_reason or 'unknown'}"}
             )
-            call.updated_at = datetime.now(UTC)
         await _add_tool_result(
             session,
             call.agent_id,
@@ -647,7 +641,6 @@ async def _finish_run(
     if thread.active_run_id == run.run_id:
         thread.active_run_id = None
         thread.status = _THREAD_STATUS.get(status, ThreadStatus.IDLE).value
-        thread.updated_at = datetime.now(UTC)
 
 
 def _queued(agent_id: str, thread_id: str) -> Select[tuple[str]]:
