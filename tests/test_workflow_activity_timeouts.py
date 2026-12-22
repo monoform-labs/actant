@@ -7,7 +7,7 @@ import uuid
 
 import pytest
 from temporalio.api.enums.v1 import EventType
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant.llm.providers.fake import FakeLLM, FakeResponse
@@ -33,7 +33,7 @@ async def test_each_activity_is_scheduled_with_the_configured_timeouts(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,
