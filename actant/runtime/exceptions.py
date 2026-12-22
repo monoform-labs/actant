@@ -5,6 +5,10 @@ from __future__ import annotations
 from actant.tools.calls import ToolCallStatus
 
 
+class MessageConflict(ValueError):
+    """A key already identifies different input on this thread."""
+
+
 class ToolCallResolutionError(Exception):
     """Base class for invalid tool-resolution commands."""
 

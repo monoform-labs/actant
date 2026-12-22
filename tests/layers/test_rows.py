@@ -9,7 +9,9 @@ from collections.abc import Awaitable
 import pytest
 
 from actant.core import JSONObject
+from actant.infra.blocks import Block, TextBlock
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
+from actant.runtime.exceptions import MessageConflict
 from actant.runtime.interfaces.stores import RunClosedError
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.types.threads import RunStatus, StoredTurn, ThreadLinks, ThreadStatus
@@ -233,8 +235,30 @@ async def test_one_key_is_one_message_on_its_thread_even_after_it_was_read(
     await stores.runs.create(A, T, run_id="r", max_turns=5)
     await messages.take(await messages.queued(A, T), run_id="r", turn_id="n")
     await messages.enqueue(A, T, "hi", key="k")
+    with pytest.raises(MessageConflict):
+        await messages.enqueue(A, T, "changed", key="k")
+    with pytest.raises(MessageConflict):
+        await messages.enqueue(A, T, "hi", tag="changed", key="k")
     await messages.enqueue(A, "u", "hi", key="k")
     assert await messages.queued(A, T) == [] and len(await messages.queued(A, "u")) == 1
+
+
+@pytest.mark.parametrize(
+    ("content", "changed"),
+    [
+        ("a\x00b", "ab"),
+        ([TextBlock(text="a\x00b")], [TextBlock(text="ab")]),
+        ([], ""),
+    ],
+)
+async def test_a_retry_matches_the_input_as_stored(
+    stores: RuntimeStores, content: str | list[Block], changed: str | list[Block]
+) -> None:
+    for _ in range(2):
+        await stores.messages.enqueue(A, T, content, tag="same", key="k")
+    with pytest.raises(MessageConflict):
+        await stores.messages.enqueue(A, T, changed, tag="same", key="k")
+    assert len(await stores.messages.queued(A, T)) == 1
 
 
 async def test_a_message_is_in_no_transcript_until_it_is_read_and_is_read_once(

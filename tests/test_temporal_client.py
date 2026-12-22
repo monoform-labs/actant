@@ -15,6 +15,7 @@ from unittest.mock import Mock
 from temporalio.client import Client
 import pytest
 from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
@@ -100,7 +101,7 @@ async def _run(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,
@@ -222,7 +223,7 @@ async def test_resolution_is_durable_while_no_worker_is_running(stores: RuntimeS
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -318,7 +319,7 @@ async def test_continue_as_new_preserves_thread_state_between_agent_runs(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,

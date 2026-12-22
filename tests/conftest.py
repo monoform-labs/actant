@@ -8,7 +8,7 @@ from uuid import uuid4
 
 import pytest
 from temporalio.client import Client
-from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 
 from actant.runtime.stores import RuntimeStores
 from runtime_fixtures import Host, postgres_stores
@@ -42,7 +42,7 @@ def stores(runtime_stores: RuntimeStores) -> RuntimeStores:
 def temporal_address() -> Iterator[str]:
     """One local Temporal server for the session; each test connects its own client."""
     loop = asyncio.new_event_loop()
-    env = loop.run_until_complete(WorkflowEnvironment.start_local())
+    env = loop.run_until_complete(start_temporal())
     yield env.client.service_client.config.target_host
     loop.run_until_complete(env.shutdown())
     loop.close()

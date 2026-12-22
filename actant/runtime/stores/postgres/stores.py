@@ -17,6 +17,7 @@ from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
 from actant.llm.messages import Message
 from actant.runtime.compaction import compaction_of
+from actant.runtime.exceptions import MessageConflict
 from actant.runtime.session import message_to_parts
 from actant.runtime.stores.postgres.conversion import (
     message_from_header,
@@ -310,14 +311,22 @@ class SQLAlchemyMessageStore:
                 thread = await _linked_thread(session, agent_id, thread_id, links)
                 queue = wake_cancelled or thread.status is not ThreadStatus.CANCELLED
                 if key is not None:
-                    sent = await session.scalar(
-                        select(ActantMessageModel.message_id).where(
-                            ActantMessageModel.agent_id == agent_id,
-                            ActantMessageModel.thread_id == thread_id,
-                            ActantMessageModel.key == key,
+                    # A user message has one prompt part. Compare through its column type
+                    # so a retry gets the same text and block normalization as the write.
+                    M, P = ActantMessageModel, ActantMessagePartModel
+                    same_input = (
+                        P.content == content
+                        if isinstance(content, str)
+                        else P.content_blocks == content
+                    )
+                    matches = await session.scalar(
+                        select(M.tag.is_not_distinct_from(tag) & M.parts.any(same_input)).where(
+                            M.agent_id == agent_id, M.thread_id == thread_id, M.key == key
                         )
                     )
-                    if sent is not None:
+                    if matches is False:
+                        raise MessageConflict("Message key already used for another input")
+                    if matches:
                         return queue
                 message = Message(
                     role="user",

@@ -142,7 +142,8 @@ class AgentRuntime:
     def thread(self, agent_id: str, thread_id: str | UUID) -> ThreadHandle:
         return ThreadHandle(self, agent_id=agent_id, thread_id=str(thread_id))
 
-    def _workflow_id(self, agent_id: str, thread_id: str) -> str:
+    def workflow_id(self, agent_id: str, thread_id: str) -> str:
+        """The stable handle returned by send_message, even if its wake is interrupted."""
         # The agent's own hyphens are escaped, so the next one ends it.
         agent = agent_id.replace("%", "%25").replace("-", "%2D")
         return f"{self.config.workflow_id_prefix}-{agent}-{thread_id}"
@@ -165,6 +166,7 @@ class AgentRuntime:
 
         The message is stored before the thread is signalled, so a send that raises can be
         made again: with a ``key``, a thread takes one message however often it is sent.
+        Reusing a key with different content or a different tag raises MessageConflict.
 
         ``wake_cancelled=False`` is for a message no person sent, a finished subagent's
         result above all: a thread whose last run was cancelled keeps it and starts nothing.
@@ -203,13 +205,13 @@ class AgentRuntime:
             await self._wake(agent_id, thread_id)
         # Signals don't have ids in Temporal; return the workflow id as
         # a stable handle the caller can correlate against.
-        return self._workflow_id(agent_id, thread_id)
+        return self.workflow_id(agent_id, thread_id)
 
     async def _wake(self, agent_id: str, thread_id: str) -> None:
         await self.client.start_workflow(
             AgentThreadWorkflow.run,
             self._thread_input(agent_id, thread_id),
-            id=self._workflow_id(agent_id, thread_id),
+            id=self.workflow_id(agent_id, thread_id),
             task_queue=self.config.task_queue,
             start_signal=SignalName.WAKE,
         )
@@ -239,7 +241,7 @@ class AgentRuntime:
             await self.client.start_workflow(
                 AgentThreadWorkflow.run,
                 self._thread_input(thread.agent_id, thread.id),
-                id=self._workflow_id(thread.agent_id, thread.id),
+                id=self.workflow_id(thread.agent_id, thread.id),
                 task_queue=self.config.task_queue,
             )
         except WorkflowAlreadyStartedError:
@@ -323,7 +325,7 @@ class AgentRuntime:
         await self._say_answered(record)
 
     async def _say_answered(self, call: ToolCallRecord) -> None:
-        handle = self.client.get_workflow_handle(self._workflow_id(call.agent_id, call.thread_id))
+        handle = self.client.get_workflow_handle(self.workflow_id(call.agent_id, call.thread_id))
         await handle.signal(AgentThreadWorkflow.resolve_tool, call.id)
 
     async def cancel_thread(self, agent_id: str, thread_id: str) -> None:
@@ -346,7 +348,7 @@ class AgentRuntime:
 
     async def _stop_workflow_run(self, agent_id: str, thread_id: str, run_id: str) -> None:
         """Have the workflow drop the run's work in flight, if it is still on that run."""
-        handle = self.client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
+        handle = self.client.get_workflow_handle(self.workflow_id(agent_id, thread_id))
         try:
             await handle.signal(AgentThreadWorkflow.cancel, run_id)
         except temporalio.service.RPCError as error:

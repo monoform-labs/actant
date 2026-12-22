@@ -14,10 +14,16 @@ from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from actant.runtime.exceptions import ToolCallNotFoundError, ToolCallNotWaitingError
+from temporalio.service import RPCError
+
+from actant.runtime.exceptions import (
+    MessageConflict,
+    ToolCallNotFoundError,
+    ToolCallNotWaitingError,
+)
 
 from app.agents import AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID
 from app.coordinator import DemoCoordinator
@@ -29,6 +35,7 @@ router = APIRouter(prefix="/api")
 
 class SendMessageBody(BaseModel):
     content: str
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ResolveToolBody(BaseModel):
@@ -148,7 +155,20 @@ async def list_sub_threads(thread_id: str, request: Request) -> list[dict[str, A
 @router.post("/threads/{thread_id}/messages", status_code=202)
 async def send_message(thread_id: str, body: SendMessageBody, request: Request) -> dict[str, str]:
     coord = get_coordinator(request)
-    run_id = await coord.runtime.send_message(AGENT_ID, thread_id, body.content)
+    key = f"demo/{body.request_id}" if body.request_id else None
+    try:
+        run_id = await coord.runtime.send_message(AGENT_ID, thread_id, body.content, key=key)
+    except RPCError:
+        # The input is committed. The worker recovers the wake without a second user turn.
+        return {
+            "run_id": coord.runtime.workflow_id(AGENT_ID, thread_id),
+            "thread_id": thread_id,
+            "delivery": "pending",
+        }
+    except MessageConflict as conflict:
+        raise HTTPException(
+            status_code=409, detail="Request ID already used for another message"
+        ) from conflict
     return {"run_id": run_id, "thread_id": thread_id}
 
 
