@@ -241,6 +241,9 @@ jobs:
       - name: Type check
         run: uv run --no-sync pyright --venvpath . --project . app
 
+      - name: Test demo HTTP delivery
+        run: uv run --no-sync python -m unittest test_delivery
+
   viewer:
     runs-on: ubuntu-26.04
     timeout-minutes: 10

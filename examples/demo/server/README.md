@@ -54,11 +54,15 @@ revision manually or delete the volume to bypass a failed check.
 | Method | Path | Body | Purpose |
 |---|---|---|---|
 | `GET` | `/api/agent` | — | Single agent metadata (name, model, tools). |
-| `POST` | `/api/threads/{thread_id}/messages` | `{"content": str}` | Append a user message; runs idempotently per `(agent, thread)`. |
+| `POST` | `/api/threads/{thread_id}/messages` | `{"content": str, "request_id": str}` | Use a new ID for each send. Reuse it only to retry the same input on the same thread. |
 | `GET` | `/api/threads/{thread_id}/events` | — | SSE stream of raw runtime hook events. |
 | `GET` | `/api/threads/{thread_id}/state` | — | Current thread state snapshot. |
 | `DELETE` | `/api/threads/{thread_id}` | — | Cancel an in-flight thread. |
 | `POST` | `/api/threads/{thread_id}/tool_calls/{tool_call_id}/resolve` | `{"approved": bool, "answer": str, "payload": object}` | Resolve a deferred (WAIT) tool call. |
+
+HTTP 202 means the message is saved, including when `delivery` is `pending`
+and the worker still needs to reach Temporal. A changed message with the
+same ID returns 409. Omitting the ID creates a new input on every POST.
 
 ## SSE event types
 
