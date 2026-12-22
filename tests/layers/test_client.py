@@ -72,6 +72,27 @@ async def test_a_cancel_that_failed_reaches_the_workflow_when_made_again(
     assert temporal.taken == 1
 
 
+async def test_retrying_stop_leaves_the_next_run_and_its_work_alone(
+    stores: RuntimeStores,
+) -> None:
+    temporal = _Temporal(failures=1)
+    runtime = AgentRuntime(client=temporal.client, stores=stores)
+    await stores.runs.create(A, T, run_id="first", max_turns=5)
+    with pytest.raises(RPCError):
+        await runtime.cancel_thread(A, T, run_id="first")
+    assert (await stores.runs.get("first")).status is RunStatus.CANCELLED
+
+    await stores.messages.enqueue(A, T, "next")
+    await runtime.cancel_thread(A, T, run_id="first")
+    await stores.runs.create_for_queued(A, T, run_id="second", max_turns=5)
+    await stores.messages.enqueue(A, "child", "work", links=ThreadLinks(None, T, "second"))
+    await runtime.cancel_thread(A, T, run_id="first")
+    assert (await stores.runs.get("second")).status is RunStatus.ACTIVE
+    assert await stores.messages.queued(A, T) and await stores.messages.queued(A, "child")
+    signal = temporal.client.get_workflow_handle.return_value.signal
+    assert [call.args[1] for call in signal.await_args_list] == ["first"] * 3
+
+
 async def test_a_child_that_could_not_be_reached_does_not_spare_its_siblings(
     stores: RuntimeStores,
 ) -> None:

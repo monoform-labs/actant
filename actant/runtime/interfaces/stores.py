@@ -32,15 +32,15 @@ class ThreadStore(Protocol):
         ...
 
     async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
-        """The queue's threads with something owed for that long, and for less than a day: a
-        message no run was opened for, or a run not settled. Also those with a person's answer
-        no workflow has taken, however old. One whose workflow is running may be among them."""
+        """Find unread messages and unsettled runs at least that old on this queue.
+        Also include answers no workflow has taken, regardless of age."""
         ...
 
-    async def cancel(self, agent_id: str, thread_id: str) -> str | None:
-        """Finish the open run as cancelled and take what is queued into the transcript, so
-        it starts nothing. The id of the cancelled run whose workflow may still be on it: the
-        same one however often this is made. ``KeyError``: no such thread."""
+    async def cancel(
+        self, agent_id: str, thread_id: str, *, run_id: str | None = None
+    ) -> str | None:
+        """Cancel the named run or the whole thread including queued messages.
+        Return the cancelled run the workflow may still be on. Raise KeyError for a missing thread."""
         ...
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread: ...

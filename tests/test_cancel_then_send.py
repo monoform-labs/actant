@@ -71,10 +71,10 @@ async def test_a_message_sent_after_a_cancel_runs_on_the_same_thread(
     workflow_id = await runtime.send_message(_AGENT, _THREAD, "first")
     await asyncio.wait_for(working.wait(), 20)
     [first] = await host.stores.runs.list_for_thread(_AGENT, _THREAD)
-    await runtime.cancel_thread(_AGENT, _THREAD)
+    await runtime.cancel_thread(_AGENT, _THREAD, run_id=first.id)
     assert (await host.stores.runs.get(first.id)).status is RunStatus.CANCELLED
     await runtime.send_message(_AGENT, _THREAD, "second")
-    await runtime._stop_workflow_run(_AGENT, _THREAD, first.id)
+    await runtime.cancel_thread(_AGENT, _THREAD, run_id=first.id)
 
     await asyncio.wait_for(host.client.get_workflow_handle(workflow_id).result(), 30)
     runs = await host.stores.runs.list_for_thread(_AGENT, _THREAD)

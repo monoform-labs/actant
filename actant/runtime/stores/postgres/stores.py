@@ -55,9 +55,6 @@ from actant.tools.calls import TERMINAL, ToolCallRecord, ToolCallStatus
 #: The result an open tool call of a cancelled run is closed with: it ran to no completion.
 CANCELLED_RESULT = {"status": "cancelled", "reason": "session_cancelled"}
 
-#: How long after it was last touched a thread is still looked after.
-ATTENDED_FOR = timedelta(days=1)
-
 _THREAD_STATUS = {
     RunStatus.FAILED: ThreadStatus.FAILED,
     RunStatus.CANCELLED: ThreadStatus.CANCELLED,
@@ -79,19 +76,18 @@ class SQLAlchemyThreadStore:
     async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
         T, M, R, C = ActantThreadModel, ActantMessageModel, ActantRunModel, ActantToolCallModel
         before = func.now() - timedelta(seconds=older_than_s)
-        since = func.now() - ATTENDED_FOR
         unread = exists().where(
             M.agent_id == T.agent_id,
             M.thread_id == T.thread_id,
             M.position.is_(None),
             M.run_id.is_(None),
-            M.created_at.between(since, before),
+            M.created_at <= before,
         )
         unsettled = exists().where(
             R.agent_id == T.agent_id,
             R.thread_id == T.thread_id,
             R.settled_at.is_(None),
-            R.updated_at.between(since, before),
+            R.updated_at <= before,
         )
         answered = exists().where(  # however long the person took
             C.agent_id == T.agent_id,
@@ -105,24 +101,29 @@ class SQLAlchemyThreadStore:
             )
             return [thread_from_row(row) for row in rows]
 
-    async def cancel(self, agent_id: str, thread_id: str) -> str | None:
+    async def cancel(
+        self, agent_id: str, thread_id: str, *, run_id: str | None = None
+    ) -> str | None:
         R = ActantRunModel
         async with self.session_factory() as session:
             async with session.begin():
                 thread = await _lock_thread(session, agent_id, thread_id)
                 if thread is None:
                     raise KeyError(thread_id)
-                await _end_open_run(session, thread, RunStatus.CANCELLED, None)
+                if run_id is None or thread.active_run_id == run_id:
+                    await _end_open_run(session, thread, RunStatus.CANCELLED, None)
+                pending = select(R.run_id).where(
+                    R.agent_id == agent_id,
+                    R.thread_id == thread_id,
+                    R.status == RunStatus.CANCELLED,
+                    R.settled_at.is_(None),
+                )
+                if run_id is not None:
+                    return await session.scalar(pending.where(R.run_id == run_id))
                 thread.status = ThreadStatus.CANCELLED
                 for message_id in await session.scalars(_queued(agent_id, thread_id)):
                     await _take(session, message_id)
-                return await session.scalar(
-                    select(R.run_id)
-                    .where(R.agent_id == agent_id, R.thread_id == thread_id)
-                    .where(R.status == RunStatus.CANCELLED, R.settled_at.is_(None))
-                    .order_by(R.created_at.desc())
-                    .limit(1)
-                )
+                return await session.scalar(pending.order_by(R.created_at.desc()).limit(1))
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread:
         async with self.session_factory() as session:

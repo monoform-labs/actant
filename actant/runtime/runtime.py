@@ -328,22 +328,23 @@ class AgentRuntime:
         handle = self.client.get_workflow_handle(self.workflow_id(call.agent_id, call.thread_id))
         await handle.signal(AgentThreadWorkflow.resolve_tool, call.id)
 
-    async def cancel_thread(self, agent_id: str, thread_id: str) -> None:
-        """Stop a thread's run and its descendants', across agents and workers.
+    async def cancel_thread(
+        self, agent_id: str, thread_id: str, *, run_id: str | None = None
+    ) -> None:
+        """Stop a run and its descendants. Reuse its id on retries to spare later work.
 
-        The run has ended when this returns, its open tool calls closed, and no turn or
-        tool still in flight can add to it. A message sent before the cancel is kept and
-        starts nothing; one sent after it starts the next run. With no run open the thread is
-        cancelled all the same, so a child's late result does not start one. A cancel that
-        raised can be made again.
+        Omitting the id stops the whole thread at the time of the call, including queued
+        messages and all descendants. A child's late result cannot restart it.
         """
         try:
-            run_id = await self.stores.threads.cancel(agent_id, thread_id)
+            cancelled = await self.stores.threads.cancel(agent_id, thread_id, run_id=run_id)
         except KeyError as error:
             raise ThreadNotFoundError(thread_id) from error
-        stopping = [self._cancel_children(thread_id)]
-        if run_id is not None:
-            stopping.append(self._stop_workflow_run(agent_id, thread_id, run_id))
+        if run_id is not None and cancelled is None:
+            return
+        stopping = [self._cancel_children(thread_id, run_id)]
+        if cancelled is not None:
+            stopping.append(self._stop_workflow_run(agent_id, thread_id, cancelled))
         await _each(stopping)
 
     async def _stop_workflow_run(self, agent_id: str, thread_id: str, run_id: str) -> None:
