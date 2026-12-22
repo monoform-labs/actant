@@ -301,6 +301,7 @@ class SQLAlchemyMessageStore:
                 )
                 row = _add_message(session, agent_id, thread_id, None, message)
                 row.key = key
+                row.created_at = func.clock_timestamp()  # under the lock: in the order queued
                 if queue:
                     row.position = null()
                 return queue
@@ -596,8 +597,11 @@ async def _open_run(
             status=opened.status.value,
             turn_count=0,
             max_turns=max_turns,
+            created_at=func.clock_timestamp(),  # under the lock: after every message it opens for
         )
         session.add(run)
+        await session.flush()
+        await session.refresh(run)
         thread.active_run_id = run_id
         thread.status = ThreadStatus.ACTIVE.value
     return run_from_row(run)
@@ -611,7 +615,8 @@ async def _finish_run(
     stop_reason: str | None,
 ) -> None:
     """End an open run whose thread is held. A provider refuses a tool call without a
-    result, so every call of the run leaves with one."""
+    result, so every call of the run leaves with one. A message it was opened for joins the
+    transcript even if no turn got as far as taking it."""
     run.status = status.value
     run.stop_reason = stop_reason
     calls = await session.scalars(
@@ -638,6 +643,11 @@ async def _finish_run(
             call.name,
             call.result if call.result is not None else {"error": "No result"},
         )
+    opened_for = _queued(run.agent_id, run.thread_id).where(
+        ActantMessageModel.created_at <= run.created_at
+    )
+    for message_id in await session.scalars(opened_for):
+        await _take(session, message_id, turn_id=None)
     if thread.active_run_id == run.run_id:
         thread.active_run_id = None
         thread.status = _THREAD_STATUS.get(status, ThreadStatus.IDLE).value

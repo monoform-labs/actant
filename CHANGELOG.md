@@ -13,6 +13,7 @@ affect users.
 - Breaking: cancelling a thread with no open run leaves its status as it was, where it became `cancelled`.
 - Breaking: `RunStore.save_turn` stores a turn whole and replaces `MessageStore.append_assistant_with_tool_calls` and `RunStore.update`. `RunStore.finish` returns the run, and its first end stands. The parent thread, sandbox and sandbox access are recorded when a message is sent, and are no longer in `ThreadInput`. The `get_state` query and `ThreadOutcome` are gone; `AgentRuntime.get_state` reads the stores as before.
 - A worker wakes its queue's threads whose sender stopped between storing a message and waking them (`TemporalRuntimeConfig.wake_unanswered_s`, 60 s). `send_message(wake_cancelled=False)`, for a finished subagent's result, leaves a cancelled thread stopped.
+- A tool result that could not be stored is retried and reported as interrupted, where it read as a tool that failed. A message whose run was refused or failed before its first turn joins the transcript.
 - Breaking: `SandboxRegistry.close` stops the sandbox before it forgets the record, and raises when it could not, so a close can be made again. `SandboxStore.forget` takes the `provider_id` it expects. A Modal lookup that fails for any reason but "not found" raises, where it opened a second sandbox.
 
 ## 0.43.3

@@ -10,10 +10,10 @@ import pytest
 
 from actant.llm.messages import Message
 from actant.llm.providers.fake import FakeLLM, FakeResponse
-from actant.runtime import AgentRuntime
+from actant.runtime import AgentRuntime, TurnStart
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.types import TemporalRuntimeConfig
+from actant.runtime.temporal.types import CompactionConfig, TemporalRuntimeConfig, ThreadInput
 from actant.runtime.types.threads import RunStatus
 from runtime_fixtures import Host, static_agents
 from test_workflow_thread import _AGENT, _THREAD, _agent
@@ -138,3 +138,32 @@ async def test_saving_a_turn_moves_its_thread_to_the_top_of_the_list(
     assert [t.id for t in await stores.threads.list_for_agent(_AGENT)] == ["second", "first"]
     await stores.runs.save_turn("first", "turn", Message(role="assistant", content="hi"), [])
     assert [t.id for t in await stores.threads.list_for_agent(_AGENT)] == ["first", "second"]
+
+
+@pytest.mark.parametrize("compacting", [False, True])
+async def test_a_message_whose_run_was_refused_is_in_the_transcript(
+    host: Host, compacting: bool
+) -> None:
+    async def refuse(turn: TurnStart) -> str | None:
+        return "out of credit"
+
+    queue = await host.serve(
+        ActivityContext(
+            stores=host.stores,
+            resolve_agent=static_agents({_AGENT: _agent(FakeLLM([]))}),
+            turn_gate=refuse,
+        )
+    )
+    compaction = CompactionConfig() if compacting else None
+    run = await host.run(queue, ThreadInput(_AGENT, _THREAD, context_compaction=compaction), "hi")
+    assert run.status is RunStatus.EXHAUSTED and run.stop_reason == "out of credit"
+    assert await _texts(host.stores) == ["hi"]
+
+
+async def test_a_run_that_ends_leaves_later_messages_for_the_next(stores: RuntimeStores) -> None:
+    await stores.messages.enqueue(_AGENT, _THREAD, "first")
+    await stores.runs.create_for_queued(_AGENT, _THREAD, run_id="r", max_turns=5)
+    await stores.messages.enqueue(_AGENT, _THREAD, "second")
+    await stores.runs.finish("r", RunStatus.FAILED)
+    assert await _texts(stores) == ["first"]
+    assert [m.content for m in await stores.messages.queued(_AGENT, _THREAD)] == ["second"]

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from typing import cast
 
 from temporalio import activity
@@ -54,7 +54,6 @@ from actant.runtime.temporal.types import (
     TurnResult,
     UNREGISTERED_SUMMARIZER,
 )
-from actant.runtime.types.context import TurnContext
 from actant.runtime.types.threads import AgentThread, RunStatus
 from actant.tools.base import MetadataKey
 from actant.tools.calls import ToolCallRecord
@@ -91,6 +90,16 @@ class _Phases:
             self.last - self.started,
             " ".join(f"{phase}={s:.3f}" for phase, s in self.seconds.items()),
         )
+
+
+@dataclass(frozen=True)
+class _Request:
+    """One model call: what to send, or why the context must be compacted first."""
+
+    messages: list[Message]
+    compact: CompactionTrigger | None = None
+    #: Past the lower mark at which a background summary starts.
+    ahead: CompactionTrigger | None = None
 
 
 class RunActivities:
@@ -170,75 +179,104 @@ class RunActivities:
         phases = _Phases()
         agent = await self.context.agent(payload.agent_id, payload.thread_id)
         phases.end("resolve")
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
+        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
         run = await self.context.stores.runs.get(payload.run_id)
         phases.end("load")
         events = self.context.events(
             thread, run_id=payload.run_id, turn_id=payload.turn_id, turn_index=payload.turn_index
         )
-
-        compaction = payload.context_compaction
         if payload.summary is not None:
-            # A background summary is ready: it is stored before this turn's
-            # messages, so they land after its row.
-            await self._store_summary(
-                payload.agent_id,
-                payload.thread_id,
-                payload.run_id,
-                payload.summary,
-                compaction.keep if compaction is not None else [],
-                turn_id=payload.turn_id,
-                turn_index=payload.turn_index,
-            )
+            await self._store_ready_summary(payload, payload.summary)
             phases.end("summary")
-        # A compacting thread measures before storing new messages, so that when
-        # it compacts they land after the compaction row.
-        measuring = compaction is not None and not payload.compacted
+
         inbound = (
             await self.context.stores.messages.queued(payload.agent_id, payload.thread_id)
             if payload.take_queued
             else []
         )
+        # A compacting thread measures before taking new messages, so that when
+        # it compacts they land after the compaction row.
+        measuring = payload.context_compaction is not None and not payload.compacted
         if not measuring:
             await self._take(payload, inbound, events)
             phases.end("inbound")
-
-        # A turn run again after compaction was already admitted.
-        if self.context.turn_gate is not None and not (payload.compacted or payload.admitted):
-            reason = await self.context.turn_gate(
-                TurnStart(
-                    agent_id=payload.agent_id,
-                    thread_id=payload.thread_id,
-                    run_id=payload.run_id,
-                    turn_id=payload.turn_id,
-                    turn_index=payload.turn_index,
-                )
-            )
-            if reason is not None:
-                return TurnResult(
-                    turn_id=payload.turn_id,
-                    turn_index=payload.turn_index,
-                    stop_reason=reason,
-                )
+        reason = await self._refusal(payload)
+        if self.context.turn_gate is not None:
             phases.end("gate")
+        if reason is not None:
+            return TurnResult(
+                turn_id=payload.turn_id, turn_index=payload.turn_index, stop_reason=reason
+            )
 
-        model_view: ModelView | None = None
-        if compaction is None:
-            # Exactly as before compaction existed; a compaction row, left by an
-            # earlier setting, is never sent.
-            history = await self.context.stores.messages.list_for_thread(
-                payload.agent_id, payload.thread_id
+        request = await self._request(payload, agent, inbound if measuring else [], phases)
+        if request.compact is not None:
+            # Nothing is sent or stored: the workflow compacts, then runs this
+            # turn again with the same new messages.
+            return TurnResult(
+                turn_id=payload.turn_id, turn_index=payload.turn_index, compaction=request.compact
             )
-            view = [m for m in history if m.kind == "message"]
+        if measuring:
+            await self._take(payload, inbound, events)
+            phases.end("inbound")
+
+        await events.on_turn_start(payload.turn_index, payload.turn_id)
+        phases.end("events")
+        phases.log(payload.agent_id, payload.turn_index)
+        try:
+            answer = await agent.complete(
+                request.messages, events, final_turn=run.turn_count + 1 >= run.max_turns
+            )
+        except StreamCancelled as exc:
+            raise ApplicationError("turn cancelled", non_retryable=True) from exc
+        return await self._save_answer(payload, agent, answer, events, request.ahead)
+
+    async def _store_ready_summary(self, payload: RunTurnInput, summary: ContextSummary) -> None:
+        """Store a finished background summary before this turn's messages, so they land
+        after its row."""
+        config = payload.context_compaction
+        await self._store_summary(
+            payload.agent_id,
+            payload.thread_id,
+            payload.run_id,
+            summary,
+            config.keep if config is not None else [],
+            turn_id=payload.turn_id,
+            turn_index=payload.turn_index,
+        )
+
+    async def _refusal(self, payload: RunTurnInput) -> str | None:
+        """Why the app's gate refuses this turn. One run again after compaction was
+        already admitted."""
+        if self.context.turn_gate is None or payload.compacted or payload.admitted:
+            return None
+        return await self.context.turn_gate(
+            TurnStart(
+                agent_id=payload.agent_id,
+                thread_id=payload.thread_id,
+                run_id=payload.run_id,
+                turn_id=payload.turn_id,
+                turn_index=payload.turn_index,
+            )
+        )
+
+    async def _request(
+        self,
+        payload: RunTurnInput,
+        agent: AgentDefinition,
+        untaken: list[Message],
+        phases: _Phases,
+    ) -> _Request:
+        """The messages to send, ``untaken`` ones last, and whether they cross a limit."""
+        config = payload.context_compaction
+        stores = self.context.stores
+        if config is None:
+            history = await stores.messages.list_for_thread(payload.agent_id, payload.thread_id)
+            # A compaction row, left by an earlier setting, is never sent.
+            view, model_view = [m for m in history if m.kind == "message"], None
         else:
-            model_view = build_view(
-                await self.context.stores.messages.list_for_model(
-                    payload.agent_id, payload.thread_id
-                )
-            )
-            view = model_view.messages + (inbound if measuring else [])
+            history = await stores.messages.list_for_model(payload.agent_id, payload.thread_id)
+            model_view = build_view(history)
+            view = model_view.messages + untaken
         phases.end("history")
         messages = await self._prepare(
             view,
@@ -246,83 +284,44 @@ class RunActivities:
             payload.thread_id,
             payload.run_id,
             payload.turn_id,
-            max_images=_dropping(agent, compaction),
+            max_images=_dropping(agent, config),
         )
         phases.end("assets")
-        ahead: CompactionTrigger | None = None
-        if compaction is not None and model_view is not None and measuring:
-            dropping = compaction.image_limit == "drop_oldest"
-            trigger = _compaction_trigger(
-                agent, compaction.threshold, model_view, view, messages, dropping=dropping
-            )
-            if trigger is not None:
-                # Nothing is sent or stored: the workflow compacts, then runs this
-                # turn again with the same new messages.
-                return TurnResult(
-                    turn_id=payload.turn_id,
-                    turn_index=payload.turn_index,
-                    compaction=trigger,
-                )
-            if compaction.background is not None:
-                ahead = _compaction_trigger(
-                    agent,
-                    compaction.background,
-                    model_view,
-                    view,
-                    messages,
-                    ahead=True,
-                    dropping=dropping,
-                )
-            await self._take(payload, inbound, events)
-            phases.end("inbound")
-        context = TurnContext(
-            agent=agent,
-            system_prompt=agent.persona,
-            messages=messages,
-            thread_id=payload.thread_id,
-            turn_id=payload.turn_id,
-            turn_index=payload.turn_index,
+        if config is None or model_view is None or payload.compacted:
+            return _Request(messages)
+        dropping = config.image_limit == "drop_oldest"
+        compact = _compaction_trigger(
+            agent, config.threshold, model_view, view, messages, dropping=dropping
         )
+        if compact is not None or config.background is None:
+            return _Request(messages, compact=compact)
+        ahead = _compaction_trigger(
+            agent, config.background, model_view, view, messages, ahead=True, dropping=dropping
+        )
+        return _Request(messages, ahead=ahead)
 
-        await events.on_turn_start(payload.turn_index, payload.turn_id)
-        phases.end("events")
-        phases.log(payload.agent_id, payload.turn_index)
-        try:
-            assistant = await agent.complete(
-                context.messages,
-                events,
-                final_turn=run.turn_count + 1 >= run.max_turns,
-            )
-        except StreamCancelled as exc:
-            raise ApplicationError("turn cancelled", non_retryable=True) from exc
-
-        group_id = new_id("group")[:12]
-        records = [
-            ToolCallRecord(
-                id=tool_call.id,
-                group_id=group_id,
-                run_id=payload.run_id,
-                agent_id=payload.agent_id,
-                thread_id=payload.thread_id,
-                turn_id=payload.turn_id,
-                turn_index=payload.turn_index,
-                name=tool_call.function.name,
-                args=_parse_tool_args(tool_call),
-            )
-            for tool_call in (assistant.tool_calls or [])
-        ]
+    async def _save_answer(
+        self,
+        payload: RunTurnInput,
+        agent: AgentDefinition,
+        answer: Message,
+        events: RuntimeEvents,
+        ahead: CompactionTrigger | None,
+    ) -> TurnResult:
+        """Store the answer with its tool calls, then announce them."""
+        records = _tool_records(payload, answer)
         # A task agent does not end by silence. Once: remind it, persisted so the
         # transcript (and any replay) shows the nudge. Twice: the run ends.
         silent = not records and agent.completion == "terminal"
         reminder = FINISH_REMINDER if silent and payload.text_only_turns == 0 else None
         if not await self.context.stores.runs.save_turn(
-            payload.run_id, payload.turn_id, assistant, records, reminder=reminder
+            payload.run_id, payload.turn_id, answer, records, reminder=reminder
         ):
             stored = await self._stored_turn(payload)
             assert stored is not None
             return stored
 
-        await events.on_assistant_message(assistant)
+        await events.on_assistant_message(answer)
         for record in records:
             await events.on_tool_call(record.id, record.name, record.args)
         if reminder is not None:
@@ -775,6 +774,24 @@ def _compaction_trigger(
     return CompactionTrigger(
         reason=reason, tokens=measure.tokens, images=measure.images, carried=carried
     )
+
+
+def _tool_records(payload: RunTurnInput, answer: Message) -> list[ToolCallRecord]:
+    group_id = new_id("group")[:12]
+    return [
+        ToolCallRecord(
+            id=call.id,
+            group_id=group_id,
+            run_id=payload.run_id,
+            agent_id=payload.agent_id,
+            thread_id=payload.thread_id,
+            turn_id=payload.turn_id,
+            turn_index=payload.turn_index,
+            name=call.function.name,
+            args=_parse_tool_args(call),
+        )
+        for call in answer.tool_calls or []
+    ]
 
 
 def _parse_tool_args(tool_call: LLMToolCall) -> JSONObject:
