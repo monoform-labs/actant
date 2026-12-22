@@ -11,10 +11,10 @@ from __future__ import annotations
 import os
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from alembic.autogenerate.render import _repr_type
+from sqlalchemy import TypeDecorator, engine_from_config, pool
 
 from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA
-from actant.runtime.stores.postgres.models import BlocksJSONB
 
 # The repo's own Postgres (`just demo-db-up`), on the uncommon port the
 # compose file deliberately picks so it does not fight other projects'
@@ -31,16 +31,13 @@ target_metadata = ACTANT_RUNTIME_METADATA
 
 
 def _render_item(type_: str, obj: object, autogen_context) -> str | bool:
-    """``BlocksJSONB`` renders as the JSONB it stores in.
+    """A type decorator renders as the type it stores in.
 
-    Autogenerate otherwise writes the decorator's import path into the revision
-    (``actant.runtime.stores.postgres.models.BlocksJSONB``), tying a migration to
-    application code that later changes. The database only ever sees JSONB. This is
-    Alembic's documented hook for it ("Affecting the Rendering of Types Themselves").
+    Alembic would otherwise write the decorator's own path into the revision, unimported and
+    tied to code that later changes. The database only sees the stored type.
     """
-    if type_ == "type" and isinstance(obj, BlocksJSONB):
-        autogen_context.imports.add("from sqlalchemy.dialects import postgresql")
-        return "postgresql.JSONB(astext_type=sa.Text())"
+    if type_ == "type" and isinstance(obj, TypeDecorator):
+        return _repr_type(obj.impl_instance, autogen_context)
     return False
 
 
