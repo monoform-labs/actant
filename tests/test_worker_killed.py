@@ -9,7 +9,6 @@ import os
 import signal
 import sys
 from collections import Counter
-from collections.abc import Callable
 from pathlib import Path
 from uuid import uuid4
 
@@ -47,9 +46,15 @@ async def test_threads_outlive_the_workers_killed_under_them(
     def lines() -> list[list[str]]:
         return [line.split() for line in log.read_text().splitlines()]
 
-    async def until(ready: Callable[[], bool]) -> None:
+    async def busy() -> asyncio.subprocess.Process:
+        """Whichever worker is the first to begin three more calls."""
+        begun = len(lines())
         async with asyncio.timeout(30):
-            while not ready():
+            while True:
+                calls = Counter(int(pid) for *_, pid in lines()[begun:])
+                for worker in workers:
+                    if worker.returncode is None and calls[worker.pid] >= 3:
+                        return worker
                 await asyncio.sleep(0.02)
 
     async with postgres_stores(schema) as stores:
@@ -60,13 +65,10 @@ async def test_threads_outlive_the_workers_killed_under_them(
                 client=client, stores=stores, config=killed_worker.config(schema)
             )
             ids = [await runtime.send_message(killed_worker.AGENT, t, "go") for t in _THREADS]
-            for kill in range(2):  # each while calls of its own are running
-                doomed = workers[kill]
-                begun = len(lines())
-                await until(
-                    lambda: sum(int(p) == doomed.pid for *_, p in lines()[begun:]) >= 3  # noqa: B023
-                )
+            for _ in range(2):  # each while calls of its own are running
+                doomed = await busy()
                 doomed.send_signal(signal.SIGKILL)
+                await doomed.wait()
                 await start()
             results = (client.get_workflow_handle(i).result() for i in ids)
             await asyncio.wait_for(asyncio.gather(*results), 60)
