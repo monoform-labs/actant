@@ -12,7 +12,6 @@ import temporalio.service
 from actant.infra.blocks import Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
-from actant.runtime.cancellation import record_cancelled
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.events.publisher import EventSink, EventSource
 from actant.runtime.gate import TurnGate
@@ -39,7 +38,7 @@ from actant.runtime.temporal.workflow import WORKFLOWS, AgentThreadWorkflow
 from actant.runtime.thread import ThreadHandle
 from actant.runtime.types.threads import ThreadStatus
 from actant.infra.sandbox.access import SandboxAccess
-from actant.tools.calls import ToolCallStatus
+from actant.tools.calls import TERMINAL, ToolCallStatus
 from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
 from actant.infra.assets import AssetResolver, AssetStore
@@ -168,11 +167,18 @@ class AgentRuntime:
         contact and signalled on every subsequent call. Idempotent:
         re-sending starts no new execution if one is already running.
         """
+        await self.stores.threads.get_or_create(
+            agent_id,
+            thread_id,
+            parent_thread_id=parent_thread_id,
+            sandbox_id=sandbox_id,
+            sandbox_access=sandbox_access,
+        )
         await self.stores.messages.enqueue(agent_id, thread_id, content, tag=tag, key=key)
         wf_id = self._workflow_id(agent_id, thread_id)
         await self.client.start_workflow(
             AgentThreadWorkflow.run,
-            self._thread_input(agent_id, thread_id, parent_thread_id, sandbox_id, sandbox_access),
+            self._thread_input(agent_id, thread_id),
             id=wf_id,
             task_queue=self.config.task_queue,
             start_signal=SignalName.WAKE,
@@ -209,23 +215,13 @@ class AgentRuntime:
             sandbox_access=sandbox_access,
         )
 
-    def _thread_input(
-        self,
-        agent_id: str,
-        thread_id: str,
-        parent_thread_id: str | None,
-        sandbox_id: str | None,
-        sandbox_access: SandboxAccess | None,
-    ) -> ThreadInput:
+    def _thread_input(self, agent_id: str, thread_id: str) -> ThreadInput:
         return ThreadInput(
             agent_id=agent_id,
             thread_id=thread_id,
             max_turns_per_run=self.config.max_turns_per_run,
             external_resolution_timeout_seconds=self.config.external_resolution_timeout_seconds,
             history_size_threshold=self.config.history_size_threshold,
-            parent_thread_id=parent_thread_id,
-            sandbox_id=sandbox_id,
-            sandbox_access=sandbox_access,
             interleave_inbox=self.config.interleave_inbox,
             context_compaction=self.config.context_compaction,
             activity_timeouts=self.config.activity_timeouts,
@@ -248,11 +244,7 @@ class AgentRuntime:
             raise ToolCallNotFoundError(tool_call_id) from None
         if record.agent_id != agent_id or record.thread_id != thread_id:
             raise ToolCallNotFoundError(tool_call_id)
-        if record.status in {
-            ToolCallStatus.COMPLETED,
-            ToolCallStatus.BLOCKED,
-            ToolCallStatus.FAILED,
-        }:
+        if record.status in TERMINAL:
             return
         if record.status is not ToolCallStatus.WAITING:
             raise ToolCallNotWaitingError(tool_call_id, record.status)
@@ -269,47 +261,34 @@ class AgentRuntime:
         )
 
     async def cancel_thread(self, agent_id: str, thread_id: str) -> None:
-        """Stop a thread and its persisted descendants, across agents and workers.
+        """Stop a thread's run and its descendants', across agents and workers.
 
-        The stores record the cancel before this returns: open tool calls are closed
-        with a paired result and the thread is ``CANCELLED`` (``record_cancelled``), so
-        a caller has no repair of its own to do, even when the workflow had closed.
-
-        Threads end when their work is done, so cancelling is routinely
-        aimed at a workflow that has already closed -- Temporal raises for
-        that, and it is not an error worth propagating: the caller asked for
-        the thread not to be running, and it is not running.
+        The run has ended when this returns, its open tool calls closed, and no turn or
+        tool still in flight can add to it. A message sent before the cancel is kept and
+        starts nothing; one sent after it starts the next run. A thread with no open run
+        is left as it is.
         """
-        client = self.client
-        handle = client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
         try:
-            await handle.cancel()
-        except temporalio.service.RPCError as error:
-            if error.status is not temporalio.service.RPCStatusCode.NOT_FOUND:
-                raise
-            # NOT_FOUND covers "already finished" and "never existed", and
-            # only the first is fine. Ask the stores which it was, so a
-            # typo'd id or a misconfigured namespace still surfaces instead
-            # of every cancel silently succeeding forever.
-            try:
-                await self.stores.threads.get(agent_id, thread_id)
-            except KeyError:
-                raise ThreadNotFoundError(thread_id) from error
-
-        await record_cancelled(self.stores, agent_id, thread_id)
-        # What was sent before the cancel is kept, after the tool results the cancel
-        # wrote, and starts nothing.
-        messages = self.stores.messages
-        await messages.take(await messages.queued(agent_id, thread_id))
+            run_id = await self.stores.threads.cancel(agent_id, thread_id)
+        except KeyError as error:
+            raise ThreadNotFoundError(thread_id) from error
+        if run_id is not None:
+            await self._stop_workflow_run(agent_id, thread_id, run_id)
         await self._cancel_children(thread_id)
 
+    async def _stop_workflow_run(self, agent_id: str, thread_id: str, run_id: str) -> None:
+        """Have the workflow drop the run's work in flight, if it is still on that run."""
+        handle = self.client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
+        try:
+            await handle.signal(AgentThreadWorkflow.cancel, run_id)
+        except temporalio.service.RPCError as error:
+            if error.status is not temporalio.service.RPCStatusCode.NOT_FOUND:
+                raise  # NOT_FOUND: the workflow has closed, and nothing is in flight
+
     async def _cancel_children(self, thread_id: str) -> None:
+        # A finished child may itself have running delegated work.
         for child in await self.stores.threads.list_children(thread_id):
-            if child.status == ThreadStatus.ACTIVE:
-                await self.cancel_thread(child.agent_id, child.id)
-            else:
-                # Finished children may themselves have running delegated work.
-                await self._cancel_children(child.id)
+            await self.cancel_thread(child.agent_id, child.id)
 
     async def get_state(self, agent_id: str, thread_id: str) -> ThreadStateView:
         """What the stores say about this thread.

@@ -17,6 +17,10 @@ class ToolCallStatus(StrEnum):
     FAILED = "failed"
 
 
+#: The outcomes a call keeps once it has one.
+TERMINAL = frozenset({ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED})
+
+
 @dataclass
 class ToolCallRecord:
     id: str

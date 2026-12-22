@@ -9,6 +9,9 @@ affect users.
 - Breaking: the in-memory stores are gone (`InMemoryRuntimeStores` and its thread, run, message and tool-call stores, `InMemorySandboxStore`, `InMemoryEventPublisher`). Use `SQLAlchemyRuntimeStores` with Postgres. `actant server start` now also runs a local Postgres on port 55436 (`--postgres-port`), and `asyncpg` is a core dependency.
 - Breaking: `LocalThreadRuntime` and `LocalRun` are gone. A local run uses `AgentRuntime` against `actant server start`, the same loop as production.
 - Breaking: `send_message` stores the message before it wakes the thread, so a send that raises can be made again without losing or repeating it. A `key` now names one message per thread for good, not only while the thread's execution is open. The `inbound` signal, `InboundMessage`, `carry_inbox` and `carry_keys` are gone: let running threads finish before upgrading. Apply migration `3f9a6c0d71be`.
+- A cancel ends the thread's open run in the store at once, and names that run to the workflow: a turn or tool still in flight can add nothing to it, a late cancel never stops the run after it, and a message sent after the cancel is answered. The workflow's `cancel` signal takes the run id.
+- Breaking: cancelling a thread with no open run leaves its status as it was, where it became `cancelled`.
+- Breaking: `RunStore.save_turn` stores a turn whole and replaces `MessageStore.append_assistant_with_tool_calls` and `RunStore.update`. `RunStore.finish` returns the run, and its first end stands. The parent thread, sandbox and sandbox access are recorded when a message is sent, and are no longer in `ThreadInput`. The `get_state` query and `ThreadOutcome` are gone; `AgentRuntime.get_state` reads the stores as before.
 
 ## 0.43.3
 

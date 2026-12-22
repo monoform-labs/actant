@@ -93,7 +93,7 @@ async def test_typed_blocks_usage_and_tool_results_round_trip(
         cache_read_tokens=5,
         tool_calls=[ToolCall(id="c", function=ToolCallFunction(name="look", arguments="{}"))],
     )
-    await stores.messages.append_assistant_with_tool_calls("a", "t", "turn", assistant, [call])
+    await stores.runs.save_turn("r", "turn", assistant, [call])
     result = ToolResult(output="picture", content_blocks=[asset]).to_dict()
     for _ in range(2):
         await stores.messages.append_tool_result("a", "t", "turn", "c", "look", result)

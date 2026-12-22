@@ -33,7 +33,7 @@ from actant.tools.admission import (
     ToolResolve,
 )
 from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
-from actant.tools.calls import ToolCallRecord, ToolCallStatus
+from actant.tools.calls import TERMINAL, ToolCallRecord, ToolCallStatus
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
 #: ``retry_safe``: the model decides what to do, knowing the effect is uncertain.
@@ -162,11 +162,7 @@ class ToolActivities:
     async def _execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
         agent = await self.context.agent(payload.agent_id, payload.thread_id)
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
-        if record.status in {
-            ToolCallStatus.COMPLETED,
-            ToolCallStatus.BLOCKED,
-            ToolCallStatus.FAILED,
-        }:
+        if record.status in TERMINAL:
             return _outcome_from_record(record)
         tool = agent.tools.get(record.name)
         if tool is None:
@@ -302,11 +298,7 @@ class ToolActivities:
     async def resolve_tool(self, payload: ResolveToolInput) -> ExecuteOutcome:
         """Persist a resolution delivered after the workflow's durable wait."""
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
-        if record.status in {
-            ToolCallStatus.COMPLETED,
-            ToolCallStatus.BLOCKED,
-            ToolCallStatus.FAILED,
-        }:
+        if record.status in TERMINAL:
             return _outcome_from_record(record)
         if record.status is not ToolCallStatus.WAITING:
             return await self._execute_failed(

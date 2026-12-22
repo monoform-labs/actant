@@ -268,24 +268,9 @@ async def test_a_subagent_cannot_spawn_subagents() -> None:
 async def test_the_parent_passed_at_thread_start_reaches_the_call_context(
     stores: RuntimeStores,
 ) -> None:
-    from actant.runtime.temporal.activities.runs import RunActivities
     from actant.runtime.temporal.activities.tools import ToolActivities
-    from actant.runtime.temporal.types import StartRunInput
 
-    from actant.llm.providers.fake import FakeLLM
-    from actant.tools import ToolRegistry
-
-    agent = AgentDefinition(
-        id="demo", name="Demo", persona="", llm=FakeLLM([]), tools=ToolRegistry([])
-    )
-    await stores.messages.enqueue("demo", "child", "brief")
-    await RunActivities(
-        ActivityContext(stores=stores, resolve_agent=static_agents({"demo": agent}))
-    ).start_run(
-        StartRunInput(
-            agent_id="demo", thread_id="child", run_id="r1", max_turns=5, parent_thread_id="root"
-        )
-    )
+    await stores.threads.get_or_create("demo", "child", parent_thread_id="root")
     record = _FakeCall(id="tc-9", thread_id="child")
     ctx = await ToolActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({}))

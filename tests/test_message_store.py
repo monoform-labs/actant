@@ -6,8 +6,7 @@ ToolCallRecord, AND every tool_call eventually has a matching
 tool_result. Without this, the next LLM call 400s.
 
 The atomicity test below pins
-``append_assistant_with_tool_calls`` writing both rows together —
-in production (postgres) that's literal transaction semantics.
+``RunStore.save_turn`` writing both rows together.
 
 One behavior per test.
 """
@@ -65,7 +64,7 @@ async def test_append_assistant_without_tool_calls(stores: RuntimeStores) -> Non
     assert log[0].content == "done"
 
 
-# --- append_assistant_with_tool_calls — atomicity ---
+# --- save_turn — atomicity ---
 
 
 @pytest.mark.asyncio
@@ -91,9 +90,8 @@ async def test_atomic_append_writes_both_message_and_tool_calls(stores: RuntimeS
         args={},
     )
 
-    await stores.messages.append_assistant_with_tool_calls(
-        _AGENT, _THREAD, "turn_1", msg, [record]
-    )
+    await stores.runs.create(_AGENT, _THREAD, run_id="run_1", max_turns=5)
+    await stores.runs.save_turn("run_1", "turn_1", msg, [record])
 
     log = await stores.messages.list_for_thread(_AGENT, _THREAD)
     assert len(log) == 1
@@ -131,7 +129,8 @@ async def test_atomic_append_with_multiple_tool_calls(stores: RuntimeStores) -> 
         for i in range(3)
     ]
 
-    await stores.messages.append_assistant_with_tool_calls(_AGENT, _THREAD, "turn_1", msg, records)
+    await stores.runs.create(_AGENT, _THREAD, run_id="run_1", max_turns=5)
+    await stores.runs.save_turn("run_1", "turn_1", msg, records)
 
     for i in range(3):
         rec = await stores.tool_calls.get(f"tc_{i}")

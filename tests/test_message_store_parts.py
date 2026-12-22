@@ -52,7 +52,7 @@ async def test_append_assistant_with_text_and_tool_calls_round_trips(
         ],
     )
 
-    await store.append_assistant_with_tool_calls("agent_1", "thread_x", "turn_1", assistant, [])
+    await store.append_assistant("agent_1", "thread_x", "turn_1", assistant)
     [reconstructed] = await store.list_for_thread("agent_1", "thread_x")
     assert reconstructed.role == "assistant"
     assert reconstructed.content == "let me check that"
@@ -122,7 +122,7 @@ async def test_thread_round_trip_preserves_message_order(stores: RuntimeStores) 
     store = stores.messages
 
     await store.append_user("agent_1", "thread_x", "hi")
-    await store.append_assistant_with_tool_calls(
+    await store.append_assistant(
         "agent_1",
         "thread_x",
         "turn_1",
@@ -136,7 +136,6 @@ async def test_thread_round_trip_preserves_message_order(stores: RuntimeStores) 
                 )
             ],
         ),
-        [],
     )
     await store.append_tool_result(
         "agent_1", "thread_x", "turn_1", "tc_1", "echo", {"output": "x=1"}

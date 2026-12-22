@@ -43,6 +43,7 @@ from actant.runtime.temporal.types import (
     CompactionOutcome,
     CompactionTrigger,
     ContextSummary,
+    FinalizedRun,
     FinalizeRunInput,
     RunOutcome,
     RunTurnInput,
@@ -54,9 +55,9 @@ from actant.runtime.temporal.types import (
     UNREGISTERED_SUMMARIZER,
 )
 from actant.runtime.types.context import TurnContext
-from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
+from actant.runtime.types.threads import AgentThread, RunStatus
 from actant.tools.base import MetadataKey
-from actant.tools.calls import ToolCallRecord, ToolCallStatus
+from actant.tools.calls import ToolCallRecord
 
 FINISH_REMINDER = (
     "<finish_required>\n"
@@ -119,8 +120,6 @@ class RunActivities:
                 type=UNREGISTERED_SUMMARIZER,
                 non_retryable=True,
             )
-        if not await self.context.stores.messages.queued(payload.agent_id, payload.thread_id):
-            return None
         resolution_error = None
         try:
             agent = await self.context.agent(payload.agent_id, payload.thread_id)
@@ -134,25 +133,12 @@ class RunActivities:
         if payload.max_turns is not None:
             max_turns = min(max_turns, max(1, payload.max_turns))
         # Idempotent: a retried start finds the run its first attempt created.
-        await self.context.stores.runs.create(
-            payload.agent_id,
-            payload.thread_id,
-            run_id=payload.run_id,
-            max_turns=max_turns,
+        run = await self.context.stores.runs.create_for_queued(
+            payload.agent_id, payload.thread_id, run_id=payload.run_id, max_turns=max_turns
         )
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
-        thread.active_run_id = payload.run_id
-        thread.status = ThreadStatus.ACTIVE
-        if payload.parent_thread_id and thread.parent_thread_id is None:
-            thread.parent_thread_id = payload.parent_thread_id
-        if payload.sandbox_id and thread.sandbox_id is None:
-            thread.sandbox_id = payload.sandbox_id
-        if payload.sandbox_access and thread.sandbox_access is None:
-            thread.sandbox_access = payload.sandbox_access
-        await self.context.stores.threads.update(thread)
-        run = await self.context.stores.runs.get(payload.run_id)
+        if run is None:
+            return None
+        thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
         return StartedRun(thread.turn_count, run.max_turns, resolution_error)
 
     @activity.defn(name=ActivityName.RUN_TURN)
@@ -167,15 +153,9 @@ class RunActivities:
         """
         async with heartbeating():
             try:
-                stored = (
-                    await self.context.stores.messages.list_for_turn(
-                        payload.agent_id, payload.thread_id, payload.turn_id
-                    )
-                    if activity.in_activity() and activity.info().attempt > 1
-                    else []
-                )
-                if any(m.role == "assistant" for m in stored):
-                    return await self._stored_turn(payload, stored)
+                again = activity.in_activity() and activity.info().attempt > 1
+                if again and (stored := await self._stored_turn(payload)) is not None:
+                    return stored
                 return await self._run_turn(payload)
             except ApplicationError as error:
                 if error.non_retryable:
@@ -331,55 +311,36 @@ class RunActivities:
             )
             for tool_call in (assistant.tool_calls or [])
         ]
-        await self.context.stores.messages.append_assistant_with_tool_calls(
-            payload.agent_id,
-            payload.thread_id,
-            payload.turn_id,
-            assistant,
-            records,
-        )
+        # A task agent does not end by silence. Once: remind it, persisted so the
+        # transcript (and any replay) shows the nudge. Twice: the run ends.
+        silent = not records and agent.completion == "terminal"
+        reminder = FINISH_REMINDER if silent and payload.text_only_turns == 0 else None
+        if not await self.context.stores.runs.save_turn(
+            payload.run_id, payload.turn_id, assistant, records, reminder=reminder
+        ):
+            stored = await self._stored_turn(payload)
+            assert stored is not None
+            return stored
 
         await events.on_assistant_message(assistant)
         for record in records:
             await events.on_tool_call(record.id, record.name, record.args)
+        if reminder is not None:
+            await events.on_user_message(reminder)
+        return _turn_result(payload, agent, records, ahead)
 
-        thread.turn_count += 1
-        run.turn_count += 1
-        run.status = RunStatus.ACTIVE
-        await self.context.stores.threads.update(thread)
-        await self.context.stores.runs.update(run)
-        return await self._close_turn(payload, agent, records, ahead, events, reminded=False)
-
-    async def _stored_turn(self, payload: RunTurnInput, stored: list[Message]) -> TurnResult:
-        """A turn whose answer an earlier attempt stored before its worker was lost:
-        finish what that attempt did not, without asking the model again."""
+    async def _stored_turn(self, payload: RunTurnInput) -> TurnResult | None:
+        """The result of a turn an earlier attempt stored before its worker was lost."""
+        stored = await self.context.stores.messages.list_for_turn(
+            payload.agent_id, payload.thread_id, payload.turn_id
+        )
+        answer = next((m for m in stored if m.role == "assistant"), None)
+        if answer is None:
+            return None
         agent = await self.context.agent(payload.agent_id, payload.thread_id)
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
-        run = await self.context.stores.runs.get(payload.run_id)
-        events = self.context.events(
-            thread, run_id=payload.run_id, turn_id=payload.turn_id, turn_index=payload.turn_index
-        )
-        # A run's turn ``turn_index`` starts with the thread at ``turn_index - 1`` turns.
-        if thread.turn_count < payload.turn_index:
-            thread.turn_count += 1
-            run.turn_count += 1
-            run.status = RunStatus.ACTIVE
-            await self.context.stores.threads.update(thread)
-            await self.context.stores.runs.update(run)
-        answer = max(i for i, m in enumerate(stored) if m.role == "assistant")
+        by_id = {r.id: r for r in await self.context.stores.tool_calls.get_by_run(payload.run_id)}
         # In the order the model asked for them, as the first attempt returned them.
-        order = [call.id for call in stored[answer].tool_calls or []]
-        by_id = {
-            r.id: r
-            for r in await self.context.stores.tool_calls.get_by_run(payload.run_id)
-            if r.turn_id == payload.turn_id
-        }
-        records = [by_id[call_id] for call_id in order if call_id in by_id]
-        reminded = any(
-            m.role == "user" and m.content == FINISH_REMINDER for m in stored[answer + 1 :]
-        )
+        records = [by_id[call.id] for call in answer.tool_calls or []]
         logger.info(
             "actant.turn.resumed agent=%s thread=%s turn=%s tool_calls=%d",
             payload.agent_id,
@@ -387,62 +348,7 @@ class RunActivities:
             payload.turn_index,
             len(records),
         )
-        return await self._close_turn(payload, agent, records, None, events, reminded=reminded)
-
-    async def _close_turn(
-        self,
-        payload: RunTurnInput,
-        agent: AgentDefinition,
-        records: list[ToolCallRecord],
-        ahead: CompactionTrigger | None,
-        events: RuntimeEvents,
-        *,
-        reminded: bool,
-    ) -> TurnResult:
-        """The turn's result once its answer is stored; ``reminded`` when the finish
-        reminder already is too."""
-        if not records and agent.completion == "terminal":
-            # A task agent does not end by silence. Once: remind it, persisted
-            # so the transcript (and any replay) shows the nudge. Twice: the
-            # run ends, and the reason says why.
-            if payload.text_only_turns == 0:
-                if not reminded:
-                    await self.context.stores.messages.append_user(
-                        payload.agent_id,
-                        payload.thread_id,
-                        FINISH_REMINDER,
-                        turn_id=payload.turn_id,
-                    )
-                    await events.on_user_message(FINISH_REMINDER)
-                return TurnResult(
-                    turn_id=payload.turn_id,
-                    turn_index=payload.turn_index,
-                    reminded=True,
-                    summarize=ahead,
-                )
-            return TurnResult(
-                turn_id=payload.turn_id,
-                turn_index=payload.turn_index,
-                stop_reason=STOPPED_WITHOUT_FINISHING,
-                summarize=ahead,
-            )
-
-        return TurnResult(
-            turn_id=payload.turn_id,
-            turn_index=payload.turn_index,
-            tool_calls=[
-                ToolCallSpec(
-                    id=record.id,
-                    group_id=record.group_id,
-                    run_id=record.run_id,
-                    turn_id=record.turn_id,
-                    turn_index=record.turn_index,
-                    name=record.name,
-                )
-                for record in records
-            ],
-            summarize=ahead,
-        )
+        return _turn_result(payload, agent, records, None)
 
     @activity.defn(name=ActivityName.COMPACT_CONTEXT)
     async def compact_context(self, payload: CompactContextInput) -> CompactionOutcome:
@@ -702,7 +608,9 @@ class RunActivities:
     async def _take(
         self, payload: RunTurnInput, inbound: list[Message], events: RuntimeEvents
     ) -> None:
-        await self.context.stores.messages.take(inbound, turn_id=payload.turn_id)
+        await self.context.stores.messages.take(
+            inbound, run_id=payload.run_id, turn_id=payload.turn_id
+        )
         for message in inbound:
             await events.on_user_message(cast(str | list[Block], message.content))
 
@@ -729,56 +637,21 @@ class RunActivities:
         )
 
     @activity.defn(name=ActivityName.FINALIZE_RUN)
-    async def finalize_run(self, payload: FinalizeRunInput) -> bool:
-        """Close a run and repair cancelled calls. True when a completion handler is still to
-        be told, by ``notify_run_completed``; with none, observers are notified here."""
-        if payload.outcome in {RunOutcome.CANCELLED.value, RunOutcome.FAILED.value}:
-            records = await self.context.stores.tool_calls.get_by_run(payload.run_id)
-            terminal = {ToolCallStatus.COMPLETED, ToolCallStatus.BLOCKED, ToolCallStatus.FAILED}
-            for record in sorted(records, key=lambda item: (item.turn_index, item.id)):
-                result = record.result
-                if record.status not in terminal:
-                    cancelled = payload.outcome == RunOutcome.CANCELLED.value
-                    result = (
-                        {"status": "cancelled", "reason": "session_cancelled"}
-                        if cancelled
-                        else {
-                            "error": f"run failed; tool outcome uncertain: {payload.stop_reason or 'unknown'}"
-                        }
-                    )
-                    await self.context.stores.tool_calls.update_status(
-                        record.id,
-                        ToolCallStatus.COMPLETED if cancelled else ToolCallStatus.FAILED,
-                        result=result,
-                    )
-                # A surviving timed-out activity may have won the terminal transition.
-                record = await self.context.stores.tool_calls.get(record.id)
-                result = record.result
-                # Idempotent store operation also repairs a turn persisted before its
-                # activity died, and a tool group whose finalization failed.
-                await self.context.stores.messages.append_tool_result(
-                    record.agent_id,
-                    record.thread_id,
-                    record.turn_id,
-                    record.id,
-                    record.name,
-                    result if result is not None else {"error": "No result"},
-                )
-
-        await self.context.stores.runs.finish(
-            payload.run_id, _run_status(payload.outcome), stop_reason=payload.stop_reason
+    async def finalize_run(self, payload: FinalizeRunInput) -> FinalizedRun:
+        """End the run. With no completion handler to tell, observers are notified here."""
+        run = await self.context.stores.runs.finish(
+            payload.run_id,
+            _RUN_STATUS[RunOutcome(payload.outcome)],
+            stop_reason=payload.stop_reason,
         )
+        outcome = RunOutcome(payload.outcome) if run is None else _OUTCOME[run.status]
+        if self.context.run_completion_handler is not None:
+            return FinalizedRun(outcome.value, notify=True)
         thread = await self.context.stores.threads.get_or_create(
             payload.agent_id, payload.thread_id
         )
-        thread.active_run_id = None
-        thread.status = _thread_status(payload.outcome)
-        await self.context.stores.threads.update(thread)
-
-        if self.context.run_completion_handler is not None:
-            return True
-        await self._on_complete(thread, payload)
-        return False
+        await self._on_complete(thread, replace(payload, outcome=outcome.value))
+        return FinalizedRun(outcome.value, notify=False)
 
     @activity.defn(name=ActivityName.NOTIFY_RUN_COMPLETED)
     async def notify_run_completed(self, payload: FinalizeRunInput) -> None:
@@ -912,16 +785,38 @@ def _parse_tool_args(tool_call: LLMToolCall) -> JSONObject:
     return cast(JSONObject, parsed) if isinstance(parsed, dict) else {}
 
 
-def _run_status(outcome: str) -> RunStatus:
-    return {
-        RunOutcome.EXHAUSTED.value: RunStatus.EXHAUSTED,
-        RunOutcome.FAILED.value: RunStatus.FAILED,
-        RunOutcome.CANCELLED.value: RunStatus.CANCELLED,
-    }.get(outcome, RunStatus.IDLE)
+def _turn_result(
+    payload: RunTurnInput,
+    agent: AgentDefinition,
+    records: list[ToolCallRecord],
+    ahead: CompactionTrigger | None,
+) -> TurnResult:
+    """What the workflow does after a stored turn."""
+    silent = not records and agent.completion == "terminal"
+    return TurnResult(
+        turn_id=payload.turn_id,
+        turn_index=payload.turn_index,
+        tool_calls=[
+            ToolCallSpec(
+                id=record.id,
+                group_id=record.group_id,
+                run_id=record.run_id,
+                turn_id=record.turn_id,
+                turn_index=record.turn_index,
+                name=record.name,
+            )
+            for record in records
+        ],
+        reminded=silent and payload.text_only_turns == 0,
+        stop_reason=STOPPED_WITHOUT_FINISHING if silent and payload.text_only_turns else None,
+        summarize=ahead,
+    )
 
 
-def _thread_status(outcome: str) -> ThreadStatus:
-    return {
-        RunOutcome.FAILED.value: ThreadStatus.FAILED,
-        RunOutcome.CANCELLED.value: ThreadStatus.CANCELLED,
-    }.get(outcome, ThreadStatus.IDLE)
+_RUN_STATUS = {
+    RunOutcome.COMPLETED: RunStatus.IDLE,
+    RunOutcome.EXHAUSTED: RunStatus.EXHAUSTED,
+    RunOutcome.FAILED: RunStatus.FAILED,
+    RunOutcome.CANCELLED: RunStatus.CANCELLED,
+}
+_OUTCOME = {status: outcome for outcome, status in _RUN_STATUS.items()}

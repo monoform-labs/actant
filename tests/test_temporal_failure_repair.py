@@ -149,9 +149,8 @@ async def test_late_tool_completion_preserves_repaired_result(stores: RuntimeSto
         args={},
         status=ToolCallStatus.RUNNING,
     )
-    await stores.messages.append_assistant_with_tool_calls(
-        "a",
-        "t",
+    await stores.runs.save_turn(
+        "r",
         "turn",
         Message(
             role="assistant",

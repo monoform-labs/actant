@@ -30,9 +30,10 @@ async def test_a_queued_message_is_in_no_transcript_until_it_is_taken(
     assert await _texts(stores) == ["already there"]
     assert [m.content for m in await messages.list_for_model(_AGENT, _THREAD)] == ["already there"]
 
+    await stores.runs.create(_AGENT, _THREAD, run_id="r", max_turns=5)
     queued = await messages.queued(_AGENT, _THREAD)
-    await messages.take(queued, turn_id="t1")
-    await messages.take(queued, turn_id="t2")  # a turn run again
+    await messages.take(queued, run_id="r", turn_id="t1")
+    await messages.take(queued, run_id="r", turn_id="t2")  # a turn run again
     assert await _texts(stores) == ["already there", "first", "second"]
     assert len(await messages.list_for_turn(_AGENT, _THREAD, "t1")) == 2
     assert await messages.queued(_AGENT, _THREAD) == []
@@ -43,7 +44,8 @@ async def test_a_key_is_one_message_per_thread_even_after_it_was_taken(
 ) -> None:
     messages = stores.messages
     await asyncio.gather(*(messages.enqueue(_AGENT, _THREAD, "report", key="k") for _ in range(5)))
-    await messages.take(await messages.queued(_AGENT, _THREAD))
+    await stores.runs.create(_AGENT, _THREAD, run_id="r", max_turns=5)
+    await messages.take(await messages.queued(_AGENT, _THREAD), run_id="r", turn_id="t")
     await messages.enqueue(_AGENT, _THREAD, "report", key="k")
     await messages.enqueue(_AGENT, "another thread", "report", key="k")
     assert await _texts(stores) == ["report"]

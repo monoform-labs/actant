@@ -169,3 +169,21 @@ def tool_call_from_row(row: ActantToolCallModel) -> ToolCallRecord:
         wait_request=cast(JSONObject | None, row.wait_request),
         result=row.result,
     )
+
+
+def tool_call_row(call: ToolCallRecord) -> ActantToolCallModel:
+    return ActantToolCallModel(
+        tool_call_id=call.id,
+        group_id=call.group_id,
+        run_id=call.run_id,
+        agent_id=call.agent_id,
+        thread_id=call.thread_id,
+        turn_id=call.turn_id,
+        turn_index=call.turn_index,
+        name=call.name,
+        args=call.args,
+        status=call.status.value,
+        prompt=call.prompt,
+        wait_request=call.wait_request,
+        result=call.result,
+    )

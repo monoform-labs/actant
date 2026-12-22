@@ -11,8 +11,6 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
 
-from actant.infra.sandbox.access import SandboxAccess
-
 
 # === Configuration ===
 
@@ -214,11 +212,6 @@ class RunOutcome(StrEnum):
     CANCELLED = "cancelled"
 
 
-class ThreadOutcome(StrEnum):
-    STOPPED = "stopped"
-    CANCELLED = "cancelled"
-
-
 class AdmitDecision(StrEnum):
     """Output of ``admit_tool``: who produces this call's result.
 
@@ -252,9 +245,6 @@ class ThreadInput:
     agent_id: str
     thread_id: str
     max_turns_per_run: int | None = None
-    #: Set when this thread is a subagent of another; recorded on the thread
-    #: row so its tools see ``CallContext.parent_thread_id``.
-    parent_thread_id: str | None = None
     external_resolution_timeout_seconds: int = 7 * 24 * 60 * 60
     history_size_threshold: int = 5_000
     # Thread-level workflow state that must survive continue-as-new. The
@@ -269,12 +259,6 @@ class ThreadInput:
     # Last and defaulted likewise: a history recorded before it existed decodes
     # to the defaults, which are the timeouts it ran with.
     activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
-    #: The id of a sandbox a product opened that this thread works in (recorded on the
-    #: thread as ``AgentThread.sandbox_id``); ``None`` gives it a sandbox of its own.
-    sandbox_id: str | None = None
-    #: What this thread may write in its sandbox (recorded on the thread as
-    #: ``AgentThread.sandbox_access``); ``None``: the agent definition's.
-    sandbox_access: SandboxAccess | None = None
     #: JSON its starter gives each of this run's tool calls (``CallContext.context``): what a
     #: tool would otherwise query its starter's workflow for, which a busy workflow refuses
     #: once its query buffer is full. Kept across ``continue_as_new``.
@@ -290,9 +274,6 @@ class StartRunInput:
     thread_id: str
     run_id: str
     max_turns: int | None
-    parent_thread_id: str | None = None
-    sandbox_id: str | None = None
-    sandbox_access: SandboxAccess | None = None
     #: ``CompactionConfig.summarizer``, checked before the run opens: a name the worker
     #: never registered fails the thread once, rather than every run that compacts.
     summarizer: str | None = None
@@ -313,6 +294,12 @@ class FinalizeRunInput:
     outcome: str  # RunOutcome value
     turn_count: int
     stop_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class FinalizedRun:
+    outcome: str  # RunOutcome value, as the run's row has it: a cancel may have come first
+    notify: bool  # a completion handler is still to be told, by ``notify_run_completed``
 
 
 @dataclass(frozen=True)
