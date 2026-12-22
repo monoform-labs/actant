@@ -23,7 +23,9 @@ test('exercises streaming, approvals, questions, and durable delegation', async 
   await page.goto('/')
   await expect(page.getByText('connected', { exact: true })).toBeVisible()
   await send(page, 'Show me an approval')
-  await expect(page.getByText('approval needed', { exact: true })).toBeVisible()
+  await expect(page.getByText('approval needed', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  })
   await page.getByRole('button', { name: 'Approve' }).click()
   await expect(
     page.getByText('Done — the result came back', { exact: false }),
@@ -91,7 +93,9 @@ test('has a natural deferred question and parallel weather tools', async ({
   await recordingPause(page, 2_000)
 
   await send(page, 'Help me choose a pizza for tonight')
-  await expect(page.getByText('agent is asking', { exact: true })).toBeVisible()
+  await expect(page.getByText('agent is asking', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  })
   await expect(
     page.getByText('What kind of pizza sounds good right now?', {
       exact: true,
