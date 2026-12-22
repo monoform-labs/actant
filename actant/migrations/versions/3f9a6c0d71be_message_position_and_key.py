@@ -1,5 +1,7 @@
 """Move a drained inbox to the message queue without replaying old work.
 
+The schema statements are Alembic's (`just db-generate`), the data steps between them ours.
+
 Revision ID: 3f9a6c0d71be
 Revises: 962b5b472b9e
 """
@@ -8,15 +10,79 @@ from collections.abc import Sequence
 
 import sqlalchemy as sa
 from alembic import op
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects import postgresql
 
 revision: str = "3f9a6c0d71be"
 down_revision: str | None = "962b5b472b9e"
 branch_labels: str | Sequence[str] | None = None
 depends_on: str | Sequence[str] | None = None
 
-_TABLE = "actant_messages"
-_THREAD = ["agent_id", "thread_id"]
+
+def upgrade() -> None:
+    _require_drained()
+    op.drop_index(op.f("ix_actant_messages_thread_kind"), table_name="actant_messages")
+    op.drop_index(op.f("ux_actant_messages_position"), table_name="actant_messages")
+    op.add_column("actant_messages", sa.Column("key", sa.Text(), nullable=True))
+    op.add_column("actant_messages", sa.Column("run_id", sa.Text(), nullable=True))
+    op.add_column(
+        "actant_runs", sa.Column("settled_at", sa.DateTime(timezone=True), nullable=True)
+    )
+    op.alter_column("actant_sandboxes", "provider_id", existing_type=sa.TEXT(), nullable=True)
+    op.add_column("actant_threads", sa.Column("task_queue", sa.Text(), nullable=True))
+    op.add_column("actant_threads", sa.Column("parent_run_id", sa.Text(), nullable=True))
+    op.add_column(
+        "actant_tool_calls",
+        sa.Column(
+            "resolution", postgresql.JSONB(none_as_null=True, astext_type=sa.Text()), nullable=True
+        ),
+    )
+    _number_messages()
+    _fill_from_receipts()
+    op.execute("UPDATE actant_runs SET settled_at = updated_at")
+    op.create_index(
+        "ix_actant_messages_key", "actant_messages", ["agent_id", "thread_id", "key"], unique=True
+    )
+    op.create_index(
+        "ix_actant_messages_position",
+        "actant_messages",
+        ["agent_id", "thread_id", "position"],
+        unique=True,
+    )
+    op.create_index(
+        "ix_actant_messages_queued",
+        "actant_messages",
+        ["created_at"],
+        unique=False,
+        postgresql_where=sa.text("position IS NULL"),
+    )
+    op.create_index(
+        "ix_actant_runs_open",
+        "actant_runs",
+        ["agent_id", "thread_id"],
+        unique=True,
+        postgresql_where=sa.text("status = 'active'"),
+    )
+    op.create_index(
+        "ix_actant_runs_unsettled",
+        "actant_runs",
+        ["updated_at"],
+        unique=False,
+        postgresql_where=sa.text("settled_at IS NULL"),
+    )
+    _require_every_key()
+    _archive()
+    op.drop_index(op.f("ix_actant_receipts_due"), table_name="actant_receipts")
+    op.drop_index(op.f("ix_actant_receipts_order"), table_name="actant_receipts")
+    op.drop_table("actant_receipts")
+    op.drop_index(op.f("ux_actant_runs_position"), table_name="actant_runs")
+    op.drop_column("actant_runs", "position")
+    op.drop_column("actant_sandboxes", "lease_id")
+    op.drop_column("actant_sandboxes", "owner_id")
+    op.drop_column("actant_sandboxes", "transition")
+
+
+def downgrade() -> None:
+    raise RuntimeError("One-way Actant upgrade. Restore the pre-upgrade backup to roll back.")
 
 
 def _require_drained() -> None:
@@ -61,10 +127,9 @@ def _require_drained() -> None:
     """)
 
 
-def _transcript() -> None:
+def _number_messages() -> None:
     # NULL used to mean history from before per-thread positions. In the
     # new model it means waiting for a worker. Keep the exact old read order.
-    op.drop_index("ux_actant_messages_position", _TABLE)
     op.execute("CREATE SEQUENCE actant_message_position")
     op.execute(
         "UPDATE actant_messages m SET position = o.n FROM ("
@@ -76,8 +141,9 @@ def _transcript() -> None:
         "SELECT setval('actant_message_position', "
         "(SELECT COALESCE(max(position), 0) + 1 FROM actant_messages), false)"
     )
-    op.add_column(_TABLE, sa.Column("key", sa.Text(), nullable=True))
-    op.add_column(_TABLE, sa.Column("run_id", sa.Text(), nullable=True))
+
+
+def _fill_from_receipts() -> None:
     op.execute("""
         UPDATE actant_messages m SET run_id = t.data->>'run_id'
         FROM actant_receipts t
@@ -103,9 +169,9 @@ def _transcript() -> None:
             AND i.data #>> '{receipt,turn_id}' = u.turn_id
         WHERE u.message_id = m.message_id AND i.data #>> '{message,key}' IS NOT NULL
     """)
-    op.drop_index("ix_actant_messages_thread_kind", _TABLE)
-    op.create_index("ix_actant_messages_position", _TABLE, [*_THREAD, "position"], unique=True)
-    op.create_index("ix_actant_messages_key", _TABLE, [*_THREAD, "key"], unique=True)
+
+
+def _require_every_key() -> None:
     op.execute("""
         DO $$
         BEGIN
@@ -124,12 +190,6 @@ def _transcript() -> None:
             END IF;
         END $$
     """)
-    op.create_index(
-        "ix_actant_messages_queued",
-        _TABLE,
-        ["created_at"],
-        postgresql_where=sa.text("position IS NULL"),
-    )
 
 
 def _archive() -> None:
@@ -146,46 +206,11 @@ def _archive() -> None:
                     RAISE EXCEPTION 'Schema name too long for the Actant archive';
                 END IF;
                 EXECUTE format('CREATE SCHEMA %I', archive);
-                EXECUTE format('ALTER TABLE actant_receipts SET SCHEMA %I', archive);
+                EXECUTE format('CREATE TABLE %I.actant_receipts AS TABLE actant_receipts', archive);
                 EXECUTE format('CREATE TABLE %I.run_positions AS
                     SELECT run_id, position FROM actant_runs WHERE position IS NOT NULL', archive);
                 EXECUTE format('CREATE TABLE %I.sandbox_leases AS
                     SELECT sandbox_id, lease_id FROM actant_sandboxes WHERE lease_id IS NOT NULL', archive);
-            ELSE
-                DROP TABLE actant_receipts;
             END IF;
         END $$
     """)
-    op.drop_index("ux_actant_runs_position", "actant_runs")
-    op.drop_column("actant_runs", "position")
-    for name in ("owner_id", "lease_id", "transition"):
-        op.drop_column("actant_sandboxes", name)
-
-
-def upgrade() -> None:
-    _require_drained()
-    _transcript()
-    _archive()
-    op.add_column("actant_tool_calls", sa.Column("resolution", JSONB(), nullable=True))
-    op.add_column("actant_threads", sa.Column("task_queue", sa.Text(), nullable=True))
-    op.add_column("actant_threads", sa.Column("parent_run_id", sa.Text(), nullable=True))
-    op.alter_column("actant_sandboxes", "provider_id", nullable=True)
-    op.add_column("actant_runs", sa.Column("settled_at", sa.DateTime(timezone=True)))
-    op.execute("UPDATE actant_runs SET settled_at = updated_at")
-    op.create_index(
-        "ix_actant_runs_open",
-        "actant_runs",
-        _THREAD,
-        unique=True,
-        postgresql_where=sa.text("status = 'active'"),
-    )
-    op.create_index(
-        "ix_actant_runs_unsettled",
-        "actant_runs",
-        ["updated_at"],
-        postgresql_where=sa.text("settled_at IS NULL"),
-    )
-
-
-def downgrade() -> None:
-    raise RuntimeError("One-way Actant upgrade. Restore the pre-upgrade backup to roll back.")

@@ -18,3 +18,10 @@ Work in this order. Good code is not more code.
 - Keep each function to one clear job, with plain conditions: no nested try/except, no silent
   retries, no probing for what an object supports.
 - A PR says what it deleted. One that grows the code says why the rest is needed.
+
+## Migrations
+
+- Start every migration with `just db-generate "a name"`, which compares the models with the scratch
+  database. Never write schema statements by hand; if it gets one wrong, fix `dev/alembic/env.py`.
+- Add by hand only what Alembic cannot see: data moves, checks and sequences.
+- Never edit a migration a database already ran.
