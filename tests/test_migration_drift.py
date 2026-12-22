@@ -7,6 +7,7 @@ own, compares the result with ACTANT_RUNTIME_METADATA, and drops the schema.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Iterator
 from uuid import uuid4
@@ -113,7 +114,8 @@ def test_upgrade_preserves_turn_order_keys_and_evidence(inbox: Connection) -> No
         INSERT INTO actant_receipts (agent_id,thread_id,kind,key,position,state,data,scope)
         VALUES ('a','t','turn','n',1,'answered','{"run_id":"r","requests":["q2","q1"]}','s'),
                ('a','t','inbox','q1',1,'completed','{"message":{"key":"k1"},"receipt":{"turn_id":"n"}}','s'),
-               ('a','t','inbox','q2',2,'completed','{"message":{"key":"k2"},"receipt":{"turn_id":"n"}}','s');
+               ('a','t','inbox','q2',2,'completed','{"message":{"key":"k2"},"receipt":{"turn_id":"n"}}','s'),
+               ('a','t','note','report',1,'recorded','{"message_id":"z"}','s');
         INSERT INTO actant_sandboxes (sandbox_id, provider_id, spec, lease_id)
         VALUES ('sb','provider','{}','lease')
     """)
@@ -126,13 +128,35 @@ def test_upgrade_preserves_turn_order_keys_and_evidence(inbox: Connection) -> No
     assert inbox.scalar(text("SELECT nextval('actant_message_position')")) == 5
     assert inbox.scalar(text("SELECT settled_at = updated_at FROM actant_runs"))
     schema = inbox.scalar(text("SELECT current_schema()"))
-    assert inbox.scalar(text(f'SELECT count(*) FROM "{schema}_actant_962b".actant_receipts')) == 3
+    assert inbox.scalar(text(f'SELECT count(*) FROM "{schema}_actant_962b".actant_receipts')) == 4
     assert inbox.scalar(text(f'SELECT position FROM "{schema}_actant_962b".run_positions')) == 7
     assert (
         inbox.scalar(text(f'SELECT lease_id FROM "{schema}_actant_962b".sandbox_leases'))
         == "lease"
     )
     assert compare_metadata(MigrationContext.configure(inbox), ACTANT_RUNTIME_METADATA) == []
+
+
+def _keyed_input(inbox: Connection, state: str, turn_id: str | None) -> None:
+    data = {"message": {"key": "k"}, "receipt": {"turn_id": turn_id}}
+    inbox.exec_driver_sql(
+        """
+        INSERT INTO actant_receipts (agent_id,thread_id,kind,key,position,state,data,scope)
+        VALUES ('a','t','inbox','q',1,%s,%s,'s')
+        """,
+        (state, json.dumps(data)),
+    )
+
+
+@pytest.mark.parametrize("state", ["cancelled", "failed", "exhausted"])
+def test_unread_terminal_input_stays_in_the_archive(inbox: Connection, state: str) -> None:
+    _keyed_input(inbox, state, None)
+    _upgrade(inbox)
+    assert inbox.scalar(text("SELECT count(*) FROM actant_messages")) == 0
+    schema = inbox.scalar(text("SELECT current_schema()"))
+    assert inbox.exec_driver_sql(
+        f"""SELECT state, data->'message'->>'key' FROM "{schema}_actant_962b".actant_receipts"""
+    ).all() == [(state, "k")]
 
 
 @pytest.mark.parametrize(
@@ -150,6 +174,8 @@ def test_upgrade_preserves_turn_order_keys_and_evidence(inbox: Connection) -> No
             for kind, state in [
                 ("inbox", "accepted"),
                 ("inbox", "held"),
+                ("note", "pending"),
+                ("note", "admitted"),
                 ("completion", "pending"),
                 ("effect", "unresolved"),
                 ("stop", "requested"),
@@ -168,13 +194,17 @@ def test_no_unfinished_work_is_implicitly_cancelled_or_archived(
     assert inbox.scalar(text("SELECT to_regclass('actant_message_position')")) is None
 
 
-def test_an_unmatched_request_key_rolls_back_the_conversion(inbox: Connection) -> None:
+@pytest.mark.parametrize(
+    "state,turn", [("completed", None), ("cancelled", "n"), ("failed", "n"), ("exhausted", "n")]
+)
+def test_an_unmatched_request_key_rolls_back_the_conversion(
+    inbox: Connection, state: str, turn: str | None
+) -> None:
     inbox.exec_driver_sql("""
         INSERT INTO actant_messages (message_id,agent_id,thread_id,role,position)
-            VALUES ('m','a','t','user',42);
-        INSERT INTO actant_receipts (agent_id,thread_id,kind,key,position,state,data,scope)
-            VALUES ('a','t','inbox','q',1,'completed','{"message":{"key":"k"}}','s')
+            VALUES ('m','a','t','user',42)
     """)
+    _keyed_input(inbox, state, turn)
     with pytest.raises(DBAPIError, match="Cannot match an inbox key"), inbox.begin_nested():
         _upgrade(inbox)
     assert inbox.scalar(text("SELECT position FROM actant_messages")) == 42

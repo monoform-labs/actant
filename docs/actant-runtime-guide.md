@@ -165,8 +165,9 @@ cannot replay the old Temporal histories.
 
 1. Pause new submissions. Leave the old workers and approval endpoints
    running until open runs, tools and deliveries finish. Check for active
-   workflows in Temporal too. Reconcile any unresolved effects and release
-   owned sandboxes through the old runtime.
+   workflows in Temporal too. Let admitted notes finish and record pending
+   notes on idle threads with `record_notes` before stopping the old runtime.
+   Reconcile unresolved effects and release owned sandboxes.
 2. Stop old workers and API writers. Take a restorable backup. Ensure
    the migration role can create a schema for archived records. Budget for
    an exclusive lock and a rewrite of the message positions.
@@ -180,8 +181,11 @@ cannot replay the old Temporal histories.
    Start the ported API and workers together, then reopen submissions.
 
 The migration preserves the old transcript order, associates messages with
-their recorded runs and transfers sender keys from turn receipts. Historical
-receipts, run positions and lease IDs go to a separate schema named after
+their recorded runs and transfers sender keys from turn receipts. If an
+input was cancelled, failed or exhausted before a turn read it, its key
+stays in the archive only. Reusing that key submits new work.
+
+Historical receipts, run positions and lease IDs go to a separate schema named after
 the original schema with the suffix `_actant_962b` when there is data to
 archive. Include it in backups and apply the same retention and access
 rules as for transcripts. Fresh databases need no archive.

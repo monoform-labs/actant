@@ -7,11 +7,9 @@ from actant.tools.admission import (
     ToolWaitRequest,
 )
 from actant.tools.base import (
-    BaseDeclarativeTool,
     BaseToolInvocation,
     CallContext,
     MetadataKey,
-    SandboxedTool,
     Tool,
     ToolInvocation,
     ToolResult,
@@ -36,7 +34,6 @@ from actant.tools.task import (
 __all__ = [
     "InMemorySubagentRegistry",
     "RecallImageTool",
-    "BaseDeclarativeTool",
     "BaseToolInvocation",
     "CallContext",
     "current_call",
@@ -47,7 +44,6 @@ __all__ = [
     "SubagentInvoker",
     "SubagentSpawner",
     "SubagentSupervisor",
-    "SandboxedTool",
     "TaskTool",
     "Tool",
     "ToolArguments",

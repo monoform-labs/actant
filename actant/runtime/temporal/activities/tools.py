@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import inspect
 import mimetypes
 from collections.abc import Mapping
-from typing import Any, cast
+from typing import Any
 
 from temporalio import activity
 
@@ -26,14 +25,11 @@ from actant.runtime.temporal.types import (
 )
 from actant.runtime.types.context import TurnContext
 from actant.tools.admission import (
-    ToolCallView,
-    ToolCanExecute,
     ToolDecision,
     ToolDecisionKind,
     ToolResolution,
-    ToolResolve,
 )
-from actant.tools.base import CallContext, MetadataKey, Tool, ToolInvocation, ToolResult, calling
+from actant.tools.base import CallContext, MetadataKey, Tool, ToolResult, calling
 from actant.tools.calls import TERMINAL, ToolCallRecord, ToolCallStatus
 
 #: The result of a call whose worker was lost while it ran, when its tool is not
@@ -93,7 +89,7 @@ class ToolActivities:
             turn_id=record.turn_id,
             turn_index=record.turn_index,
         )
-        decision = await _tool_decision(tool, record, invocation, context)
+        decision = await tool.can_execute(record, invocation, context)
         return decision, decision.reason or invocation.get_description()
 
     async def _deny(self, record: ToolCallRecord, reason: str) -> AdmitOutcome:
@@ -180,7 +176,7 @@ class ToolActivities:
     async def _call_context(
         self,
         agent: AgentDefinition,
-        tool: object,
+        tool: Tool,
         record: ToolCallRecord,
         context: Mapping[str, Any] | None = None,
     ) -> CallContext:
@@ -188,7 +184,7 @@ class ToolActivities:
         that declared they need it, so a plain tool never waits on one."""
         thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
         sandbox = None
-        if getattr(tool, "needs_sandbox", False):
+        if tool.needs_sandbox:
             sandbox = await self.context.sandbox_for(agent, thread)
         return CallContext(
             agent_id=record.agent_id,
@@ -277,15 +273,13 @@ class ToolActivities:
         try:
             agent = await self.context.agent(record.agent_id, record.thread_id)
             tool = agent.tool(record.name)
-            if tool is None or not callable(getattr(tool, "on_resolve", None)):
+            # Passing the answer on has no effect to repeat, and needs no sandbox.
+            if tool is None or type(tool).on_resolve is Tool.on_resolve:
                 return ToolResult.ok(resolution.output())
             if _lost_before(tool):
                 return ToolResult.fail(TOOL_INTERRUPTED)
-            resolve = cast(ToolResolve, tool).on_resolve
-            if "ctx" in inspect.signature(resolve).parameters:
-                ctx = await self._call_context(agent, tool, record)
-                return await cast(Any, resolve)(record, resolution, ctx=ctx)
-            return await resolve(record, resolution)
+            ctx = await self._call_context(agent, tool, record)
+            return await tool.on_resolve(record, resolution, ctx)
         except Exception as error:  # noqa: BLE001 -- the tool's own code
             return ToolResult.fail(f"on_resolve failed: {error}")
 
@@ -305,23 +299,10 @@ class ToolActivities:
             )
 
 
-def _lost_before(tool: object) -> bool:
+def _lost_before(tool: Tool) -> bool:
     """An earlier attempt may have run this tool, and it is not one to run twice."""
     attempted = activity.in_activity() and activity.info().attempt > 1
-    return attempted and not getattr(tool, "retry_safe", False)
-
-
-async def _tool_decision(
-    tool: Tool,
-    call: object,
-    invocation: ToolInvocation,
-    context: TurnContext,
-) -> ToolDecision:
-    if callable(getattr(tool, "can_execute", None)):
-        return await cast(ToolCanExecute, tool).can_execute(
-            cast(ToolCallView, call), invocation, context
-        )
-    return ToolDecision.execute()
+    return attempted and not tool.retry_safe
 
 
 def _not_terminal(result: ToolResult, reason: str) -> ToolResult:

@@ -14,7 +14,7 @@ from actant.infra.blocks import AssetBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message
 from actant.tools.base import (
-    BaseDeclarativeTool,
+    Tool,
     BaseToolInvocation,
     CallContext,
     ToolInvocation,
@@ -49,7 +49,7 @@ class _RecallImageInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.fail(f"no image with id {wanted!r} in this thread")
 
 
-class RecallImageTool(BaseDeclarativeTool):
+class RecallImageTool(Tool):
     def __init__(self, messages: TranscriptReader) -> None:
         super().__init__(
             "recall_image",

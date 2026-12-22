@@ -35,9 +35,8 @@ from actant.tools.admission import (
     TurnContextView,
 )
 from actant.tools.base import (
-    BaseDeclarativeTool,
-    BaseToolInvocation,
     Tool,
+    BaseToolInvocation,
     ToolResult,
     make_tool_schema,
 )
@@ -125,7 +124,7 @@ class _ApprovalInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.ok({"never": True})
 
 
-class _ApprovalTool(BaseDeclarativeTool):
+class _ApprovalTool(Tool):
     def __init__(self) -> None:
         super().__init__("needs_approval", make_tool_schema("needs_approval", "Needs approval"))
 
@@ -144,6 +143,7 @@ class _ApprovalTool(BaseDeclarativeTool):
         self,
         call: ToolCallView,
         resolution: ToolResolution,
+        ctx: CallContext,
     ) -> ToolResult:
         return ToolResult.ok(
             {
