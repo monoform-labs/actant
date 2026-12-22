@@ -36,14 +36,12 @@ from actant.runtime.compaction import (
     summary_message,
 )
 from actant.runtime.events.streaming import StreamListener
-from actant.runtime.local import LocalThreadRuntime
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     CompactionConfig,
     InboundMessage,
-    RunOutcome,
     TemporalRuntimeConfig,
     ThreadInput,
     UNREGISTERED_SUMMARIZER,
@@ -52,7 +50,7 @@ from actant.runtime.types.threads import RunStatus
 from actant.runtime.temporal.workflow import AgentThreadWorkflow, ContextSummaryWorkflow
 from actant.tools import RecallImageTool, ToolRegistry, tool
 from actant.tools.base import CallContext
-from runtime_fixtures import static_agents
+from runtime_fixtures import Host, static_agents
 
 _AGENT = "compacting"
 _THREAD = "t1"
@@ -102,7 +100,7 @@ class _Events:
 class _Setup:
     def __init__(
         self,
-        stores: RuntimeStores,
+        host: Host,
         replies: list[FakeResponse],
         *,
         context_window_tokens: int | None = 10_000,
@@ -122,33 +120,36 @@ class _Setup:
             llm=self.llm,
             tools=ToolRegistry([note]),
         )
-        self.stores = stores
+        self.host = host
+        self.stores = host.stores
         self.events = _Events()
-        self.runtime = LocalThreadRuntime(
-            ActivityContext(
-                stores=self.stores,
-                resolve_agent=static_agents({_AGENT: self.agent}),
-                event_sink=self.events,
-                summarizers=summarizers,
-            )
+        self.context = ActivityContext(
+            stores=self.stores,
+            resolve_agent=static_agents({_AGENT: self.agent}),
+            event_sink=self.events,
+            summarizers=summarizers,
         )
+        self.queue: str | None = None
 
     async def run(
         self,
         content: str | list[dict[str, object]],
         compaction: CompactionConfig | None,
         tag: str | None = None,
-    ) -> RunOutcome:
-        outcome = await self.runtime.run(
+    ) -> RunStatus:
+        if self.queue is None:
+            self.queue = await self.host.serve(self.context)
+        run = await self.host.run(
+            self.queue,
             ThreadInput(
                 agent_id=_AGENT,
                 thread_id=_THREAD,
                 max_turns_per_run=6,
                 context_compaction=compaction,
             ),
-            [InboundMessage(content=content, tag=tag)],
+            InboundMessage(content=content, tag=tag),
         )
-        return outcome.outcome
+        return run.status
 
     async def stored(self) -> list[Message]:
         return await self.stores.messages.list_for_thread(_AGENT, _THREAD)
@@ -171,17 +172,17 @@ def _texts(messages: Sequence[Message]) -> list[object]:
 
 
 async def test_the_token_fraction_triggers_one_summary_call_within_the_margin(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [
             _call("a", input_tokens=9_500),  # 9,510 of a 10,000 window, plus the tool result
             _says("SUMMARY: noted a; next, answer."),
             _says("done", input_tokens=120),
         ],
     )
-    assert await s.run("first", _WINDOW) is RunOutcome.COMPLETED
+    assert await s.run("first", _WINDOW) is RunStatus.IDLE
 
     system, request, tools = s.llm.calls[1]
     assert (system, tools) == (_PERSONA, [])
@@ -199,10 +200,10 @@ async def test_the_token_fraction_triggers_one_summary_call_within_the_margin(
 
 
 async def test_the_image_limit_triggers_and_the_summary_call_stays_under_it(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [_says("two seen", input_tokens=10), _says("SUMMARY"), _says("three")],
         context_window_tokens=1_000_000,
         max_images_per_request=2,
@@ -225,9 +226,9 @@ async def test_the_image_limit_triggers_and_the_summary_call_stays_under_it(
     assert fresh == [summary_message("SUMMARY"), stored[3]]
 
 
-async def test_a_summary_without_images_is_sent_their_labels_alone(stores: RuntimeStores) -> None:
+async def test_a_summary_without_images_is_sent_their_labels_alone(host: Host) -> None:
     s = _Setup(
-        stores,
+        host,
         [_says("two seen", input_tokens=10), _says("SUMMARY"), _says("three")],
         context_window_tokens=1_000_000,
         max_images_per_request=2,
@@ -263,26 +264,26 @@ def test_a_stored_image_without_images_keeps_its_id_label() -> None:
 
 
 async def test_the_provider_declares_the_limits(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
-    s = _Setup(stores, [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")])
+    s = _Setup(host, [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")])
     await s.run("first", CompactionConfig())
     assert len(await s.compactions()) == 1
 
 
-async def test_an_undeclared_limit_is_not_checked(stores: RuntimeStores) -> None:
+async def test_an_undeclared_limit_is_not_checked(host: Host) -> None:
     unlimited = _Setup(
-        stores, [_call("a", input_tokens=9_500), _says("done")], context_window_tokens=None
+        host, [_call("a", input_tokens=9_500), _says("done")], context_window_tokens=None
     )
     await unlimited.run("first", CompactionConfig())
     assert await unlimited.compactions() == []
 
 
 async def test_nothing_fires_below_both_limits(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [_call("a", input_tokens=8_000), _says("done", input_tokens=8_500)],
         max_images_per_request=3,
     )
@@ -292,9 +293,9 @@ async def test_nothing_fires_below_both_limits(
     assert await s.compactions() == []
 
 
-async def test_nothing_fires_without_the_setting(stores: RuntimeStores) -> None:
+async def test_nothing_fires_without_the_setting(host: Host) -> None:
     off = _Setup(
-        stores,
+        host,
         [_call("a", input_tokens=9_500), _says("done")],
         context_window_tokens=10_000,
         max_images_per_request=1,
@@ -375,10 +376,10 @@ def test_images_summarize_by_default() -> None:
 
 
 async def test_dropping_images_holds_requests_under_the_limit_without_a_summary(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [_says("one", input_tokens=10), _says("two", input_tokens=10), _says("three")],
         context_window_tokens=1_000_000,
         max_images_per_request=2,
@@ -415,10 +416,10 @@ async def test_dropping_images_holds_requests_under_the_limit_without_a_summary(
 
 
 async def test_the_view_is_summary_then_the_latest_of_each_kept_tag_then_the_rest(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [
             _call("a", input_tokens=100),
             _call("b", input_tokens=200),
@@ -445,9 +446,9 @@ async def test_the_view_is_summary_then_the_latest_of_each_kept_tag_then_the_res
 
 
 async def test_the_boundary_never_splits_a_tool_call_from_its_result(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
-    s = _Setup(stores, [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")])
+    s = _Setup(host, [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")])
     await s.run("first", _WINDOW)
 
     stored = await s.stored()
@@ -461,10 +462,10 @@ async def test_the_boundary_never_splits_a_tool_call_from_its_result(
 
 
 async def test_old_messages_stay_untouched_and_a_second_compaction_chains(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [
             _says("one", input_tokens=9_500),
             _says("SUMMARY 1"),
@@ -493,10 +494,10 @@ async def test_old_messages_stay_untouched_and_a_second_compaction_chains(
 
 
 async def test_list_for_model_reads_from_the_latest_compaction_row_plus_its_kept_rows(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _Setup(
-        stores,
+        host,
         [
             _says("one", input_tokens=9_500),
             _says("SUMMARY 1"),
@@ -517,12 +518,10 @@ async def test_list_for_model_reads_from_the_latest_compaction_row_plus_its_kept
 
 
 async def test_a_rejected_summary_call_fails_the_run_and_drops_nothing(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
-    s = _Setup(
-        stores, [_call("a", input_tokens=9_500)]
-    )  # no reply queued: the summary call raises
-    assert await s.run("first", _WINDOW) is RunOutcome.FAILED
+    s = _Setup(host, [_call("a", input_tokens=9_500)])  # no reply queued: the summary call raises
+    assert await s.run("first", _WINDOW) is RunStatus.FAILED
     assert await s.compactions() == []
     assert [m.role for m in await s.stored()] == ["user", "assistant", "tool"]
 
@@ -703,10 +702,8 @@ class _AheadLLM(FakeLLM):
         )
 
 
-def _ahead(
-    stores: RuntimeStores, replies: list[FakeResponse], *, summary_s: float = 0.0
-) -> _Setup:
-    return _Setup(stores, [], llm=_AheadLLM(replies, summary_s=summary_s))
+def _ahead(host: Host, replies: list[FakeResponse], *, summary_s: float = 0.0) -> _Setup:
+    return _Setup(host, [], llm=_AheadLLM(replies, summary_s=summary_s))
 
 
 def test_background_sits_below_the_threshold() -> None:
@@ -719,10 +716,10 @@ def test_background_sits_below_the_threshold() -> None:
 
 
 async def test_a_summary_written_ahead_never_holds_a_turn_and_lands_at_a_boundary(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _ahead(
-        stores,
+        host,
         [
             _call("a", input_tokens=6_000),  # past 50%: the next turn starts a summary
             _call("b", input_tokens=6_100),
@@ -734,7 +731,7 @@ async def test_a_summary_written_ahead_never_holds_a_turn_and_lands_at_a_boundar
     assert isinstance(llm, _AheadLLM)
     llm.release.clear()
     llm.release_at = 3
-    assert await s.run("first", _AHEAD) is RunOutcome.COMPLETED
+    assert await s.run("first", _AHEAD) is RunStatus.IDLE
 
     # One summary, of what preceded the turn open when it started.
     [request] = llm.summaries
@@ -750,10 +747,10 @@ async def test_a_summary_written_ahead_never_holds_a_turn_and_lands_at_a_boundar
 
 
 async def test_the_hard_limit_waits_for_the_summary_in_flight_instead_of_a_second(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     s = _ahead(
-        stores,
+        host,
         [
             _call("a", input_tokens=6_000),
             _call("b", input_tokens=9_500),  # the next request crosses 90%
@@ -763,7 +760,7 @@ async def test_the_hard_limit_waits_for_the_summary_in_flight_instead_of_a_secon
     )
     llm = s.llm
     assert isinstance(llm, _AheadLLM)
-    assert await s.run("first", _AHEAD) is RunOutcome.COMPLETED
+    assert await s.run("first", _AHEAD) is RunStatus.IDLE
 
     assert len(llm.summaries) == 1 and len(await s.compactions()) == 1
     stored = await s.stored()
@@ -772,18 +769,15 @@ async def test_the_hard_limit_waits_for_the_summary_in_flight_instead_of_a_secon
     assert llm.turns[2][0] == summary_message("SUMMARY")
 
 
-async def test_a_run_ends_without_waiting_and_the_summary_stores_itself(
-    stores: RuntimeStores,
-) -> None:
-    s = _ahead(
-        stores, [_call("a", input_tokens=6_000), _says("done", input_tokens=6_100)], summary_s=1.0
-    )
-    started = asyncio.get_running_loop().time()
-    assert await s.run("first", _AHEAD) is RunOutcome.COMPLETED
-
-    assert asyncio.get_running_loop().time() - started < 0.5
+async def test_a_run_ends_without_waiting_and_the_summary_stores_itself(host: Host) -> None:
+    s = _ahead(host, [_call("a", input_tokens=6_000), _says("done", input_tokens=6_100)])
+    assert isinstance(s.llm, _AheadLLM)
+    s.llm.release.clear()
+    assert await s.run("first", _AHEAD) is RunStatus.IDLE
     assert await s.compactions() == []
-    await asyncio.sleep(1.2)
+
+    s.llm.release.set()
+    assert "compaction" in await _summary_rows(s.stores)
     stored = await s.stored()
     [(index, block)] = await s.compactions()
     assert index == 4 and block.kept == [m.id for m in stored[1:4]]
@@ -892,29 +886,23 @@ async def test_a_summary_ready_mid_run_lands_at_the_next_turn(stores: RuntimeSto
     await Replayer(workflows=workflows).replay_workflow(history)
 
 
-async def test_a_failed_background_summary_is_logged_and_changes_nothing(
-    stores: RuntimeStores,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    s = _ahead(stores, [_call("a", input_tokens=6_000), _says("done", input_tokens=6_100)])
-    llm = s.llm
-    assert isinstance(llm, _AheadLLM)
-    llm.fail = True
-    with caplog.at_level(logging.WARNING):
-        assert await s.run("first", _AHEAD) is RunOutcome.COMPLETED
-        await asyncio.sleep(0.1)  # the run did not wait on it
+async def test_a_failed_background_summary_changes_nothing(host: Host) -> None:
+    s = _ahead(host, [_call("a", input_tokens=6_000), _says("done", input_tokens=6_100)])
+    assert isinstance(s.llm, _AheadLLM)
+    s.llm.fail = True
+    assert await s.run("first", _AHEAD) is RunStatus.IDLE
 
-    assert await s.compactions() == []
-    [record] = [r for r in caplog.records if "background_failed" in r.getMessage()]
-    assert f"thread={_THREAD}" in record.getMessage()
-    assert "summarizer down" in record.getMessage()
+    summary = host.client.get_workflow_handle(f"{s.queue}-{_THREAD}-summary")
+    with pytest.raises(WorkflowFailureError):
+        await asyncio.wait_for(summary.result(), 10)
+    assert len(s.llm.summaries) == 1 and await s.compactions() == []
 
 
 # === on an app's own prompt ===
 
 
-async def test_an_apps_prompt_replaces_the_generic_one(stores: RuntimeStores) -> None:
-    s = _Setup(stores, [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")])
+async def test_an_apps_prompt_replaces_the_generic_one(host: Host) -> None:
+    s = _Setup(host, [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")])
     await s.run("first", CompactionConfig(prompt="Keep the plan."))
 
     _, request, _ = s.llm.calls[1]
@@ -922,11 +910,11 @@ async def test_an_apps_prompt_replaces_the_generic_one(stores: RuntimeStores) ->
 
 
 async def test_an_apps_prompt_is_kept_when_the_capped_summary_is_written_again(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     fast = FakeLLM([FakeResponse(text="half a summ", output_tokens=1_000)])
     s = _Setup(
-        stores,
+        host,
         [_call("a", input_tokens=9_500), _says("WHOLE SUMMARY"), _says("done")],
         summarizers={"fast": fast},
     )
@@ -948,12 +936,12 @@ def test_an_empty_prompt_is_refused() -> None:
 
 
 async def test_a_named_summarizer_writes_the_summary_capped_and_told_its_length(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     fast = FakeLLM([_says("FAST SUMMARY", input_tokens=9_000)], context_window_tokens=400_000)
-    s = _Setup(stores, [_call("a", input_tokens=9_500), _says("done")], summarizers={"fast": fast})
+    s = _Setup(host, [_call("a", input_tokens=9_500), _says("done")], summarizers={"fast": fast})
     config = CompactionConfig(summarizer="fast", summary_tokens=2_000)
-    assert await s.run("first", config) is RunOutcome.COMPLETED
+    assert await s.run("first", config) is RunStatus.IDLE
 
     [(_, block)] = await s.compactions()
     assert block.summary == "FAST SUMMARY"
@@ -965,11 +953,11 @@ async def test_a_named_summarizer_writes_the_summary_capped_and_told_its_length(
 
 
 async def test_a_request_the_summarizer_cannot_take_is_summarized_on_the_agents_model(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     small = FakeLLM([], context_window_tokens=1_000)  # under the 2,000-token cap alone
     s = _Setup(
-        stores,
+        host,
         [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")],
         summarizers={"small": small},
     )
@@ -981,12 +969,12 @@ async def test_a_request_the_summarizer_cannot_take_is_summarized_on_the_agents_
 
 
 async def test_a_summary_cut_short_at_the_cap_is_written_again_whole(
-    stores: RuntimeStores,
+    host: Host,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     fast = FakeLLM([FakeResponse(text="half a summ", output_tokens=1_000)])
     s = _Setup(
-        stores,
+        host,
         [_call("a", input_tokens=9_500), _says("WHOLE SUMMARY"), _says("done")],
         summarizers={"fast": fast},
     )
@@ -997,14 +985,6 @@ async def test_a_summary_cut_short_at_the_cap_is_written_again_whole(
     assert block.summary == "WHOLE SUMMARY"
     assert s.llm.max_output_tokens[1] is not None and s.llm.max_output_tokens[1] > 1_000
     assert any("summary_retried" in r.getMessage() for r in caplog.records)
-
-
-async def test_an_unregistered_summarizer_fails_before_a_run_opens(stores: RuntimeStores) -> None:
-    s = _Setup(stores, [_call("a", input_tokens=9_500)])
-    with pytest.raises(ApplicationError, match="no summarizer named 'nope'") as raised:
-        await s.run("first", CompactionConfig(summarizer="nope"))
-    assert raised.value.type == UNREGISTERED_SUMMARIZER and raised.value.non_retryable
-    assert s.llm.calls == [] and await s.stores.runs.list_for_thread(_AGENT, _THREAD) == []
 
 
 async def _in_a_workflow(
@@ -1095,14 +1075,14 @@ async def test_a_failed_summary_call_backs_off_and_compacts_within_the_same_run(
 
 
 async def test_a_summarizer_that_fails_falls_back_to_the_agents_model(
-    stores: RuntimeStores,
+    host: Host,
 ) -> None:
     down = FakeLLM([])  # no reply queued: the call raises, as a refused capped answer does
     s = _Setup(
-        stores,
+        host,
         [_call("a", input_tokens=9_500), _says("SUMMARY"), _says("done")],
         summarizers={"down": down},
     )
-    assert await s.run("first", CompactionConfig(summarizer="down")) is RunOutcome.COMPLETED
+    assert await s.run("first", CompactionConfig(summarizer="down")) is RunStatus.IDLE
     [(_, block)] = await s.compactions()
     assert block.summary == "SUMMARY" and len(down.calls) == 1

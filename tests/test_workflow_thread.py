@@ -12,7 +12,11 @@ the pure-Temporal runtime end-to-end.
 from __future__ import annotations
 
 from actant.runtime.temporal.activities.context import ActivityContext
-from runtime_fixtures import static_agents
+from typing import Any
+from actant.llm.messages import Message
+from actant.tools import tool
+from actant.tools.base import current_call
+from runtime_fixtures import Host, static_agents
 
 import asyncio
 import logging
@@ -1018,3 +1022,41 @@ async def test_a_message_racing_the_ending_is_not_lost(stores: RuntimeStores) ->
                 if m.role == "user"
             ]
             assert users == ["first", "second"], "both messages reached the thread"
+
+
+async def test_a_model_error_fails_the_run_and_says_why(host: Host) -> None:
+    class Refusing(FakeLLM):
+        async def complete(self, *args: Any, **kwargs: Any) -> Message:
+            raise RuntimeError("the model refused")
+
+    queue = await host.serve(
+        ActivityContext(
+            stores=host.stores, resolve_agent=static_agents({_AGENT: _agent(Refusing([]))})
+        )
+    )
+    run = await host.run(queue, ThreadInput(_AGENT, _THREAD), InboundMessage(content="hi"))
+    assert run.status is RunStatus.FAILED and "refused" in (run.stop_reason or "")
+
+
+async def test_a_tool_sees_the_context_its_thread_was_started_with(host: Host) -> None:
+    seen: list[object] = []
+
+    @tool
+    async def binding() -> str:
+        """Report the context this call was given."""
+        call = current_call()
+        seen.append(call and call.context)
+        return "ok"
+
+    fake = FakeLLM([FakeResponse(tool_calls=[_tool_call("binding")]), FakeResponse(text="done")])
+    queue = await host.serve(
+        ActivityContext(
+            stores=host.stores,
+            resolve_agent=static_agents({_AGENT: _agent(fake, tools=[binding])}),
+        )
+    )
+    context = {"binding": {"key": "inst-3", "init": {"job": "j1"}}}
+    await host.run(
+        queue, ThreadInput(_AGENT, _THREAD, context=context), InboundMessage(content="hi")
+    )
+    assert seen == [context]

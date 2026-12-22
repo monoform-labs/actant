@@ -7,6 +7,7 @@ affect users.
 ## Unreleased
 
 - Breaking: the in-memory stores are gone (`InMemoryRuntimeStores` and its thread, run, message and tool-call stores, `InMemorySandboxStore`, `InMemoryEventPublisher`). Use `SQLAlchemyRuntimeStores` with Postgres. `actant server start` now also runs a local Postgres on port 55436 (`--postgres-port`), and `asyncpg` is a core dependency.
+- Breaking: `LocalThreadRuntime` and `LocalRun` are gone. A local run uses `AgentRuntime` against `actant server start`, the same loop as production.
 
 ## 0.43.3
 

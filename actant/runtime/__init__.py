@@ -14,12 +14,9 @@ if TYPE_CHECKING:
         TemporalRuntimeConfig,
     )
     from actant.runtime.thread import ThreadHandle
-    from actant.runtime.local import LocalRun, LocalThreadRuntime
 from actant.runtime.runtime import AgentRuntime
 
 __all__ = [
-    "LocalRun",
-    "LocalThreadRuntime",
     "AgentRuntime",
     "AgentResolver",
     "ActivityTimeouts",
@@ -38,10 +35,6 @@ def __getattr__(name: str) -> Any:
         from actant.runtime.temporal.activities.context import AgentResolver
 
         return AgentResolver
-    if name in {"LocalRun", "LocalThreadRuntime"}:
-        from actant.runtime import local
-
-        return getattr(local, name)
     if name == "AgentRuntime":
         from actant.runtime.runtime import AgentRuntime
 
