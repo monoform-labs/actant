@@ -165,6 +165,72 @@ async def test_mount_without_service_has_no_entrypoint(
     assert (await sandbox.sync()).returncode == 0 and fake.execs == []
 
 
+async def test_mount_storage_keeps_one_folder_of_a_local_disk_beside_read_only_mounts(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    spec = SandboxSpec(
+        backend="modal", durable="saved", mounts=(Mount(Location("b", "up/o1/"), "up/o1"),)
+    )
+    sandbox = await provider.open(spec, sandbox_id="t1")
+    _, kw = fake.created
+    bucket = {"bucket_endpoint_url": "https://r2.example", "secret": "secret:r2"}
+    assert kw["volumes"] == {
+        f"{MOUNT_PATH}/saved": ("mount", "b", {"key_prefix": "sandboxes/t1/", **bucket}),
+        f"{MOUNT_PATH}/up/o1": (
+            "mount",
+            "b",
+            {"key_prefix": "up/o1/", "read_only": True, **bucket},
+        ),
+    }
+    # The bucket's keys go to the mounts alone, and commands start on the disk.
+    assert kw["secrets"] == [] and kw["env"] is None and kw["workdir"] == MOUNT_PATH
+    await sandbox.exec(["ls"], timeout=5)
+    assert fake.execs[0][1]["workdir"] == MOUNT_PATH
+
+
+@pytest.mark.parametrize(
+    ("spec", "match"),
+    [
+        ({"mounts": ("up",)}, "overlaps"),  # the root is the key's own prefix
+        ({"durable": "saved", "mounts": ("saved/up",)}, "overlaps"),
+        ({"durable": "a/b", "mounts": ("a",)}, "overlaps"),
+        ({"durable": "../x"}, "normalized"),
+        ({"durable": "saved", "storage": "disk_sync"}, "mount storage"),
+    ],
+)
+def test_a_mount_never_lands_in_another(spec: dict[str, Any], match: str) -> None:
+    mounts = tuple(Mount(Location("b", "p/"), path) for path in spec.get("mounts", ()))
+    with pytest.raises(ValueError, match=match):
+        SandboxSpec(backend="modal", **{**spec, "mounts": mounts})
+
+
+async def test_a_cancelled_command_is_killed_in_the_container(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    sandbox = await provider.open(SandboxSpec(backend="modal"), sandbox_id="t1")
+    ordinary, running = fake.sandbox.exec.aio, asyncio.Event()
+
+    async def exec_(*argv: str, **kwargs: Any) -> Any:
+        process = await ordinary(*argv, **kwargs)
+        if argv[0] == "timeout":
+            process.wait = _Aio(asyncio.Event().wait)
+            running.set()
+        return process
+
+    fake.sandbox.exec = _Aio(exec_)
+    call = asyncio.ensure_future(sandbox.exec(["sleep", "99"], timeout=100))
+    await running.wait()
+    call.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await call
+    (_, kwargs), (kill, _) = fake.execs
+    assert kill[:2] == ("sh", "-c") and kill[-1] == kwargs["env"]["ACTANT_COMMAND"]
+
+
 async def test_service_with_disk_sync_restores_then_serves_behind_a_connect_token(
     monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
 ) -> None:
@@ -569,6 +635,7 @@ def test_mounts_are_checked_against_the_plan_and_each_other() -> None:
     def _over(mounts: tuple[str, ...], restores: tuple[str, ...]) -> SandboxSpec:
         others = [Restore(Location("b", f"r{i}/"), p, push=False) for i, p in enumerate(restores)]
         return SandboxSpec(
+            storage=Storage.DISK_SYNC,
             restore=(Restore(Location("b", "sandboxes/t1/"), "", push=True), *others),
             mounts=tuple(Mount(Location("b", f"m{i}/"), p) for i, p in enumerate(mounts)),
         )
