@@ -30,7 +30,7 @@ from actant.runtime.temporal.types import (
     StartRunInput,
     StoreSummaryInput,
 )
-from actant.tools import ToolRegistry, ToolResult
+from actant.tools import Tool, ToolRegistry, ToolResult
 from actant.tools.admission import ToolResolution
 from actant.tools.calls import ToolCallStatus
 from runtime_fixtures import static_agents
@@ -51,7 +51,7 @@ def _call(id: str) -> ToolCall:
 class _Steps:
     """The steps of one run that asks for two tools, in order."""
 
-    def __init__(self, stores: RuntimeStores) -> None:
+    def __init__(self, stores: RuntimeStores, tool: Tool = echo) -> None:
         self.stores = stores
         answer = FakeResponse(tool_calls=[_call("c1"), _call("c2")])
         agent = AgentDefinition(
@@ -59,7 +59,7 @@ class _Steps:
             name=A,
             persona="p",
             llm=FakeLLM([answer, answer]),
-            tools=ToolRegistry([echo]),
+            tools=ToolRegistry([tool]),
         )
         context = ActivityContext(stores=stores, resolve_agent=static_agents({A: agent}))
         self.runs, self.tools = RunActivities(context), ToolActivities(context)
@@ -141,12 +141,12 @@ async def test_an_answer_is_acted_on_once_unless_the_tool_may_run_again(
     """``attempt`` 2: the worker acting on the answer died, perhaps after its effect."""
     acted: list[bool | None] = []
 
-    async def on_resolve(record: object, resolution: ToolResolution) -> ToolResult:
+    async def on_resolve(record: object, resolution: ToolResolution, ctx: object) -> ToolResult:
         acted.append(resolution.approved)
         return ToolResult.ok("sent")
 
-    monkeypatch.setattr(echo, "on_resolve", on_resolve, raising=False)
-    monkeypatch.setattr(echo, "retry_safe", safe, raising=False)
+    monkeypatch.setattr(echo, "on_resolve", on_resolve)
+    monkeypatch.setattr(echo, "retry_safe", safe)
     steps = _Steps(stores)
     await stores.messages.enqueue(A, T, "go")
     await steps.start()
@@ -161,6 +161,20 @@ async def test_an_answer_is_acted_on_once_unless_the_tool_may_run_again(
     assert acted == ([True] if runs else [])
     status = (await stores.tool_calls.get("c1")).status
     assert status is (ToolCallStatus.COMPLETED if runs else ToolCallStatus.FAILED)
+
+
+async def test_an_answer_no_tool_acts_on_survives_a_lost_worker(stores: RuntimeStores) -> None:
+    steps = _Steps(stores, Tool("echo", echo.schema))
+    await stores.messages.enqueue(A, T, "go")
+    await steps.start()
+    await steps.turn()
+    await stores.tool_calls.update_status("c1", ToolCallStatus.WAITING)
+    await stores.tool_calls.answer("c1", ToolResolution(answer="blue").to_dict())
+    env = ActivityEnvironment()
+    env.info = dataclasses.replace(env.info, attempt=2)
+    await env.run(steps.tools.resolve_tool, ResolveToolInput(A, T, R, "c1"))
+    call = await stores.tool_calls.get("c1")
+    assert call.status is ToolCallStatus.COMPLETED and "blue" in str(call.result)
 
 
 async def test_an_answer_that_comes_as_the_wait_expires_stands(

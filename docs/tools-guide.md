@@ -109,12 +109,12 @@ class-based tool when admission needs the full tool-call or turn context.
 
 ## Advanced declarative tools
 
-Implement the underlying protocol directly when a tool needs custom invocation
+Subclass `Tool` when a tool needs custom invocation
 state, full admission context, or specialized resolution behavior:
 
 ```python
 from actant.core import JSONObject
-from actant.tools import BaseDeclarativeTool, BaseToolInvocation, CallContext
+from actant.tools import Tool, BaseToolInvocation, CallContext
 from actant.tools import ToolResult, make_tool_schema
 
 
@@ -126,7 +126,7 @@ class EchoInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.ok({"echo": message})
 
 
-class EchoTool(BaseDeclarativeTool):
+class EchoTool(Tool):
     def __init__(self) -> None:
         super().__init__(
             "echo",
@@ -538,7 +538,7 @@ for an external condition, implement `can_execute`.
 from actant.tools import ToolDecision, ToolWaitRequest
 
 
-class PublishTool(BaseDeclarativeTool):
+class PublishTool(Tool):
     async def can_execute(self, call, invocation, context):
         if content_policy.blocks(call.args):
             return ToolDecision.deny("content policy blocked this action")

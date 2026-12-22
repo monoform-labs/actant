@@ -57,8 +57,9 @@ await runtime.resolve_tool_call(
 ```
 
 Resolution re-enters the existing workflow; it must not call the model directly
-from the HTTP endpoint. Tools may implement `on_resolve` to translate the
-external `ToolResolution` into the `ToolResult` the model receives.
+from the HTTP endpoint. Override `on_resolve(call, resolution, ctx)` to translate the
+external `ToolResolution` into the `ToolResult` the model receives; by default the
+model receives the answer itself.
 
 The first answer stands. A resolve that raised can be made again, and is a no-op once the
 call is terminal. A missing or

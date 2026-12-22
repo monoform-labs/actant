@@ -12,7 +12,7 @@ from actant.tools.admission import (
     ToolWaitRequest,
 )
 from actant.tools.base import (
-    BaseDeclarativeTool,
+    Tool,
     BaseToolInvocation,
     CallContext,
     ToolInvocation,
@@ -29,7 +29,7 @@ class _GetCurrentTimeInvocation(BaseToolInvocation[None, str]):
         return ToolResult.ok(datetime.now(timezone.utc).isoformat())
 
 
-class GetCurrentTimeTool(BaseDeclarativeTool):
+class GetCurrentTimeTool(Tool):
     def __init__(self) -> None:
         super().__init__(
             name="get_current_time",
@@ -109,7 +109,7 @@ async def _fetch_weather(location: str) -> ToolResult:
         return ToolResult.fail(f"weather lookup failed: {exc}")
 
 
-class GetWeatherTool(BaseDeclarativeTool):
+class GetWeatherTool(Tool):
     def __init__(self) -> None:
         super().__init__(
             name="get_weather",
@@ -132,7 +132,7 @@ class GetWeatherTool(BaseDeclarativeTool):
     async def build(self, params: JSONObject, ctx: CallContext) -> ToolInvocation:
         return _GetWeatherInvocation(dict(params))
 
-    async def can_execute(self, call, invocation, context):  # type: ignore[no-untyped-def]
+    async def can_execute(self, call, invocation, context):
         del invocation, context
         location = str(call.args.get("location", "")).strip()
         return ToolDecision.await_human(
@@ -143,7 +143,7 @@ class GetWeatherTool(BaseDeclarativeTool):
             )
         )
 
-    async def on_resolve(self, call, resolution: ToolResolution) -> ToolResult:
+    async def on_resolve(self, call, resolution: ToolResolution, ctx: CallContext) -> ToolResult:
         location = str(call.args.get("location", "")).strip()
         if resolution.approved is not True:
             return ToolResult.fail(f"weather lookup denied for {location}")
@@ -171,7 +171,7 @@ class _FetchUrlInvocation(BaseToolInvocation[dict[str, Any], str]):
             return ToolResult.fail(f"fetch failed: {exc}")
 
 
-class FetchUrlTool(BaseDeclarativeTool):
+class FetchUrlTool(Tool):
     def __init__(self) -> None:
         super().__init__(
             name="fetch_url",
@@ -213,7 +213,7 @@ class _DeferredInvocation(BaseToolInvocation[dict[str, Any], str]):
         return ToolResult.fail("deferred tool was executed without resolution")
 
 
-class RequestApprovalTool(BaseDeclarativeTool):
+class RequestApprovalTool(Tool):
     """Demonstrates the admission/resolve flow with a yes-or-no gate.
 
     The agent calls this to request human approval for a sensitive action.
@@ -252,7 +252,7 @@ class RequestApprovalTool(BaseDeclarativeTool):
         action = str(params.get("action", ""))
         return _DeferredInvocation(dict(params), f"Awaiting approval: {action}")
 
-    async def can_execute(self, call, invocation, context):  # type: ignore[no-untyped-def]
+    async def can_execute(self, call, invocation, context):
         action = str(call.args.get("action", ""))
         return ToolDecision.await_human(
             ToolWaitRequest(
@@ -262,13 +262,13 @@ class RequestApprovalTool(BaseDeclarativeTool):
             )
         )
 
-    async def on_resolve(self, call, resolution: ToolResolution) -> ToolResult:
+    async def on_resolve(self, call, resolution: ToolResolution, ctx: CallContext) -> ToolResult:
         if resolution.approved is True:
             return ToolResult.ok({"approved": True, "action": call.args.get("action")})
         return ToolResult.fail("user denied the action")
 
 
-class AskUserTool(BaseDeclarativeTool):
+class AskUserTool(Tool):
     """Pause and ask the human a multiple-choice question.
 
     The agent provides a question + 2 to 5 plausible options. The UI
@@ -319,10 +319,14 @@ class AskUserTool(BaseDeclarativeTool):
         question = str(params.get("question", ""))
         return _DeferredInvocation(dict(params), f"Awaiting choice: {question}")
 
-    async def can_execute(self, call, invocation, context):  # type: ignore[no-untyped-def]
+    async def can_execute(self, call, invocation, context):
         question = str(call.args.get("question", ""))
-        raw_options = call.args.get("options", [])
-        options = [str(o) for o in raw_options if isinstance(o, str) and o.strip()]
+        given = call.args.get("options")
+        options = (
+            [o for o in given if isinstance(o, str) and o.strip()]
+            if isinstance(given, list)
+            else []
+        )
         if len(options) < 2:
             return ToolDecision.deny(
                 reason="`ask_user` requires at least 2 options for the user to choose from."
@@ -338,14 +342,14 @@ class AskUserTool(BaseDeclarativeTool):
             )
         )
 
-    async def on_resolve(self, call, resolution: ToolResolution) -> ToolResult:
+    async def on_resolve(self, call, resolution: ToolResolution, ctx: CallContext) -> ToolResult:
         answer = resolution.answer.strip()
         if not answer:
             return ToolResult.fail("user did not pick an option")
         return ToolResult.ok(answer)
 
 
-def demo_tools() -> list[BaseDeclarativeTool]:
+def demo_tools() -> list[Tool]:
     return [
         GetCurrentTimeTool(),
         GetWeatherTool(),

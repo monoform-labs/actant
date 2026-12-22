@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from actant.core import JSONObject
 from actant.tools.base import (
-    BaseDeclarativeTool,
+    Tool,
     BaseToolInvocation,
     CallContext,
     ToolInvocation,
@@ -39,7 +39,7 @@ class _FinishInvocation(BaseToolInvocation[JSONObject, JSONObject]):
         )
 
 
-class FinishTool(BaseDeclarativeTool):
+class FinishTool(Tool):
     def __init__(self, description: str = DESCRIPTION) -> None:
         super().__init__(
             "finish",

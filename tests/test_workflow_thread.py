@@ -55,9 +55,8 @@ from actant.tools.admission import (
     TurnContextView,
 )
 from actant.tools.base import (
-    BaseDeclarativeTool,
-    BaseToolInvocation,
     Tool,
+    BaseToolInvocation,
     ToolResult,
     make_tool_schema,
 )
@@ -188,7 +187,7 @@ class _EchoInvocation(BaseToolInvocation[JSONObject, dict[str, object]]):
         return ToolResult.ok({"echoed": self.params})
 
 
-class _EchoTool(BaseDeclarativeTool):
+class _EchoTool(Tool):
     def __init__(self) -> None:
         super().__init__("echo", make_tool_schema("echo", "Echo back"))
 
@@ -201,7 +200,7 @@ class _TerminalInvocation(BaseToolInvocation[JSONObject, dict[str, object]]):
         return ToolResult.ok({"done": True}, terminal=True)
 
 
-class _TerminalTool(BaseDeclarativeTool):
+class _TerminalTool(Tool):
     def __init__(self) -> None:
         super().__init__("finish", make_tool_schema("finish", "Stop the run"))
 
@@ -228,7 +227,7 @@ class _ParallelInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.ok({"completed": True})
 
 
-class _ParallelTool(BaseDeclarativeTool):
+class _ParallelTool(Tool):
     def __init__(self, name: str, started: asyncio.Event, release: asyncio.Event) -> None:
         super().__init__(name, make_tool_schema(name, "Parallel execution probe"))
         self.started = started
@@ -375,7 +374,7 @@ class _ApprovalInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.ok({"never": True})
 
 
-class _ApprovalTool(BaseDeclarativeTool):
+class _ApprovalTool(Tool):
     def __init__(self) -> None:
         super().__init__("needs_approval", make_tool_schema("needs_approval", "Needs approval"))
 

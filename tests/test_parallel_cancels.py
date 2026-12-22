@@ -27,13 +27,15 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
     host: Host, seed: int
 ) -> None:
     moments = random.Random(seed)
-    running, most = 0, 0
+    running, crowded = 0, asyncio.Event()
 
     async def work(n: str) -> str:
-        nonlocal running, most
+        nonlocal running
         running += 1
-        most = max(most, running)
+        if running > CALLS:  # more than one thread's group is running
+            crowded.set()
         try:
+            await crowded.wait()
             await asyncio.sleep(random.uniform(0.0, 0.2))
         finally:
             running -= 1
@@ -75,7 +77,6 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
         await asyncio.wait_for(asyncio.gather(*work_on), 90)
         cancelled = [await _check(host, thread) for thread in threads]
         assert sum(cancelled) > _THREADS // 2  # the moments fell inside runs
-        assert most > CALLS  # groups of different threads overlapped too
     finally:
         await runtime.shutdown()
         await worker

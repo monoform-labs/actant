@@ -20,6 +20,7 @@ from actant.tools import (
 )
 from actant.tools.admission import ToolCallView, ToolDecisionKind, TurnContextView
 from actant.tools.base import CallContext
+from actant.tools.registry import ToolRegistry
 
 
 def _ctx(thread_id: str = "thread-1", **overrides: object) -> CallContext:
@@ -122,11 +123,15 @@ async def test_approval_waits_then_executes_only_when_approved() -> None:
     assert decision.wait_request.prompt == "Check weather for Paris?"
     assert executions == []
 
-    denied = await weather.on_resolve(_call({"city": "Paris"}), ToolResolution(approved=False))
+    denied = await weather.on_resolve(
+        _call({"city": "Paris"}), ToolResolution(approved=False), _ctx()
+    )
     assert denied.error == "Tool call was not approved"
     assert executions == []
 
-    approved = await weather.on_resolve(_call({"city": "Paris"}), ToolResolution(approved=True))
+    approved = await weather.on_resolve(
+        _call({"city": "Paris"}), ToolResolution(approved=True), _ctx()
+    )
     assert approved.output == "sunny in Paris"
     assert executions == ["Paris"]
 
@@ -156,7 +161,9 @@ async def test_custom_admission_and_resolution_callbacks() -> None:
         cast(TurnContextView, object()),
     )
     assert decision.kind is ToolDecisionKind.AWAIT_HUMAN
-    result = await weather.on_resolve(_call({"city": "Paris"}), ToolResolution(answer="celsius"))
+    result = await weather.on_resolve(
+        _call({"city": "Paris"}), ToolResolution(answer="celsius"), _ctx()
+    )
     assert result.output == {"city": "Paris", "units": "celsius"}
 
 
@@ -187,3 +194,12 @@ def test_approval_template_rejects_unknown_or_indirect_fields() -> None:
 
     with pytest.raises(ValueError, match="only direct tool parameters"):
         FunctionTool(candidate, approval="Publish {title.upper}?")
+
+
+def test_a_registry_takes_only_tools() -> None:
+    class Shaped:
+        name = "shaped"
+        schema: dict[str, object] = {}
+
+    with pytest.raises(TypeError, match="Shaped is not a tool"):
+        ToolRegistry([Shaped()])  # type: ignore[list-item]
