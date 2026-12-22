@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -11,8 +12,9 @@ from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime, TurnStart
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.types import CompactionConfig, TemporalRuntimeConfig, ThreadInput
+from actant.runtime.temporal.types import TemporalRuntimeConfig, ThreadInput
 from actant.runtime.types.threads import RunStatus, ThreadLinks
+from actant.settings import CompactionConfig
 from runtime_fixtures import Host, static_agents
 from test_workflow_thread import _AGENT, _THREAD, _agent
 
@@ -51,14 +53,15 @@ async def test_a_message_whose_run_was_refused_is_in_the_transcript(
     async def refuse(turn: TurnStart) -> str | None:
         return "out of credit"
 
+    compaction = CompactionConfig() if compacting else None
+    agent = replace(_agent(FakeLLM([])), context_compaction=compaction)
     queue = await host.serve(
         ActivityContext(
             stores=host.stores,
-            resolve_agent=static_agents({_AGENT: _agent(FakeLLM([]))}),
+            resolve_agent=static_agents({_AGENT: agent}),
             turn_gate=refuse,
         )
     )
-    compaction = CompactionConfig() if compacting else None
-    run = await host.run(queue, ThreadInput(_AGENT, _THREAD, context_compaction=compaction), "hi")
+    run = await host.run(queue, ThreadInput(_AGENT, _THREAD), "hi")
     assert run.status is RunStatus.EXHAUSTED and run.stop_reason == "out of credit"
     assert await _texts(host.stores) == ["hi"]

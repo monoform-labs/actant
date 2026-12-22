@@ -17,6 +17,7 @@ from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal import workflow as workflow_module
+from actant.settings import ActivityTimeouts
 from actant.tools import ToolRegistry
 from runtime_fixtures import static_agents
 
@@ -55,6 +56,9 @@ async def main(address: str, queue: str, schema: str, effects: str, attempt: str
             if attempt == "first"
             else [FakeResponse(text="recovered")]
         ),
+        # Only failure detection is shortened; the workflow, activities and retry
+        # policy are production's.
+        activity_timeouts=ActivityTimeouts(tool_s=10, tool_heartbeat_s=3),
     )
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"a": agent}))

@@ -14,8 +14,9 @@ from temporalio.client import Client
 
 from actant import AgentDefinition, tool
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
-from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
+from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.events.streaming import StreamListener
+from actant.settings import ActivityTimeouts
 from actant.tools import ToolRegistry
 from actant.tools.base import current_call
 from runtime_fixtures import open_schema, static_agents
@@ -80,23 +81,21 @@ async def again(n: str) -> str:
     return await _write("again", n)
 
 
-def config(queue: str) -> TemporalRuntimeConfig:
-    return TemporalRuntimeConfig(
-        task_queue=queue,
-        activity_timeouts=ActivityTimeouts(tool_s=30, tool_heartbeat_s=3, turn_heartbeat_s=3),
-    )
-
-
 async def main() -> None:
     agent = AgentDefinition(
-        id=AGENT, name="a", persona="p", llm=Model(), tools=ToolRegistry([once, again])
+        id=AGENT,
+        name="a",
+        persona="p",
+        llm=Model(),
+        tools=ToolRegistry([once, again]),
+        activity_timeouts=ActivityTimeouts(tool_s=30, tool_heartbeat_s=3, turn_heartbeat_s=3),
     )
     async with open_schema(os.environ["SCHEMA"]) as stores:
         client = await Client.connect(os.environ["TEMPORAL"])
         runtime = AgentRuntime(
             client=client,
             stores=stores,
-            config=config(os.environ["QUEUE"]),
+            config=TemporalRuntimeConfig(task_queue=os.environ["QUEUE"]),
             resolve_agent=static_agents({AGENT: agent}),
         )
         await runtime.run_worker()

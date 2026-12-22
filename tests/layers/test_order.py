@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator, Callable
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
@@ -24,6 +25,7 @@ from actant.runtime.temporal.types import (
     ExecuteStatus,
     FinalizedRun,
     FinalizeRunInput,
+    OpenedThread,
     ResolveToolInput,
     RunTurnInput,
     StartedRun,
@@ -34,6 +36,7 @@ from actant.runtime.temporal.types import (
     TurnResult,
 )
 from actant.runtime.temporal.workflow import WORKFLOWS, AgentThreadWorkflow
+from actant.settings import ActivityTimeouts, AgentSettings
 
 
 class _Steps:
@@ -46,12 +49,14 @@ class _Steps:
         self.turns: list[list[str]] = [[]]
         self.messages = 1
         self.left: list[FinalizeRunInput] = []
+        self.settings = AgentSettings()
+        self.tell_within: timedelta | None = None
         self.release = asyncio.Event()
         self.clean_up_fails = self.handler_fails = False
 
     @activity.defn
-    async def unsettled_runs(self, _: ThreadRef) -> list[FinalizeRunInput]:
-        return self.left
+    async def open_thread(self, _: ThreadRef) -> OpenedThread:
+        return OpenedThread(self.left, self.settings)
 
     @activity.defn
     async def start_run(self, _: StartRunInput) -> StartedRun | None:
@@ -109,6 +114,7 @@ class _Steps:
     async def notify_run_completed(self, _: FinalizeRunInput) -> None:
         if self.handler_fails:
             raise RuntimeError("the app's handler is broken")
+        self.tell_within = activity.info().start_to_close_timeout
         self.log.append("told")
 
     @activity.defn
@@ -205,6 +211,18 @@ async def test_what_an_earlier_workflow_left_is_done_before_a_new_run(
         *("failed", "told", "settled"),
         *("run", "turn", "completed", "told", "settled"),
     ]
+
+
+async def test_an_earlier_run_is_followed_up_with_its_agents_timeouts(
+    steps: _Steps, thread: _Thread
+) -> None:
+    steps.left = [FinalizeRunInput("a", "t", "old", RunOutcome.FAILED, 1)]
+    steps.messages, steps.settings = (
+        0,
+        AgentSettings(activity_timeouts=ActivityTimeouts(tool_s=77)),
+    )
+    await (await thread.start()).result()
+    assert steps.tell_within == timedelta(seconds=77)
 
 
 async def test_a_cancel_that_could_not_be_cleaned_up_is_still_owed(

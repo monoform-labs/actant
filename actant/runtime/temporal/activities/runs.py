@@ -38,13 +38,14 @@ from actant.runtime.temporal.types import (
     ContextSummary,
     FinalizedRun,
     FinalizeRunInput,
+    OpenedThread,
     RunTurnInput,
     StartRunInput,
     StartedRun,
     ToolCallSpec,
     TurnResult,
 )
-from actant.runtime.types.threads import ABANDONED, AgentThread, RunStatus
+from actant.runtime.types.threads import ABANDONED, AgentRun, AgentThread, RunStatus
 from actant.tools.base import MetadataKey, ToolResult
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -117,33 +118,46 @@ class RunActivities:
         runs = self.context.stores.runs
         if not await runs.wanted(payload.agent_id, payload.thread_id, payload.run_id):
             return None
-        max_turns, error = await self._budget(payload)
+        started = await self._plan(payload)
         # Idempotent: a retried start finds the run its first attempt created.
         run = await runs.create_for_queued(
-            payload.agent_id, payload.thread_id, run_id=payload.run_id, max_turns=max_turns
+            payload.agent_id,
+            payload.thread_id,
+            run_id=payload.run_id,
+            max_turns=started.max_turns,
         )
         if run is None:
             return None
         thread = await self.context.stores.threads.get(payload.agent_id, payload.thread_id)
-        return StartedRun(thread.turn_count, run.max_turns, error)
+        return replace(started, turn_count=thread.turn_count, max_turns=run.max_turns)
 
-    async def _budget(self, payload: StartRunInput) -> tuple[int, str | None]:
-        """The run's turns, and why it cannot take any: a thread set up wrong gets a failed
-        run that says so."""
-        asked = max(1, payload.max_turns or 1)
-        if payload.summarizer is not None and payload.summarizer not in self.context.summarizers:
-            return asked, (
-                f"no summarizer named {payload.summarizer!r} is registered: "
-                "CompactionConfig.summarizer names a client the worker registers "
-                "(AgentRuntime(summarizers=...))"
-            )
+    async def _plan(self, payload: StartRunInput) -> StartedRun:
+        """What the agent gives the run, or why it cannot take a turn: a thread set up
+        wrong gets a failed run that says so."""
         try:
-            async with asyncio.timeout(_RESOLVE_S):
-                agent = await self.context.agent(payload.agent_id, payload.thread_id)
+            agent = await self._resolve(payload.agent_id, payload.thread_id)
         except Exception as error:  # noqa: BLE001 -- the app's own code
-            return asked, str(error) or repr(error)
-        own = max(1, agent.max_turns_per_thread)
-        return own if payload.max_turns is None else min(own, asked), None
+            return StartedRun(error=str(error) or repr(error))
+        return StartedRun(
+            max_turns=max(1, agent.max_turns_per_thread),
+            settings=agent.settings,
+            error=self._missing_summarizer(agent),
+        )
+
+    def _missing_summarizer(self, agent: AgentDefinition) -> str | None:
+        """Said before the first turn, not once a run has grown enough to compact."""
+        compaction = agent.context_compaction
+        if compaction is None or compaction.summarizer in {None, *self.context.summarizers}:
+            return None
+        return (
+            f"no summarizer named {compaction.summarizer!r} is registered: "
+            "CompactionConfig.summarizer names a client the worker registers "
+            "(AgentRuntime(summarizers=...))"
+        )
+
+    async def _resolve(self, agent_id: str, thread_id: str) -> AgentDefinition:
+        async with asyncio.timeout(_RESOLVE_S):
+            return await self.context.agent(agent_id, thread_id)
 
     @activity.defn(name=ActivityName.RUN_TURN)
     async def run_turn(self, payload: RunTurnInput) -> TurnResult:
@@ -407,22 +421,18 @@ class RunActivities:
         )
         await self._on_complete(thread, payload)
 
-    @activity.defn(name=ActivityName.UNSETTLED_RUNS)
-    async def unsettled_runs(self, payload: ThreadRef) -> list[FinalizeRunInput]:
-        """What an earlier execution of the thread's workflow left owed. A run it left open
-        failed when that execution ended."""
+    @activity.defn(name=ActivityName.OPEN_THREAD)
+    async def open_thread(self, payload: ThreadRef) -> OpenedThread:
+        """What an earlier execution of the thread's workflow left owed, and the settings to
+        do it with. An agent that cannot be resolved has the defaults: its next run says why."""
         runs = await self.context.stores.runs.unsettled(payload.agent_id, payload.thread_id)
-        return [
-            FinalizeRunInput(
-                agent_id=run.agent_id,
-                thread_id=run.thread_id,
-                run_id=run.id,
-                outcome=_OUTCOME.get(run.status, RunOutcome.FAILED),
-                turn_count=run.turn_count,
-                stop_reason=ABANDONED if run.status is RunStatus.ACTIVE else run.stop_reason,
-            )
-            for run in runs
-        ]
+        unsettled = [_left(run) for run in runs]
+        try:
+            agent = await self._resolve(payload.agent_id, payload.thread_id)
+        except Exception:  # noqa: BLE001 -- the app's own code
+            logger.warning("could not resolve agent %s", payload.agent_id, exc_info=True)
+            return OpenedThread(unsettled)
+        return OpenedThread(unsettled, agent.settings)
 
     @activity.defn(name=ActivityName.SETTLE_RUN)
     async def settle_run(self, run_id: str) -> None:
@@ -434,6 +444,18 @@ class RunActivities:
             reason=payload.stop_reason or payload.outcome,
             message="",
         )
+
+
+def _left(run: AgentRun) -> FinalizeRunInput:
+    """How an earlier execution's run ends. One left open failed when that execution ended."""
+    return FinalizeRunInput(
+        agent_id=run.agent_id,
+        thread_id=run.thread_id,
+        run_id=run.id,
+        outcome=_OUTCOME.get(run.status, RunOutcome.FAILED),
+        turn_count=run.turn_count,
+        stop_reason=ABANDONED if run.status is RunStatus.ACTIVE else run.stop_reason,
+    )
 
 
 def _tool_records(payload: RunTurnInput, answer: Message) -> list[ToolCallRecord]:

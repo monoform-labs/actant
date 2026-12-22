@@ -123,6 +123,12 @@ async def resolve_agent(agent_id: str, thread_id: str) -> AgentDefinition:
     return agents[agent_id]
 ```
 
+How the agent runs is part of its definition, as keyword arguments: `max_turns_per_thread`,
+`interleave_inbox`, `context_compaction`, `activity_timeouts` and
+`external_resolution_timeout_seconds` (`ActivityTimeouts` and `CompactionConfig` are in
+`actant.settings`). The worker reads them as each run opens, and the run keeps them to its
+end. A process that only sends messages neither needs nor sets them.
+
 Use an explicit application setting for `model_id`. Provider model catalogs
 change independently of Actant releases.
 
@@ -293,7 +299,7 @@ using sequential labels in production.
 A send that raises can be made again: pass a `key`, and the thread takes one message
 however often it is sent. Should the sender stop between the two steps, a worker wakes the
 thread after `attend_every_s`. Messages arriving while a run is active stay queued until
-the next run. Set `TemporalRuntimeConfig(interleave_inbox=True)` to hand them to
+the next run. Set `AgentDefinition(interleave_inbox=True)` to hand them to
 the model on the run's next turn instead: they land after that turn's tool
 results, so the model never sees a user message between a tool call and its
 result.
@@ -420,19 +426,24 @@ workflow payloads. An exception it raises fails the turn, and the run finalizes
 ## Context compaction
 
 Actant never truncates or rewrites a thread's context. The one reducer is a
-summarizing compaction, and it is off unless a thread opts in:
+summarizing compaction, and it is off unless the agent opts in:
 
 ```python
-from actant.runtime import AgentRuntime, CompactionConfig, TemporalRuntimeConfig
+from actant import AgentDefinition
+from actant.settings import CompactionConfig
 
 # The limits are the model client's: a gateway that takes fewer images says so.
 llm = OpenAIProvider(
     "gpt-x", client=client, max_images_per_request=50, context_window_tokens=1_000_000
 )
-config = TemporalRuntimeConfig(
-    context_compaction=CompactionConfig(threshold=0.9, keep=["brief", "tool:read_checklist"])
+agent = AgentDefinition(
+    id="assistant",
+    name="Assistant",
+    persona="You are a careful assistant.",
+    llm=llm,
+    tools=tools,
+    context_compaction=CompactionConfig(threshold=0.9, keep=["brief", "tool:read_checklist"]),
 )
-runtime = AgentRuntime(client=client, stores=stores, config=config, resolve_agent=resolve_agent)
 await runtime.thread(agent_id, thread_id).send(brief, tag="brief")
 ```
 
@@ -476,13 +487,18 @@ the worker registers, configured for speed (low reasoning effort), and `summary_
 caps its output, which is most of the call's time:
 
 ```python
+agent = AgentDefinition(
+    id="assistant",
+    name="Assistant",
+    persona="You are a careful assistant.",
+    llm=llm,
+    tools=tools,
+    context_compaction=CompactionConfig(summarizer="fast", summary_tokens=8_000),
+)
 fast = OpenAIProvider("gpt-x", client=client, thinking_level="low")
 runtime = AgentRuntime(
     client=temporal_client,
     stores=stores,
-    config=TemporalRuntimeConfig(
-        context_compaction=CompactionConfig(summarizer="fast", summary_tokens=8_000)
-    ),
     resolve_agent=resolve_agent,
     summarizers={"fast": fast},
 )

@@ -8,19 +8,13 @@ if TYPE_CHECKING:
     from actant.runtime.temporal.activities.context import AgentResolver
     from actant.runtime.completion import RunCompletion, RunCompletionHandler
     from actant.runtime.gate import TurnGate, TurnStart
-    from actant.runtime.temporal.types import (
-        ActivityTimeouts,
-        CompactionConfig,
-        TemporalRuntimeConfig,
-    )
+    from actant.runtime.temporal.types import TemporalRuntimeConfig
     from actant.runtime.thread import ThreadHandle
 from actant.runtime.runtime import AgentRuntime
 
 __all__ = [
     "AgentRuntime",
     "AgentResolver",
-    "ActivityTimeouts",
-    "CompactionConfig",
     "RunCompletion",
     "RunCompletionHandler",
     "TemporalRuntimeConfig",
@@ -47,10 +41,10 @@ def __getattr__(name: str) -> Any:
         from actant.runtime import gate
 
         return getattr(gate, name)
-    if name in {"ActivityTimeouts", "CompactionConfig", "TemporalRuntimeConfig"}:
-        from actant.runtime.temporal import types
+    if name == "TemporalRuntimeConfig":
+        from actant.runtime.temporal.types import TemporalRuntimeConfig
 
-        return getattr(types, name)
+        return TemporalRuntimeConfig
     if name == "ThreadHandle":
         from actant.runtime.thread import ThreadHandle
 

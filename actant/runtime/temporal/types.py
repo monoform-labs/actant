@@ -9,130 +9,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any
 
 from actant.runtime.types.threads import RunOutcome
+from actant.settings import ActivityTimeouts, AgentSettings, CompactionConfig
 
 
 # === Configuration ===
 
 
 @dataclass(frozen=True)
-class ActivityTimeouts:
-    """How long one model turn, one compaction, and one tool call may run, in seconds.
-
-    Each is the activity's ``start_to_close_timeout``: a tool that opens a sandbox
-    needs at least the sandbox's own open budget here. A run completion handler has
-    ``tool_s`` too. A tool call (its admission and what follows a run, too) that stops
-    heartbeating for ``tool_heartbeat_s`` is treated as lost (its worker died), and a
-    model turn or a compaction for ``turn_heartbeat_s``; set each longer than the activity's own beat,
-    every ``actant.infra.temporal.HEARTBEAT_EVERY_S``.
-    """
-
-    turn_s: float = 600.0
-    compact_s: float = 600.0
-    tool_s: float = 600.0
-    tool_heartbeat_s: float = 120.0
-    turn_heartbeat_s: float = 120.0
-
-    def __post_init__(self) -> None:
-        limits = (self.turn_s, self.compact_s, self.tool_s)
-        if min(*limits, self.tool_heartbeat_s, self.turn_heartbeat_s) <= 0:
-            raise ValueError("activity timeouts must be positive")
-
-
-@dataclass(frozen=True)
-class CompactionConfig:
-    """When to compact the model's context, and what survives it verbatim.
-
-    Compaction is one summarizing call on the agent's own model, with no tools,
-    made when the next request would pass ``threshold`` of the context window
-    or carry more images than allowed. It never truncates, rewrites or deletes
-    a stored message. The model then sees the system prompt, the summary, the
-    latest message of each tag in ``keep`` (in transcript order), and the
-    messages from the boundary on. Tool results are tagged ``tool:<name>``;
-    an app tags what it sends (``send_message(..., tag="brief")``)::
-
-        CompactionConfig(threshold=0.9, keep=["brief", "tool:read_checklist"])
-
-    With ``background``, the summary is written ahead of need: once a request
-    passes that fraction of the window (or of the image limit), a summary of
-    everything before the open turn starts beside the turns, which keep
-    running on the full context. It is swapped in at the next turn boundary
-    after it is ready, with every message stored since kept after it. It is
-    written in a workflow of its own, so a run that ends never waits on it. A
-    turn waits on a summary only when it would cross ``threshold`` itself::
-
-        CompactionConfig(threshold=0.9, background=0.5, keep=["tool:checklist"])
-
-    ``summarizer`` names a model client the worker registers
-    (``AgentRuntime(summarizers={"fast": client})``) to write the summary on
-    instead of the agent's own model: a smaller model, configured with little or
-    no reasoning, makes the call faster. A request that client cannot take (past
-    its declared window or image limit) is summarized on the agent's model.
-    ``summary_tokens`` caps the summary's output (the default is 16,000, less
-    when the window's margin is smaller); output tokens are most of the call's
-    time. A summary that runs into the cap was cut short, so it is written again
-    on the agent's own model with the default cap: a summary is never truncated::
-
-        CompactionConfig(summarizer="fast", summary_tokens=4_000)
-
-    ``prompt`` replaces actant's generic summary instruction (``COMPACTION_PROMPT``)
-    for an app that knows what its agents must carry across a compaction; the
-    runtime's ``compaction_instructions`` and the length line ``summary_tokens``
-    adds still follow it. ``None`` keeps the generic one::
-
-        CompactionConfig(prompt="<compaction_request>...</compaction_request>")
-
-    ``images=False`` sends the summary call no images, each as its
-    ``[image id=...]`` label alone: the summary is text, and on a context
-    heavy with pictures they are much of the call's input and time. The image
-    index is then written from what the conversation said about each one::
-
-        CompactionConfig(images=False)
-
-    ``image_limit="drop_oldest"`` stops the image limit from triggering a summary:
-    a request past it is sent with its oldest images replaced by their
-    ``[image id=...]`` label (``recall_image`` shows one again), in chunks of
-    half the limit so the cached prefix stays stable. Only the context window
-    then summarizes, and no text is lost. ``"summarize"`` (the default)
-    summarizes at either limit::
-
-        CompactionConfig(image_limit="drop_oldest")
-
-    The limits are the model client's: its ``context_window_tokens`` and
-    ``max_images_per_request`` (``OpenAIProvider`` takes both); a limit the
-    client does not declare is not checked. Unrelated to
-    ``history_size_threshold``, which rotates Temporal's event history.
-    """
-
-    threshold: float = 0.9
-    keep: list[str] = field(default_factory=list)
-    background: float | None = None
-    summarizer: str | None = None
-    summary_tokens: int | None = None
-    prompt: str | None = None
-    images: bool = True
-    image_limit: Literal["summarize", "drop_oldest"] = "summarize"
-
-    def __post_init__(self) -> None:
-        if self.background is not None and not 0 < self.background < self.threshold:
-            raise ValueError("background must be above 0 and below threshold")
-        if self.summary_tokens is not None and self.summary_tokens < 256:
-            raise ValueError("summary_tokens must be at least 256")
-        if self.prompt is not None and not self.prompt.strip():
-            raise ValueError("prompt must not be empty; None keeps the generic one")
-
-
-@dataclass(frozen=True)
 class TemporalRuntimeConfig:
-    """Connection and lifecycle configuration for Actant's Temporal runtime."""
+    """Connection and lifecycle configuration for Actant's Temporal runtime. How an agent
+    runs is its own (``AgentDefinition``)."""
 
     address: str = "localhost:7233"
     namespace: str = "default"
     task_queue: str = "actant-runtime"
     workflow_id_prefix: str = "actant-thread"
-    max_turns_per_run: int | None = None
     # Allow active activities to finish before worker shutdown requests cancellation.
     graceful_shutdown_timeout_seconds: float = 0.0
     # Activities (model turns, tool calls) one worker runs at once. None keeps
@@ -142,20 +36,6 @@ class TemporalRuntimeConfig:
     # Replay walks every event so very long histories slow workflow tasks
     # down. 5_000 is a starting point; tune via load test.
     history_size_threshold: int = 5_000
-    # How long a workflow may remain durably suspended for an external
-    # tool resolution. The workflow consumes no worker compute while waiting.
-    external_resolution_timeout_seconds: int = 7 * 24 * 60 * 60  # 7 days
-    # Hand a message sent to a running thread to the model on the run's next
-    # turn rather than at the next run. Copied into ``ThreadInput`` when a
-    # thread starts, so it applies to executions started after it changes.
-    interleave_inbox: bool = False
-    # Summarize the model's context near its real limits. ``None`` (the
-    # default) never compacts. Copied into ``ThreadInput`` like
-    # ``interleave_inbox``.
-    context_compaction: CompactionConfig | None = None
-    # How long a model turn, a compaction and a tool call may each run. Copied
-    # into ``ThreadInput`` like ``interleave_inbox``.
-    activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
     # How often a worker looks for its queue's threads that are owed something and have no
     # workflow (a message never woke them, or their workflow was ended from outside), and
     # how long it has to have been owed.
@@ -189,7 +69,7 @@ class ActivityName(StrEnum):
     FINALIZE_TOOL_GROUP = "finalize_tool_group"
     FINALIZE_RUN = "finalize_run"
     NOTIFY_RUN_COMPLETED = "notify_run_completed"
-    UNSETTLED_RUNS = "unsettled_runs"
+    OPEN_THREAD = "open_thread"
     SETTLE_RUN = "settle_run"
     APPLY_THREAD_CANCELLATION = "apply_thread_cancellation"
 
@@ -243,21 +123,7 @@ class ExecuteStatus(StrEnum):
 class ThreadInput:
     agent_id: str
     thread_id: str
-    max_turns_per_run: int | None = None
-    external_resolution_timeout_seconds: int = 7 * 24 * 60 * 60
     history_size_threshold: int = 5_000
-    # Thread-level workflow state that must survive continue-as-new. The
-    # per-agent-run turn budget intentionally does not carry forward.
-    turn_count_total: int = 0
-    # Deliver messages that arrive mid-run on the run's next turn, after the
-    # previous turn's tool results, instead of holding them for the next run.
-    interleave_inbox: bool = False
-    # Model-context compaction for this thread; ``None`` never compacts. Last
-    # and defaulted for the same reason as ``interleave_inbox``.
-    context_compaction: CompactionConfig | None = None
-    # Last and defaulted likewise: a history recorded before it existed decodes
-    # to the defaults, which are the timeouts it ran with.
-    activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
     #: JSON its starter gives each of this run's tool calls (``CallContext.context``): what a
     #: tool would otherwise query its starter's workflow for, which a busy workflow refuses
     #: once its query buffer is full. Kept across ``continue_as_new``.
@@ -272,16 +138,15 @@ class StartRunInput:
     agent_id: str
     thread_id: str
     run_id: str
-    max_turns: int | None
-    #: ``CompactionConfig.summarizer``, checked before the run opens: a name the worker
-    #: never registered fails the thread once, rather than every run that compacts.
-    summarizer: str | None = None
 
 
 @dataclass(frozen=True)
 class StartedRun:
-    turn_count: int
-    max_turns: int
+    """A run and what its agent gives it, or the ``error`` that lets it take no turn."""
+
+    turn_count: int = 0
+    max_turns: int = 1
+    settings: AgentSettings = field(default_factory=AgentSettings)
     error: str | None = None
 
 
@@ -293,6 +158,14 @@ class FinalizeRunInput:
     outcome: RunOutcome
     turn_count: int
     stop_reason: str | None = None
+
+
+@dataclass(frozen=True)
+class OpenedThread:
+    """What earlier executions of a thread's workflow left owed, and its agent's settings."""
+
+    unsettled: list[FinalizeRunInput] = field(default_factory=list)
+    settings: AgentSettings = field(default_factory=AgentSettings)
 
 
 @dataclass(frozen=True)
@@ -309,9 +182,9 @@ class RunTurnInput:
     turn_id: str
     turn_index: int
     # Take the thread's queued messages before the model call: a run's first turn, and
-    # every turn of a thread with ``interleave_inbox``.
+    # every turn of an agent with ``interleave_inbox``.
     take_queued: bool = False
-    # The thread's compaction limits; ``None`` never measures the request.
+    # The run's compaction limits; ``None`` never measures the request.
     context_compaction: CompactionConfig | None = None
     # Set when the workflow calls this turn again after compacting for it:
     # the turn gate already admitted it, and it must not ask to compact twice.

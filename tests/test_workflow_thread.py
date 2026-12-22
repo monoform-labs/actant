@@ -157,7 +157,7 @@ async def test_inbound_runs_one_turn_and_persists_assistant_message(stores: Runt
         await s.stores.messages.enqueue(_AGENT, _THREAD, "hello")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -254,7 +254,7 @@ async def test_tool_turn_allow_completes_and_continues(stores: RuntimeStores) ->
         await s.stores.messages.enqueue(_AGENT, _THREAD, "run echo")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -292,7 +292,7 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities(stores: Runtim
         await s.stores.messages.enqueue(_AGENT, _THREAD, "run echo")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -344,7 +344,7 @@ async def test_terminal_tool_completes_without_followup_llm_turn(stores: Runtime
         await s.stores.messages.enqueue(_AGENT, _THREAD, "finish")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -405,17 +405,13 @@ async def test_wait_tool_timeout_is_a_durable_workflow_timer(stores: RuntimeStor
         ),
         tools=[_ApprovalTool()],
     )
+    agent = replace(agent, external_resolution_timeout_seconds=0)
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
         await s.stores.messages.enqueue(_AGENT, _THREAD, "wait")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(
-                _AGENT,
-                _THREAD,
-                max_turns_per_run=5,
-                external_resolution_timeout_seconds=0,
-            ),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -440,13 +436,15 @@ async def test_wait_tool_timeout_is_a_durable_workflow_timer(stores: RuntimeStor
 
 async def test_final_tools_are_applied_on_the_last_run_turn(stores: RuntimeStores) -> None:
     fake = FakeLLM([FakeResponse(tool_calls=[_tool_call("echo")]) for _ in range(2)])
-    agent = replace(_agent(fake, tools=[_EchoTool()]), final_tools=("echo",))
+    agent = replace(
+        _agent(fake, tools=[_EchoTool()]), final_tools=("echo",), max_turns_per_thread=2
+    )
 
     async def body(s: _RunSetup, client) -> None:
         await s.stores.messages.enqueue(_AGENT, _THREAD, "work")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=2),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -469,7 +467,7 @@ async def test_a_turn_logs_where_its_time_before_the_call_went(
         await s.stores.messages.enqueue(_AGENT, _THREAD, "work")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=1),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -493,7 +491,7 @@ async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run(
 ) -> None:
     """Force tool calls every turn until the run hits its budget.
 
-    With ``max_turns_per_run=2`` and the agent always producing a tool
+    With ``max_turns_per_thread=2`` and the agent always producing a tool
     call, the agent run hits ``turns_left == 0`` and finalizes
     EXHAUSTED. The next user message should start a brand new run
     with a fresh budget (different ``run_id`` on stored runs).
@@ -509,13 +507,13 @@ async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run(
             FakeResponse(text="extra"),
         ]
     )
-    agent = _agent(fake, tools=[_EchoTool()])
+    agent = replace(_agent(fake, tools=[_EchoTool()]), max_turns_per_thread=2)
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
         await s.stores.messages.enqueue(_AGENT, _THREAD, "loop forever please")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=2),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -535,7 +533,7 @@ async def test_exhaustion_finalizes_run_then_next_message_starts_fresh_run(
         await s.stores.messages.enqueue(_AGENT, _THREAD, "continue")
         await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=3),
+            ThreadInput(_AGENT, _THREAD),
             id=handle.id,
             task_queue=s.task_queue,
             start_signal="wake",
@@ -581,7 +579,7 @@ async def test_hooks_fire_inside_activities(stores: RuntimeStores) -> None:
         await s.stores.messages.enqueue(_AGENT, _THREAD, "hi")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -623,7 +621,7 @@ async def test_a_completion_handler_that_messages_its_own_thread_runs_once_per_r
         await s.stores.messages.enqueue(_AGENT, _THREAD, "hi")
         await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=workflow_id,
             task_queue=s.task_queue,
             start_signal="wake",
@@ -654,7 +652,7 @@ async def test_run_completion_handler_receives_persisted_boundary(stores: Runtim
         await s.stores.messages.enqueue(_AGENT, _THREAD, "hi")
         handle_workflow = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",
@@ -690,7 +688,7 @@ async def _gated_run(
         await s.stores.messages.enqueue(_AGENT, _THREAD, "hi")
         handle_workflow = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
+            ThreadInput(_AGENT, _THREAD),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="wake",

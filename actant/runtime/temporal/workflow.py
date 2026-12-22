@@ -65,7 +65,6 @@ from actant.runtime.temporal.types import (
     AdmitInput,
     AdmitOutcome,
     CompactContextInput,
-    CompactionConfig,
     CompactionTrigger,
     ContextSummary,
     ExecuteInput,
@@ -81,6 +80,7 @@ from actant.runtime.temporal.types import (
     ToolCallSpec,
     TurnResult,
 )
+from actant.settings import AgentSettings, CompactionConfig
 
 #: Short store writes run as local activities. ``admit_tool`` does not: it runs application
 #: code for up to ``_ADMIT_TIMEOUT``, which would hold the workflow task.
@@ -122,6 +122,8 @@ class AgentThreadWorkflow:
         self._turns: asyncio.Task[RunOutcome] | None = None
         self._cancelled_run_id: str | None = None
         self._turn_count_total = 0
+        # The agent's, from the worker: read as the execution starts and as each run opens.
+        self._settings = AgentSettings()
         self._current_run_id: str | None = None
         self._answered: set[str] = set()
         # Populated by ``run()`` so ``get_state`` can echo the workflow's
@@ -168,8 +170,7 @@ class AgentThreadWorkflow:
     async def run(self, payload: ThreadInput) -> None:
         self._agent_id = payload.agent_id
         self._thread_id = payload.thread_id
-        self._turn_count_total = payload.turn_count_total
-        await self._settle_earlier_runs(payload)
+        await self._settle_earlier_runs()
         # Nothing left to do ends the execution. The conversation is not over: history lives
         # in the stores, and the next message starts this workflow again with the same id.
         while self._woken:
@@ -177,16 +178,18 @@ class AgentThreadWorkflow:
             while await self._run_next_agent_run(payload):
                 self._rotate_history_if_needed(payload)
             if not self._woken and self._summary_ready is not None:
-                await self._store_ready_summary(payload)
+                await self._store_ready_summary()
 
-    async def _settle_earlier_runs(self, payload: ThreadInput) -> None:
+    async def _settle_earlier_runs(self) -> None:
         """Do what is owed for the runs of an execution that was ended from outside."""
-        for left in await workflow.execute_local_activity_method(
-            RunActivities.unsettled_runs,
-            ThreadRef(payload.agent_id, payload.thread_id),
+        opened = await workflow.execute_local_activity_method(
+            RunActivities.open_thread,
+            ThreadRef(self._agent_id, self._thread_id),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
-        ):
-            await self._finalize_run(payload, left)
+        )
+        self._settings = opened.settings
+        for left in opened.unsettled:
+            await self._finalize_run(left)
 
     async def _run_next_agent_run(self, payload: ThreadInput) -> bool:
         """Open, execute, and finalize one agent run. False when no message is queued for it."""
@@ -201,8 +204,6 @@ class AgentThreadWorkflow:
                 agent_id=payload.agent_id,
                 thread_id=payload.thread_id,
                 run_id=run_id,
-                max_turns=payload.max_turns_per_run,
-                summarizer=(payload.context_compaction or CompactionConfig()).summarizer,
             ),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
@@ -211,18 +212,20 @@ class AgentThreadWorkflow:
             return False
         self._last_run_id = run_id
         self._turn_count_total = started.turn_count
-        payload = replace(payload, max_turns_per_run=started.max_turns)
+        self._settings = started.settings
         self._stop_reason = started.error
         outcome = RunOutcome.FAILED
         if started.error is None:
-            outcome = await self._run_until_cancelled(payload, run_id)
-        await self._finalize_run(payload, self._ending(run_id, outcome, self._stop_reason))
+            outcome = await self._run_until_cancelled(payload, run_id, started.max_turns)
+        await self._finalize_run(self._ending(run_id, outcome, self._stop_reason))
         self._current_run_id = None
         return True
 
-    async def _run_until_cancelled(self, payload: ThreadInput, run_id: str) -> RunOutcome:
+    async def _run_until_cancelled(
+        self, payload: ThreadInput, run_id: str, max_turns: int
+    ) -> RunOutcome:
         """The run's turns, in a task the ``cancel`` signal stops."""
-        self._turns = asyncio.create_task(self._run_agent(payload, run_id))
+        self._turns = asyncio.create_task(self._run_agent(payload, run_id, max_turns))
         if self._cancelled_run_id == run_id:
             self._turns.cancel()
         try:
@@ -232,7 +235,7 @@ class AgentThreadWorkflow:
                 return RunOutcome.CANCELLED
             # The workflow itself was cancelled, from outside the runtime.
             cancelled = self._ending(run_id, RunOutcome.CANCELLED, None)
-            await asyncio.shield(self._finalize_run(payload, cancelled))
+            await asyncio.shield(self._finalize_run(cancelled))
             raise
         finally:
             self._turns = None
@@ -249,7 +252,7 @@ class AgentThreadWorkflow:
             stop_reason=stop_reason,
         )
 
-    async def _finalize_run(self, payload: ThreadInput, finalized: FinalizeRunInput) -> None:
+    async def _finalize_run(self, finalized: FinalizeRunInput) -> None:
         """Close the run's row, do what its end calls for, then mark it settled. What fails
         stays owed: a later execution does it again, and the next message is not held up.
         """
@@ -258,8 +261,8 @@ class AgentThreadWorkflow:
             finalized,
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
-        timeout = timedelta(seconds=payload.activity_timeouts.tool_s)
-        heartbeat = timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s)
+        timeout = timedelta(seconds=self._settings.activity_timeouts.tool_s)
+        heartbeat = timedelta(seconds=self._settings.activity_timeouts.tool_heartbeat_s)
         try:
             if ended.outcome is RunOutcome.CANCELLED:
                 await workflow.execute_activity_method(
@@ -291,25 +294,24 @@ class AgentThreadWorkflow:
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
 
-    async def _run_agent(self, payload: ThreadInput, run_id: str) -> RunOutcome:
+    async def _run_agent(self, payload: ThreadInput, run_id: str, max_turns: int) -> RunOutcome:
         """Turn after turn, until one asks for no tools or the budget is spent."""
-        assert payload.max_turns_per_run is not None
-        for number in range(payload.max_turns_per_run):
+        for number in range(max_turns):
             asked = RunTurnInput(
                 agent_id=payload.agent_id,
                 thread_id=payload.thread_id,
                 run_id=run_id,
                 turn_id=workflow.uuid4().hex,
                 turn_index=self._turn_count_total + 1,
-                take_queued=number == 0 or payload.interleave_inbox,
-                context_compaction=payload.context_compaction,
+                take_queued=number == 0 or self._settings.interleave_inbox,
+                context_compaction=self._settings.context_compaction,
                 summary=self._ready_summary(),
             )
             try:
-                turn = await self._run_turn(payload, asked)
+                turn = await self._run_turn(asked)
                 self._turn_count_total += 1
                 if turn.summarize is not None:
-                    await self._start_summary(_compaction(asked, turn.summarize), payload)
+                    await self._start_summary(_compaction(asked, turn.summarize))
                 finished = bool(turn.tool_calls) and await self._run_tool_group(payload, turn)
             except ActivityError as error:
                 # Ends this run only: the next message starts another.
@@ -323,32 +325,32 @@ class AgentThreadWorkflow:
                 return RunOutcome.COMPLETED
         return RunOutcome.EXHAUSTED
 
-    async def _run_turn(self, payload: ThreadInput, asked: RunTurnInput) -> TurnResult:
+    async def _run_turn(self, asked: RunTurnInput) -> TurnResult:
         """One turn. A request that would cross a context limit is not sent: the context is
         compacted and the turn asked again, its messages still queued meanwhile."""
-        turn = await self._ask(payload, asked)
+        turn = await self._ask(asked)
         if turn.compaction is not None:
             # A summary already being written is waited for, not written a second time.
             summary = await self._take_summary()
             if summary is not None:
-                turn = await self._ask(payload, replace(asked, summary=summary, admitted=True))
+                turn = await self._ask(replace(asked, summary=summary, admitted=True))
         if turn.compaction is None:
             return turn
         await workflow.execute_activity_method(
             CompactionActivities.compact_context,
             _compaction(asked, turn.compaction),
-            start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.compact_s),
-            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.turn_heartbeat_s),
+            start_to_close_timeout=timedelta(seconds=self._settings.activity_timeouts.compact_s),
+            heartbeat_timeout=timedelta(seconds=self._settings.activity_timeouts.turn_heartbeat_s),
             retry_policy=_COMPACT_RETRY,
         )
-        return await self._ask(payload, replace(asked, compacted=True, summary=None))
+        return await self._ask(replace(asked, compacted=True, summary=None))
 
-    async def _ask(self, payload: ThreadInput, asked: RunTurnInput) -> TurnResult:
+    async def _ask(self, asked: RunTurnInput) -> TurnResult:
         return await workflow.execute_activity_method(
             RunActivities.run_turn,
             asked,
-            start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.turn_s),
-            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.turn_heartbeat_s),
+            start_to_close_timeout=timedelta(seconds=self._settings.activity_timeouts.turn_s),
+            heartbeat_timeout=timedelta(seconds=self._settings.activity_timeouts.turn_heartbeat_s),
             retry_policy=_LOST_TURN_RETRY,
         )
 
@@ -387,7 +389,7 @@ class AgentThreadWorkflow:
                 tool_call_id=call.id,
             ),
             start_to_close_timeout=_ADMIT_TIMEOUT,
-            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s),
+            heartbeat_timeout=timedelta(seconds=self._settings.activity_timeouts.tool_heartbeat_s),
             retry_policy=_LOST_TOOL_RETRY,
         )
 
@@ -401,8 +403,8 @@ class AgentThreadWorkflow:
                 tool_call_id=call.id,
                 context=payload.context,
             ),
-            start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
-            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s),
+            start_to_close_timeout=timedelta(seconds=self._settings.activity_timeouts.tool_s),
+            heartbeat_timeout=timedelta(seconds=self._settings.activity_timeouts.tool_heartbeat_s),
             retry_policy=_LOST_TOOL_RETRY,
         )
 
@@ -411,7 +413,7 @@ class AgentThreadWorkflow:
         with suppress(asyncio.TimeoutError):  # the step finds no answer, and says so
             await workflow.wait_condition(
                 lambda: call.id in self._answered,
-                timeout=timedelta(seconds=payload.external_resolution_timeout_seconds),
+                timeout=timedelta(seconds=self._settings.external_resolution_timeout_seconds),
                 timeout_summary=f"resolve-tool-{call.id}",
             )
         return await workflow.execute_activity_method(
@@ -422,17 +424,17 @@ class AgentThreadWorkflow:
                 run_id=call.run_id,
                 tool_call_id=call.id,
             ),
-            start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
-            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s),
+            start_to_close_timeout=timedelta(seconds=self._settings.activity_timeouts.tool_s),
+            heartbeat_timeout=timedelta(seconds=self._settings.activity_timeouts.tool_heartbeat_s),
             retry_policy=_LOST_TOOL_RETRY,
         )
 
-    async def _start_summary(self, compact: CompactContextInput, payload: ThreadInput) -> None:
+    async def _start_summary(self, compact: CompactContextInput) -> None:
         """Start the background summary's workflow, unless one is in flight or ready. One
         an earlier execution of this thread started is found by its id."""
         if self._summary_job is not None or self._summary_ready is not None:
             return
-        job = SummaryJob(compact, payload.activity_timeouts)
+        job = SummaryJob(compact, self._settings.activity_timeouts)
         try:
             starting = workflow.start_child_workflow(
                 ContextSummaryWorkflow.run,
@@ -444,11 +446,11 @@ class AgentThreadWorkflow:
         except WorkflowAlreadyStartedError:
             pass  # an earlier execution's, still being written: it lands on its own
 
-    async def _store_ready_summary(self, payload: ThreadInput) -> None:
+    async def _store_ready_summary(self) -> None:
         """Store a summary that arrived after this execution's last turn."""
         summary, self._summary_ready = self._summary_ready, None
         assert summary is not None
-        config = payload.context_compaction or CompactionConfig()
+        config = self._settings.context_compaction or CompactionConfig()
         await _store(
             StoreSummaryInput(self._agent_id, self._thread_id, self._last_run_id, summary, config)
         )
@@ -475,7 +477,7 @@ class AgentThreadWorkflow:
         return self._ready_summary()
 
     def _rotate_history_if_needed(self, payload: ThreadInput) -> None:
-        """Rotate Temporal's event history between agent runs, preserving thread state.
+        """Rotate Temporal's event history between agent runs.
 
         Not model-context compaction: the model's request is built from the
         stores, so rotating never changes what the model sees.
@@ -484,7 +486,7 @@ class AgentThreadWorkflow:
             return
         if self._summary_ready is not None:
             return  # soft: rotate after the summary sent to this execution is stored
-        workflow.continue_as_new(replace(payload, turn_count_total=self._turn_count_total))
+        workflow.continue_as_new(payload)
 
 
 async def _all(handles: Sequence[Awaitable[_T]]) -> list[_T]:

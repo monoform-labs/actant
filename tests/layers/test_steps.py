@@ -67,7 +67,7 @@ class _Steps:
         self.runs, self.tools = RunActivities(context), ToolActivities(context)
 
     async def start(self) -> object:
-        return await self.runs.start_run(StartRunInput(A, T, R, 5))
+        return await self.runs.start_run(StartRunInput(A, T, R))
 
     async def turn(self) -> object:
         return await self.runs.run_turn(RunTurnInput(A, T, R, "n", 1, take_queued=True))
@@ -237,7 +237,7 @@ async def test_an_agent_that_cannot_be_resolved_is_a_run_that_says_so(
     monkeypatch.setattr(runs, "_RESOLVE_S", 0.05)
     await stores.messages.enqueue(A, T, "go")
     steps = RunActivities(ActivityContext(stores=stores, resolve_agent=resolve))
-    started = await steps.start_run(StartRunInput(A, T, R, 5))
+    started = await steps.start_run(StartRunInput(A, T, R))
     assert started is not None and started.error
     assert how == "hangs" or started.error == "broken definition"
     assert (await stores.runs.get(R)).status is RunStatus.ACTIVE
