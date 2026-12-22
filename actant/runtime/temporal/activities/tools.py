@@ -54,7 +54,7 @@ class ToolActivities:
         """Classify one tool as allowed, blocked, or waiting."""
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
         if record.status in TERMINAL:
-            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY)
         try:
             decision, prompt = await self._decide(record)
         except Exception as exc:  # noqa: BLE001 -- the tool's own code
@@ -67,8 +67,8 @@ class ToolActivities:
         if not await self.context.stores.tool_calls.update_status(
             record.id, ToolCallStatus.RUNNING
         ):
-            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
-        return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.EXECUTE.value)
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY)
+        return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.EXECUTE)
 
     async def _decide(self, record: ToolCallRecord) -> tuple[ToolDecision, str]:
         """What the tool says of this call, and how to describe it to a person."""
@@ -99,9 +99,7 @@ class ToolActivities:
         ):
             events = await self._events(record)
             await events.on_tool_result(record.id, result, record.turn_id)
-        return AdmitOutcome(
-            tool_call_id=record.id, decision=AdmitDecision.DENY.value, reason=reason
-        )
+        return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY, reason=reason)
 
     async def _wait(
         self, record: ToolCallRecord, decision: ToolDecision, prompt: str
@@ -110,12 +108,12 @@ class ToolActivities:
         if not await self.context.stores.tool_calls.update_status(
             record.id, ToolCallStatus.WAITING, prompt=prompt, wait_request=request
         ):
-            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY)
         events = await self._events(record)
         await events.on_tool_waiting(record.id, prompt, record.turn_id, wait_request=request)
         return AdmitOutcome(
             tool_call_id=record.id,
-            decision=AdmitDecision.AWAIT_HUMAN.value,
+            decision=AdmitDecision.AWAIT_HUMAN,
             reason=decision.reason,
             wait_request=request,
         )
@@ -250,7 +248,7 @@ class ToolActivities:
         if record.status in TERMINAL:
             return _outcome_from_record(record)
         if record.status is not ToolCallStatus.WAITING:
-            reason = f"Tool call is {record.status.value}, not waiting"
+            reason = f"Tool call is {record.status}, not waiting"
             return await self._save_result(record, ToolResult.fail(reason))
 
         if record.resolution is None:
@@ -344,7 +342,7 @@ def _result_from_record(record: ToolCallRecord) -> ToolResult:
 def _outcome(tool_call_id: str, result: ToolResult) -> ExecuteOutcome:
     return ExecuteOutcome(
         tool_call_id=tool_call_id,
-        status=(ExecuteStatus.COMPLETED if result.is_success() else ExecuteStatus.FAILED).value,
+        status=ExecuteStatus.COMPLETED if result.is_success() else ExecuteStatus.FAILED,
         terminal=bool(result.metadata.get(MetadataKey.TERMINAL)),
     )
 

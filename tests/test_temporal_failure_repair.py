@@ -19,7 +19,7 @@ from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import ActivityContext, TemporalRuntimeActivities
 from actant.runtime.temporal.types import AdmitInput, AdmitOutcome, ExecuteInput, ExecuteOutcome
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.types.threads import RunStatus, ThreadStatus
+from actant.runtime.types.threads import RunOutcome, RunStatus, ThreadStatus
 from actant.tools import ToolRegistry
 from actant.tools.calls import ToolCallStatus
 from runtime_fixtures import static_agents
@@ -171,7 +171,7 @@ async def test_late_tool_completion_preserves_repaired_result(stores: RuntimeSto
                 agent_id="a",
                 thread_id="t",
                 run_id="r",
-                outcome="failed",
+                outcome=RunOutcome.FAILED,
                 turn_count=1,
                 stop_reason="heartbeat timeout",
             )

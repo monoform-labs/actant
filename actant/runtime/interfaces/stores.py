@@ -93,9 +93,9 @@ class RunStore(Protocol):
         answer: Message,
         tool_calls: Sequence[ToolCallRecord],
         *,
-        reminder: str | None = None,
+        reminder: Message | None = None,
     ) -> StoredTurn | None:
-        """Store a turn whole: the answer, its tool calls, the turn counts, and the user
+        """Store a turn whole: the answer, its tool calls, the turn counts, and the
         message ``reminder`` after them. ``None``, storing nothing, when the turn is stored
         already; ``RunClosedError`` when the run has ended."""
         ...
@@ -160,6 +160,10 @@ class MessageStore(Protocol):
     ) -> MessageRecord:
         """``turn_id``: the turn this message was stored by (its inbound messages, a
         reminder), so a turn attempted again finds what it already stored."""
+        ...
+
+    async def tagged(self, run_id: str, tag: str) -> bool:
+        """Whether the run stored a message with this tag."""
         ...
 
     async def append_compaction(

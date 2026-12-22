@@ -3,6 +3,7 @@ driven through the real Temporal workflow against Postgres."""
 
 from __future__ import annotations
 
+from actant.runtime.types.threads import RunOutcome
 from actant.runtime.types.threads import ThreadLinks
 from actant.runtime.temporal.activities.context import ActivityContext
 from runtime_fixtures import static_agents
@@ -280,7 +281,7 @@ async def test_a_task_agent_that_stops_talking_is_reminded_then_exhausted(
     async def body(s: _Setup) -> None:
         handle = await s.start("go")
         completion = await s.finished()
-        assert completion.outcome == "exhausted"
+        assert completion.outcome is RunOutcome.EXHAUSTED
         assert completion.stop_reason == "stopped without finishing"
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         roles = [m.role for m in messages]

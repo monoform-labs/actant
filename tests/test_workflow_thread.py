@@ -11,6 +11,7 @@ the pure-Temporal runtime end-to-end.
 
 from __future__ import annotations
 
+from actant.runtime.types.threads import RunOutcome, ThreadStatus
 from actant.runtime.temporal.activities.context import ActivityContext
 from typing import Any
 from actant.llm.messages import Message
@@ -351,7 +352,7 @@ async def test_terminal_tool_completes_without_followup_llm_turn(stores: Runtime
 
         await asyncio.wait_for(handle.result(), timeout=10.0)
         thread = await s.stores.threads.get(_AGENT, _THREAD)
-        assert thread.status.value == "idle"
+        assert thread.status is ThreadStatus.IDLE
 
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         roles = [m.role for m in messages]
@@ -725,7 +726,7 @@ async def test_turn_gate_refusal_ends_run_before_any_model_call(
     assert [(t.agent_id, t.thread_id, t.run_id, t.turn_index) for t in seen] == [
         (_AGENT, _THREAD, completion.run_id, 1)
     ]
-    assert completion.outcome == "exhausted"
+    assert completion.outcome is RunOutcome.EXHAUSTED
     assert completion.stop_reason == "credit balance exhausted"
     run = await s.stores.runs.get(completion.run_id)
     assert run.status == RunStatus.EXHAUSTED
@@ -778,7 +779,7 @@ async def test_turn_gate_exception_fails_the_run(stores: RuntimeStores) -> None:
     completion, _, s = await _gated_run(stores, fake, gate)
 
     assert fake.calls == []
-    assert completion.outcome == "failed"
+    assert completion.outcome is RunOutcome.FAILED
     assert (await s.stores.runs.get(completion.run_id)).status == RunStatus.FAILED
 
 

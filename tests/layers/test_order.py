@@ -13,13 +13,16 @@ from temporalio.client import Client, WorkflowFailureError, WorkflowHandle
 from temporalio.exceptions import ApplicationError
 from temporalio.worker import Worker
 
+from actant.runtime.types.threads import RunOutcome
 from actant.infra.temporal import WORKFLOW_RUNNER
 from actant.runtime.temporal.types import (
+    AdmitDecision,
     AdmitInput,
     AdmitOutcome,
     ApplyThreadCancellationInput,
     ExecuteInput,
     ExecuteOutcome,
+    ExecuteStatus,
     FinalizedRun,
     FinalizeRunInput,
     ResolveToolInput,
@@ -66,7 +69,9 @@ class _Steps:
 
     @activity.defn
     async def admit_tool(self, call: AdmitInput) -> AdmitOutcome:
-        decision = {"deny": "deny", "ask": "await_human"}.get(call.tool_call_id, "execute")
+        decision = {"deny": AdmitDecision.DENY, "ask": AdmitDecision.AWAIT_HUMAN}.get(
+            call.tool_call_id, AdmitDecision.EXECUTE
+        )
         return AdmitOutcome(call.tool_call_id, decision)
 
     @activity.defn
@@ -78,12 +83,12 @@ class _Steps:
                     activity.heartbeat()
                     await asyncio.sleep(0.05)
         self.log.append(f"end {call.tool_call_id}")
-        return ExecuteOutcome(call.tool_call_id, "completed")
+        return ExecuteOutcome(call.tool_call_id, ExecuteStatus.COMPLETED)
 
     @activity.defn
     async def resolve_tool(self, call: ResolveToolInput) -> ExecuteOutcome:
         self.log.append(f"answered {call.tool_call_id}")
-        return ExecuteOutcome(call.tool_call_id, "completed")
+        return ExecuteOutcome(call.tool_call_id, ExecuteStatus.COMPLETED)
 
     @activity.defn
     async def finalize_tool_group(self, group_id: str) -> None:
@@ -188,7 +193,7 @@ async def test_a_question_to_a_person_holds_up_none_of_its_siblings(
 async def test_what_an_earlier_workflow_left_is_done_before_a_new_run(
     steps: _Steps, thread: _Thread
 ) -> None:
-    steps.left = [FinalizeRunInput("a", "t", "old", "failed", 1)]
+    steps.left = [FinalizeRunInput("a", "t", "old", RunOutcome.FAILED, 1)]
     await (await thread.start()).result()
     assert steps.log == [
         *("failed", "told", "settled"),
@@ -199,7 +204,7 @@ async def test_what_an_earlier_workflow_left_is_done_before_a_new_run(
 async def test_a_cancel_that_could_not_be_cleaned_up_is_still_owed(
     steps: _Steps, thread: _Thread
 ) -> None:
-    steps.left = [FinalizeRunInput("a", "t", "old", "cancelled", 1)]
+    steps.left = [FinalizeRunInput("a", "t", "old", RunOutcome.CANCELLED, 1)]
     steps.messages, steps.clean_up_fails = 0, True
     await (await thread.start()).result()
     assert "settled" not in steps.log

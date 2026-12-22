@@ -7,6 +7,7 @@ from collections.abc import AsyncIterator
 from uuid import uuid4
 
 
+from actant.runtime.types.threads import RunOutcome
 from actant import tool
 from actant.agents import AgentDefinition
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
@@ -100,7 +101,7 @@ async def test_a_run_whose_workflow_was_ended_is_closed_and_its_parent_told(host
         assert (await host.stores.tool_calls.get("c")).status is ToolCallStatus.FAILED
         roles = [m.role for m in await host.stores.messages.list_for_thread("a", "t")]
         assert roles == ["user", "assistant", "tool"]
-        assert [(t.run_id, t.outcome) for t in app.told] == [(run.id, "failed")]
+        assert [(t.run_id, t.outcome) for t in app.told] == [(run.id, RunOutcome.FAILED)]
 
 
 async def test_a_parent_is_told_though_the_workflow_ended_while_telling_it(host: Host) -> None:
@@ -113,7 +114,7 @@ async def test_a_parent_is_told_though_the_workflow_ended_while_telling_it(host:
                 await asyncio.sleep(0.05)
         await app.terminate()
         await app.settled()
-        assert [t.outcome for t in app.told] == ["completed", "completed"]
+        assert [t.outcome for t in app.told] == [RunOutcome.COMPLETED] * 2
         assert app.told[0].run_id == app.told[1].run_id
 
 

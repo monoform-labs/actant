@@ -16,17 +16,17 @@ from actant.runtime.stores.postgres.models import (
     ActantThreadModel,
     ActantToolCallModel,
 )
-from actant.runtime.types.session import MessagePart, PartKind, WaitStatus
-from actant.runtime.types.threads import AgentRun, AgentThread, RunStatus, ThreadStatus
+from actant.runtime.types.session import MessagePart, PartKind
+from actant.runtime.types.threads import AgentRun, AgentThread
 from actant.infra.sandbox.access import SandboxAccess
-from actant.tools.calls import ToolCallRecord, ToolCallStatus
+from actant.tools.calls import ToolCallRecord
 
 
 def thread_from_row(row: ActantThreadModel) -> AgentThread:
     return AgentThread(
         id=row.thread_id,
         agent_id=row.agent_id,
-        status=ThreadStatus(row.status),
+        status=row.status,
         turn_count=row.turn_count,
         active_run_id=row.active_run_id,
         task_queue=row.task_queue,
@@ -57,7 +57,7 @@ def run_from_row(row: ActantRunModel) -> AgentRun:
         id=row.run_id,
         agent_id=row.agent_id,
         thread_id=row.thread_id,
-        status=RunStatus(row.status),
+        status=row.status,
         turn_count=row.turn_count,
         max_turns=row.max_turns,
         stop_reason=row.stop_reason,
@@ -111,7 +111,7 @@ def message_part_row(
     return ActantMessagePartModel(
         message_id=message_id,
         part_index=part_index,
-        kind=part.kind.value,
+        kind=part.kind,
         content=part.content,
         content_blocks=part.content_blocks,
         signature=part.signature,
@@ -120,13 +120,13 @@ def message_part_row(
         tool_name=part.tool_name,
         args=part.args,
         result=part.result,
-        wait_status=part.wait_status.value if part.wait_status is not None else None,
+        wait_status=part.wait_status,
     )
 
 
 def message_part_from_row(row: ActantMessagePartModel) -> MessagePart:
     return MessagePart(
-        kind=PartKind(row.kind),
+        kind=row.kind,
         content=row.content,
         content_blocks=row.content_blocks,
         signature=row.signature,
@@ -135,7 +135,7 @@ def message_part_from_row(row: ActantMessagePartModel) -> MessagePart:
         tool_name=row.tool_name,
         args=cast(JSONObject, row.args) if row.args is not None else None,
         result=row.result,
-        wait_status=WaitStatus(row.wait_status) if row.wait_status is not None else None,
+        wait_status=row.wait_status,
     )
 
 
@@ -146,7 +146,7 @@ def tool_result_part_row(
     return ActantMessagePartModel(
         message_id=message_id,
         part_index=0,
-        kind=PartKind.TOOL_RESULT.value,
+        kind=PartKind.TOOL_RESULT,
         content_blocks=tool_result_blocks(result),
         result=result if isinstance(result, dict) else {"value": result},
         tool_call_id=tool_call_id,
@@ -165,7 +165,7 @@ def tool_call_from_row(row: ActantToolCallModel) -> ToolCallRecord:
         turn_index=row.turn_index,
         name=row.name,
         args=cast(JSONObject, row.args),
-        status=ToolCallStatus(row.status),
+        status=row.status,
         prompt=row.prompt,
         wait_request=cast(JSONObject | None, row.wait_request),
         resolution=cast(JSONObject | None, row.resolution),
@@ -184,7 +184,7 @@ def tool_call_row(call: ToolCallRecord) -> ActantToolCallModel:
         turn_index=call.turn_index,
         name=call.name,
         args=call.args,
-        status=call.status.value,
+        status=call.status,
         prompt=call.prompt,
         wait_request=call.wait_request,
         resolution=call.resolution,

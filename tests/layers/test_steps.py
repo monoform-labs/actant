@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable
 import pytest
 from temporalio.testing import ActivityEnvironment
 
+from actant.runtime.types.threads import RunOutcome
 from actant import tool
 from actant.agents import AgentDefinition
 from actant.llm.messages import ToolCall, ToolCallFunction
@@ -78,7 +79,7 @@ class _Steps:
         return await self.tools.finalize_tool_group(group)
 
     async def finish(self) -> object:
-        return await self.runs.finalize_run(FinalizeRunInput(A, T, R, "completed", 1))
+        return await self.runs.finalize_run(FinalizeRunInput(A, T, R, RunOutcome.COMPLETED, 1))
 
     @property
     def all(self) -> list[Callable[[], Awaitable[object]]]:

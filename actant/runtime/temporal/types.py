@@ -11,6 +11,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any, Literal
 
+from actant.runtime.types.threads import RunOutcome
+
 
 # === Configuration ===
 
@@ -211,13 +213,6 @@ class SignalName(StrEnum):
 # === Outcomes ===
 
 
-class RunOutcome(StrEnum):
-    COMPLETED = "completed"
-    EXHAUSTED = "exhausted"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
 class AdmitDecision(StrEnum):
     """Output of ``admit_tool``: who produces this call's result.
 
@@ -297,14 +292,14 @@ class FinalizeRunInput:
     agent_id: str
     thread_id: str
     run_id: str
-    outcome: str  # RunOutcome value
+    outcome: RunOutcome
     turn_count: int
     stop_reason: str | None = None
 
 
 @dataclass(frozen=True)
 class FinalizedRun:
-    outcome: str  # RunOutcome value, as the run's row has it: a cancel may have come first
+    outcome: RunOutcome  # as the run's row has it: a cancel may have come first
     notify: bool  # a completion handler is still to be told, by ``notify_run_completed``
 
 
@@ -318,9 +313,6 @@ class RunTurnInput:
     # Take the thread's queued messages before the model call: a run's first turn, and
     # every turn of a thread with ``interleave_inbox``.
     take_queued: bool = False
-    # How many text-only turns this run has already answered with a
-    # reminder. Only meaningful for ``completion="terminal"`` agents.
-    text_only_turns: int = 0
     # The thread's compaction limits; ``None`` never measures the request.
     context_compaction: CompactionConfig | None = None
     # Set when the workflow calls this turn again after compacting for it:
@@ -424,11 +416,10 @@ class TurnResult:
     turn_id: str
     turn_index: int
     tool_calls: list[ToolCallSpec] = field(default_factory=list)
-    # ``reminded``: a ``completion="terminal"`` agent answered without tool
-    # calls, the activity appended the reminder, and the run continues.
-    # ``stop_reason``: the run ends as exhausted -- that agent answered without
-    # tool calls twice, or the worker's turn gate refused the turn.
-    reminded: bool = False
+    # The run goes on though the turn asked for no tools.
+    goes_on: bool = False
+    # Why the run ends as exhausted: a task agent stopped without finishing, or the
+    # worker's turn gate refused the turn.
     stop_reason: str | None = None
     # The request this turn would send crosses a compaction limit. Nothing
     # was sent: the workflow compacts, then runs the turn again.
@@ -453,7 +444,7 @@ class AdmitOutcome:
     exception text in ``reason``."""
 
     tool_call_id: str
-    decision: str  # AdmitDecision value
+    decision: AdmitDecision
     reason: str | None = None
     # Set when ``decision == WAIT``; the prompt the external resolver
     # should display / use. Surfaces to ``on_tool_waiting`` hook.
@@ -478,7 +469,7 @@ class ExecuteOutcome:
     error captured in ``result``."""
 
     tool_call_id: str
-    status: str  # ExecuteStatus value
+    status: ExecuteStatus
     terminal: bool = False
 
 

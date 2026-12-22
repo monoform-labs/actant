@@ -9,7 +9,8 @@ from __future__ import annotations
 import math
 import re
 from datetime import UTC, datetime
-from typing import Any, cast
+from enum import StrEnum
+from typing import Any, TypeVar, cast
 
 from sqlalchemy import (
     BigInteger,
@@ -33,12 +34,16 @@ from sqlalchemy.types import TypeDecorator
 from actant.infra.blocks import BLOCKS, Block
 from actant.core import JSONValue
 from actant.infra.sandbox.postgres import SANDBOX_METADATA
+from actant.runtime.types.session import PartKind, WaitStatus
+from actant.runtime.types.threads import RunStatus, ThreadStatus
+from actant.tools.calls import ToolCallStatus
 
 
 class ActantRuntimeBase(DeclarativeBase):
     pass
 
 
+_Name = TypeVar("_Name", bound=StrEnum)
 MESSAGE_POSITION = Sequence("actant_message_position")
 _UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
 
@@ -65,6 +70,23 @@ class StoredText(TypeDecorator[str]):
 
     def process_bind_param(self, value: str | None, dialect: Dialect) -> str | None:
         return cast(str | None, storable(value))
+
+
+class StoredEnum(TypeDecorator[_Name]):
+    """A name from ``enum``, checked on every write and read."""
+
+    impl = Text
+    cache_ok = True
+
+    def __init__(self, enum: type[_Name]) -> None:
+        super().__init__()
+        self.enum = enum
+
+    def process_bind_param(self, value: _Name | None, dialect: Dialect) -> str | None:
+        return None if value is None else str(self.enum(value))
+
+    def process_result_value(self, value: str | None, dialect: Dialect) -> _Name | None:
+        return None if value is None else self.enum(value)
 
 
 class StoredJSONB(TypeDecorator[Any]):
@@ -104,7 +126,7 @@ class ActantThreadModel(ActantRuntimeBase):
 
     agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
     thread_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    status: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[ThreadStatus] = mapped_column(StoredEnum(ThreadStatus), nullable=False)
     turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     active_run_id: Mapped[str | None] = mapped_column(Text)
     task_queue: Mapped[str | None] = mapped_column(Text)
@@ -133,7 +155,7 @@ class ActantRunModel(ActantRuntimeBase):
     run_id: Mapped[str] = mapped_column(Text, primary_key=True)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
     thread_id: Mapped[str] = mapped_column(Text, nullable=False)
-    status: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[RunStatus] = mapped_column(StoredEnum(RunStatus), nullable=False)
     turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     max_turns: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("25"))
     stop_reason: Mapped[str | None] = mapped_column(StoredText)
@@ -157,7 +179,7 @@ class ActantRunModel(ActantRuntimeBase):
             "agent_id",
             "thread_id",
             unique=True,
-            postgresql_where=status == "active",
+            postgresql_where=status == RunStatus.ACTIVE,
         ),
     )
 
@@ -217,7 +239,7 @@ class ActantMessagePartModel(ActantRuntimeBase):
         primary_key=True,
     )
     part_index: Mapped[int] = mapped_column(Integer, primary_key=True)
-    kind: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[PartKind] = mapped_column(StoredEnum(PartKind), nullable=False)
     content: Mapped[str | None] = mapped_column(StoredText)
     content_blocks: Mapped[list[Block] | None] = mapped_column(BlocksJSONB)
     signature: Mapped[str | None] = mapped_column(StoredText)
@@ -226,7 +248,7 @@ class ActantMessagePartModel(ActantRuntimeBase):
     tool_name: Mapped[str | None] = mapped_column(Text)
     args: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
     result: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
-    wait_status: Mapped[str | None] = mapped_column(Text)
+    wait_status: Mapped[WaitStatus | None] = mapped_column(StoredEnum(WaitStatus))
 
     __table_args__ = (Index("ix_actant_message_parts_tool_call_id", "tool_call_id"),)
 
@@ -245,7 +267,7 @@ class ActantToolCallModel(ActantRuntimeBase):
     args: Mapped[dict[str, object]] = mapped_column(
         StoredJSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
-    status: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[ToolCallStatus] = mapped_column(StoredEnum(ToolCallStatus), nullable=False)
     prompt: Mapped[str | None] = mapped_column(StoredText)
     wait_request: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
     # The person's answer to a waiting call, stored before its workflow is told of it.

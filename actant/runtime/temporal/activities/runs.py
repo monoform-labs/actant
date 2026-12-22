@@ -10,6 +10,7 @@ from typing import cast
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
+from actant.runtime.types.threads import RunOutcome
 from actant.agents import AgentDefinition
 from actant.infra.blocks import Block, CompactionBlock
 from actant.infra.assets import AssetContext
@@ -46,7 +47,6 @@ from actant.runtime.temporal.types import (
     ContextSummary,
     FinalizedRun,
     FinalizeRunInput,
-    RunOutcome,
     RunTurnInput,
     StartRunInput,
     StartedRun,
@@ -66,6 +66,7 @@ FINISH_REMINDER = (
     "</finish_required>"
 )
 STOPPED_WITHOUT_FINISHING = "stopped without finishing"
+_REMINDER = "finish_reminder"
 
 logger = logging.getLogger(__name__)
 
@@ -314,10 +315,12 @@ class RunActivities:
     ) -> TurnResult:
         """Store the answer with its tool calls, then announce them."""
         records = _tool_records(payload, answer)
-        # A task agent does not end by silence. Once: remind it, persisted so the
-        # transcript (and any replay) shows the nudge. Twice: the run ends.
-        silent = not records and agent.completion == "terminal"
-        reminder = FINISH_REMINDER if silent and payload.text_only_turns == 0 else None
+        # A task agent does not end by silence. The run reminds it once, in the transcript.
+        reminder = None
+        if _is_silent(agent, records) and not await self.context.stores.messages.tagged(
+            payload.run_id, _REMINDER
+        ):
+            reminder = Message(role="user", content=FINISH_REMINDER, tag=_REMINDER)
         turn = await self.context.stores.runs.save_turn(
             payload.run_id, payload.turn_id, answer, records, reminder=reminder
         )
@@ -330,8 +333,8 @@ class RunActivities:
         for record in turn.tool_calls:
             await events.on_tool_call(record.id, record.name, record.args)
         if reminder is not None:
-            await events.on_user_message(reminder)
-        return _turn_result(payload, agent, turn.tool_calls, ahead)
+            await events.on_user_message(FINISH_REMINDER)
+        return _turn_result(payload, agent, turn.tool_calls, reminder is not None, ahead)
 
     async def _stored_turn(self, payload: RunTurnInput) -> TurnResult | None:
         """The result of a turn an earlier attempt stored before its worker was lost."""
@@ -352,7 +355,7 @@ class RunActivities:
             payload.turn_index,
             len(records),
         )
-        return _turn_result(payload, agent, records, None)
+        return _turn_result(payload, agent, records, stored[-1].tag == _REMINDER, None)
 
     @activity.defn(name=ActivityName.COMPACT_CONTEXT)
     async def compact_context(self, payload: CompactContextInput) -> CompactionOutcome:
@@ -646,17 +649,17 @@ class RunActivities:
         """End the run. With no completion handler to tell, observers are notified here."""
         run = await self.context.stores.runs.finish(
             payload.run_id,
-            _RUN_STATUS[RunOutcome(payload.outcome)],
+            _RUN_STATUS[payload.outcome],
             stop_reason=payload.stop_reason,
         )
-        outcome = RunOutcome(payload.outcome) if run is None else _OUTCOME[run.status]
+        outcome = payload.outcome if run is None else _OUTCOME[run.status]
         if self.context.run_completion_handler is not None:
-            return FinalizedRun(outcome.value, notify=True)
+            return FinalizedRun(outcome, notify=True)
         thread = await self.context.stores.threads.get_or_create(
             payload.agent_id, payload.thread_id
         )
-        await self._on_complete(thread, replace(payload, outcome=outcome.value))
-        return FinalizedRun(outcome.value, notify=False)
+        await self._on_complete(thread, replace(payload, outcome=outcome))
+        return FinalizedRun(outcome, notify=False)
 
     @activity.defn(name=ActivityName.NOTIFY_RUN_COMPLETED)
     async def notify_run_completed(self, payload: FinalizeRunInput) -> None:
@@ -704,7 +707,7 @@ class RunActivities:
                 agent_id=run.agent_id,
                 thread_id=run.thread_id,
                 run_id=run.id,
-                outcome=_OUTCOME.get(run.status, RunOutcome.FAILED).value,
+                outcome=_OUTCOME.get(run.status, RunOutcome.FAILED),
                 turn_count=run.turn_count,
                 stop_reason=ABANDONED if run.status is RunStatus.ACTIVE else run.stop_reason,
             )
@@ -717,7 +720,7 @@ class RunActivities:
 
     async def _on_complete(self, thread: AgentThread, payload: FinalizeRunInput) -> None:
         await self.context.events(thread, run_id=payload.run_id).on_complete(
-            success=payload.outcome == RunOutcome.COMPLETED.value,
+            success=payload.outcome is RunOutcome.COMPLETED,
             reason=payload.stop_reason or payload.outcome,
             message="",
         )
@@ -832,14 +835,20 @@ def _tool_record(payload: RunTurnInput, group_id: str, call: LLMToolCall) -> Too
     return record
 
 
+def _is_silent(agent: AgentDefinition, records: list[ToolCallRecord]) -> bool:
+    """A task agent answered without a tool call: it neither worked nor finished."""
+    return agent.completion == "terminal" and not records
+
+
 def _turn_result(
     payload: RunTurnInput,
     agent: AgentDefinition,
     records: list[ToolCallRecord],
+    reminded: bool,
     ahead: CompactionTrigger | None,
 ) -> TurnResult:
-    """What the workflow does after a stored turn."""
-    silent = not records and agent.completion == "terminal"
+    """What the workflow does after a stored turn. ``reminded``: by this turn."""
+    stopped = _is_silent(agent, records) and not reminded
     return TurnResult(
         turn_id=payload.turn_id,
         turn_index=payload.turn_index,
@@ -854,8 +863,8 @@ def _turn_result(
             )
             for record in records
         ],
-        reminded=silent and payload.text_only_turns == 0,
-        stop_reason=STOPPED_WITHOUT_FINISHING if silent and payload.text_only_turns else None,
+        goes_on=reminded,
+        stop_reason=STOPPED_WITHOUT_FINISHING if stopped else None,
         summarize=ahead,
     )
 

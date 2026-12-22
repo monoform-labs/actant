@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from actant.tools.calls import ToolCallStatus
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -75,7 +76,7 @@ async def list_threads(request: Request) -> list[dict[str, Any]]:
             {
                 "id": t.id,
                 "agent_id": t.agent_id,
-                "status": t.status.value if hasattr(t.status, "value") else str(t.status),
+                "status": t.status,
                 "turn_count": t.turn_count,
                 "message_count": len(messages),
                 "preview": preview,
@@ -117,7 +118,7 @@ async def get_waiting_tool_calls(thread_id: str, request: Request) -> list[dict[
             "wait_request": r.wait_request,
         }
         for r in records
-        if r.status.value == "waiting"
+        if r.status is ToolCallStatus.WAITING
     ]
 
 

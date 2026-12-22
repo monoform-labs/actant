@@ -18,6 +18,7 @@ affect users.
 - Breaking: `SubagentSpawner.spawn` receives `parent_run_id`, for `send_message` and `spawn`: a run that has ended starts no child (`RunClosedError`). Parent, sandbox and task queue are passed to `ThreadStore.get_or_create` as `ThreadLinks`.
 - Breaking: hyphens in an agent id are escaped in workflow ids, so two threads can no longer share one.
 - A tool call id the provider has used before is renamed, where storing the turn failed. Tool arguments that cannot be read are answered with an error the model sees, where they became empty. Text and JSON that Postgres cannot hold (NUL, lone surrogates, NaN) are stored readable, where the write failed.
+- `RunCompletion.outcome` is a `RunOutcome`, now defined in `actant.runtime.types.threads`; status columns load as their enums.
 - A tool outside the agent's allowlist, or outside a turn's `final_tools`, is refused though the model calls it.
 - A context summary no longer hides a message stored beside it.
 - A tool result that could not be stored is retried and reported as interrupted, where it read as a tool that failed. A message whose run was refused or failed before its first turn joins the transcript.

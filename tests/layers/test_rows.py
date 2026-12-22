@@ -186,11 +186,14 @@ async def test_nothing_is_added_to_a_run_that_ended(
 async def test_a_turn_saved_by_several_attempts_is_stored_once(stores: RuntimeStores) -> None:
     await opened(stores)
     answer = Message(role="assistant", content="hi")
+    reminder = Message(role="user", content="finish", tag="reminder")
+    assert not await stores.messages.tagged("r", "reminder")
     saved = await asyncio.gather(
-        *(stores.runs.save_turn("r", "n", answer, [], reminder="finish") for _ in range(4))
+        *(stores.runs.save_turn("r", "n", answer, [], reminder=reminder) for _ in range(4))
     )
     assert saved.count(None) == 3
     roles = [m.role for m in await stores.messages.list_for_thread(A, T)]
+    assert await stores.messages.tagged("r", "reminder")
     assert roles == ["assistant", "user"] and (await stores.runs.get("r")).turn_count == 1
 
 

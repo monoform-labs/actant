@@ -13,6 +13,7 @@ from temporalio.client import Client
 from temporalio.testing import WorkflowEnvironment
 
 from examples.demo.server.app.events import EventBroker
+from actant.runtime.types.threads import RunOutcome
 from actant import AgentDefinition, tool
 from actant.infra.blocks import Base64Source, InlineImageBlock
 from actant.core import JSONObject
@@ -217,7 +218,7 @@ async def test_unknown_agent_finishes_failed_and_notifies_without_running_model(
             [run] = await stores.runs.list_for_thread("missing", "t")
             assert run.status is RunStatus.FAILED
             assert run.stop_reason and "Unknown agent" in run.stop_reason
-            assert len(completions) == 1 and completions[0].outcome == "failed"
+            assert len(completions) == 1 and completions[0].outcome is RunOutcome.FAILED
         finally:
             await stop(polling)
 
