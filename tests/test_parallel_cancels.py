@@ -68,6 +68,7 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
 
     async def one(thread: str, moment: float) -> None:
         await runtime.send_message(AGENT, thread, "go")
+        await overlap.wait()  # Start the random delays during work, after worker startup.
         await asyncio.sleep(moment)
         await runtime.cancel_thread(AGENT, thread)
         workflow_id = await runtime.send_message(AGENT, thread, "go on")
