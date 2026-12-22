@@ -36,7 +36,6 @@ from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.types import (
-    InboundMessage,
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
@@ -187,13 +186,13 @@ async def test_cancel_writes_placeholder_for_waiting_tool_calls(stores: RuntimeS
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "trigger park")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="trigger park")],
+            start_signal="wake",
         )
 
         async def is_waiting() -> bool:
@@ -266,13 +265,13 @@ async def test_thread_status_is_cancelled_after_workflow_cancel(stores: RuntimeS
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "trigger park")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="trigger park")],
+            start_signal="wake",
         )
 
         async def is_waiting() -> bool:
@@ -313,13 +312,13 @@ async def test_thread_status_returns_to_idle_after_normal_completion(
     agent = _agent(FakeLLM([FakeResponse(text="done")]))
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "ping")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="ping")],
+            start_signal="wake",
         )
 
         async def thread_idle() -> bool:

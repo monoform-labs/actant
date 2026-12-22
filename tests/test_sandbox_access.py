@@ -342,6 +342,7 @@ async def test_a_thread_started_with_access_keeps_it_over_the_definitions(
 ) -> None:
     runs = RunActivities(ActivityContext(stores=stores, resolve_agent=static_agents({})))
     chair = SandboxAccess("author-chair", writable=["objects/chair"])
+    await stores.messages.enqueue("author", "chair", "brief")
     await runs.start_run(StartRunInput("author", "chair", "r1", None, sandbox_access=chair))
     # A later start (a restart, a replay) without it keeps what was recorded.
     await runs.start_run(StartRunInput("author", "chair", "r2", None))

@@ -27,7 +27,6 @@ from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.threads import ThreadActivities
 from actant.runtime.temporal.types import (
     ApplyThreadCancellationInput,
-    InboundMessage,
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
@@ -88,13 +87,13 @@ class _Setup:
     async def start(  # type: ignore[no-untyped-def]
         self, message: str, max_turns: int = 6, sandbox_id: str | None = None
     ):
+        await self.stores.messages.enqueue(_AGENT, _THREAD, message)
         return await cast("object", self.client).start_workflow(  # type: ignore[attr-defined]
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=max_turns, sandbox_id=sandbox_id),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=self.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content=message)],
+            start_signal="wake",
         )
 
     async def finished(self) -> RunCompletion:

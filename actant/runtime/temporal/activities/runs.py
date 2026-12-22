@@ -12,7 +12,7 @@ from temporalio import activity
 from temporalio.exceptions import ApplicationError
 
 from actant.agents import AgentDefinition
-from actant.infra.blocks import BLOCKS, Block, CompactionBlock
+from actant.infra.blocks import Block, CompactionBlock
 from actant.infra.assets import AssetContext
 from actant.llm.assets import prepare_messages
 from actant.core import JSONObject, new_id
@@ -99,8 +99,9 @@ class RunActivities:
         self.context = context
 
     @activity.defn(name=ActivityName.START_RUN)
-    async def start_run(self, payload: StartRunInput) -> StartedRun:
-        """Create the run projection, and say how many turns this thread has had.
+    async def start_run(self, payload: StartRunInput) -> StartedRun | None:
+        """Create the run projection, and say how many turns this thread has had. ``None``,
+        creating nothing, when no message is queued for it.
 
         The count is returned because the workflow cannot keep it any more. A
         thread now ends when its work is done and restarts on the next
@@ -118,6 +119,8 @@ class RunActivities:
                 type=UNREGISTERED_SUMMARIZER,
                 non_retryable=True,
             )
+        if not await self.context.stores.messages.queued(payload.agent_id, payload.thread_id):
+            return None
         resolution_error = None
         try:
             agent = await self.context.agent(payload.agent_id, payload.thread_id)
@@ -159,8 +162,8 @@ class RunActivities:
         Attempted again only when its worker was lost (the workflow's
         ``_LOST_TURN_RETRY``): every failure in here is final, so a model error is
         never retried by Temporal. A later attempt picks up from what an earlier one
-        stored: an answer already stored is not asked for again, and no inbound
-        message is stored twice.
+        stored: an answer already stored is not asked for again, and a message
+        already taken keeps its place.
         """
         async with heartbeating():
             try:
@@ -173,7 +176,7 @@ class RunActivities:
                 )
                 if any(m.role == "assistant" for m in stored):
                     return await self._stored_turn(payload, stored)
-                return await self._run_turn(payload, stored)
+                return await self._run_turn(payload)
             except ApplicationError as error:
                 if error.non_retryable:
                     raise
@@ -183,8 +186,7 @@ class RunActivities:
                     str(error), type=type(error).__name__, non_retryable=True
                 ) from error
 
-    async def _run_turn(self, payload: RunTurnInput, stored: list[Message]) -> TurnResult:
-        """The turn, after any inbound messages an earlier attempt ``stored``."""
+    async def _run_turn(self, payload: RunTurnInput) -> TurnResult:
         phases = _Phases()
         agent = await self.context.agent(payload.agent_id, payload.thread_id)
         phases.end("resolve")
@@ -214,18 +216,13 @@ class RunActivities:
         # A compacting thread measures before storing new messages, so that when
         # it compacts they land after the compaction row.
         measuring = compaction is not None and not payload.compacted
-        inbound = [
-            Message(
-                role="user",
-                content=list(BLOCKS.validate_python(msg.content))
-                if isinstance(msg.content, list)
-                else msg.content,
-                tag=msg.tag,
-            )
-            for msg in payload.new_messages
-        ][sum(1 for m in stored if m.role == "user") :]
+        inbound = (
+            await self.context.stores.messages.queued(payload.agent_id, payload.thread_id)
+            if payload.take_queued
+            else []
+        )
         if not measuring:
-            await self._append_inbound(payload, inbound, events)
+            await self._take(payload, inbound, events)
             phases.end("inbound")
 
         # A turn run again after compaction was already admitted.
@@ -296,7 +293,7 @@ class RunActivities:
                     ahead=True,
                     dropping=dropping,
                 )
-            await self._append_inbound(payload, inbound, events)
+            await self._take(payload, inbound, events)
             phases.end("inbound")
         context = TurnContext(
             agent=agent,
@@ -702,19 +699,12 @@ class RunActivities:
         await events.on_context_compacted(record.id, block)
         return CompactionOutcome(record.id, block.tokens_after, block.images_after)
 
-    async def _append_inbound(
+    async def _take(
         self, payload: RunTurnInput, inbound: list[Message], events: RuntimeEvents
     ) -> None:
+        await self.context.stores.messages.take(inbound, turn_id=payload.turn_id)
         for message in inbound:
-            content = cast(str | list[Block], message.content)
-            await self.context.stores.messages.append_user(
-                payload.agent_id,
-                payload.thread_id,
-                content,
-                tag=message.tag,
-                turn_id=payload.turn_id,
-            )
-            await events.on_user_message(content)
+            await events.on_user_message(cast(str | list[Block], message.content))
 
     async def _prepare(
         self,

@@ -278,6 +278,7 @@ async def test_the_parent_passed_at_thread_start_reaches_the_call_context(
     agent = AgentDefinition(
         id="demo", name="Demo", persona="", llm=FakeLLM([]), tools=ToolRegistry([])
     )
+    await stores.messages.enqueue("demo", "child", "brief")
     await RunActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({"demo": agent}))
     ).start_run(

@@ -20,7 +20,7 @@ from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
 from actant.agents import AgentDefinition
-from actant.infra.blocks import AssetBlock, CompactionBlock, TextBlock
+from actant.infra.blocks import BLOCKS, AssetBlock, CompactionBlock, TextBlock
 from actant.core import JSONObject
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
@@ -41,7 +41,6 @@ from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     CompactionConfig,
-    InboundMessage,
     TemporalRuntimeConfig,
     ThreadInput,
     UNREGISTERED_SUMMARIZER,
@@ -147,7 +146,8 @@ class _Setup:
                 max_turns_per_run=6,
                 context_compaction=compaction,
             ),
-            InboundMessage(content=content, tag=tag),
+            BLOCKS.validate_python(content) if isinstance(content, list) else content,
+            tag=tag,
         )
         return run.status
 

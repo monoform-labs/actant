@@ -5,13 +5,13 @@ from __future__ import annotations
 import logging
 from collections.abc import Sequence
 from datetime import UTC, datetime
-from typing import cast
+from typing import Any, cast
 
-from sqlalchemy import literal, or_, select, tuple_, update
+from sqlalchemy import ColumnElement, null, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import selectinload
+from sqlalchemy.orm import InstrumentedAttribute, selectinload
 
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
@@ -32,6 +32,7 @@ from actant.runtime.stores.postgres.models import (
     ActantMessagePartModel,
     ActantRunModel,
     ActantThreadModel,
+    MESSAGE_POSITION,
     ActantToolCallModel,
 )
 from actant.runtime.types.session import PartKind
@@ -196,6 +197,61 @@ class SQLAlchemyMessageStore:
         )
         return await self._append(agent_id, thread_id, turn_id, user)
 
+    async def enqueue(
+        self,
+        agent_id: str,
+        thread_id: str,
+        content: str | list[Block],
+        *,
+        tag: str | None = None,
+        key: str | None = None,
+    ) -> None:
+        message_id = new_id("msg")
+        parts = message_to_parts(
+            Message(role="user", content=list(content) if isinstance(content, list) else content)
+        )
+        async with self.session_factory() as session:
+            async with session.begin():
+                stored = await session.execute(
+                    insert(ActantMessageModel)
+                    .values(
+                        message_id=message_id,
+                        agent_id=agent_id,
+                        thread_id=thread_id,
+                        role="user",
+                        tag=tag,
+                        key=key,
+                        position=null(),
+                    )
+                    .on_conflict_do_nothing(index_elements=["agent_id", "thread_id", "key"])
+                )
+                if cast(CursorResult[object], stored).rowcount == 0:
+                    return
+                for index, part in enumerate(parts):
+                    session.add(message_part_row(message_id, index, part))
+
+    async def queued(self, agent_id: str, thread_id: str) -> list[Message]:
+        M = ActantMessageModel
+        return await self._list(
+            M.agent_id == agent_id,
+            M.thread_id == thread_id,
+            M.position.is_(None),
+            order=(M.created_at, M.message_id),
+        )
+
+    async def take(self, messages: Sequence[Message], *, turn_id: str | None = None) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                for message in messages:
+                    await session.execute(
+                        update(ActantMessageModel)
+                        .where(
+                            ActantMessageModel.message_id == message.id,
+                            ActantMessageModel.position.is_(None),
+                        )
+                        .values(position=MESSAGE_POSITION.next_value(), turn_id=turn_id)
+                    )
+
     async def append_compaction(
         self, agent_id: str, thread_id: str, block: CompactionBlock
     ) -> MessageRecord:
@@ -334,65 +390,54 @@ class SQLAlchemyMessageStore:
         )
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[Message]:
-        async with self.session_factory() as session:
-            rows = (
-                await session.scalars(
-                    select(ActantMessageModel)
-                    .options(selectinload(ActantMessageModel.parts))
-                    .where(
-                        ActantMessageModel.agent_id == agent_id,
-                        ActantMessageModel.thread_id == thread_id,
-                    )
-                    .order_by(ActantMessageModel.created_at, ActantMessageModel.message_id)
-                )
-            ).all()
-            return [message_from_header(row) for row in rows]
+        return await self._transcript(agent_id, thread_id)
 
     async def list_for_turn(self, agent_id: str, thread_id: str, turn_id: str) -> list[Message]:
-        M = ActantMessageModel
-        async with self.session_factory() as session:
-            rows = (
-                await session.scalars(
-                    select(M)
-                    .options(selectinload(M.parts))
-                    .where(M.agent_id == agent_id, M.thread_id == thread_id, M.turn_id == turn_id)
-                    .order_by(M.created_at, M.message_id)
-                )
-            ).all()
-            return [message_from_header(row) for row in rows]
+        return await self._transcript(agent_id, thread_id, ActantMessageModel.turn_id == turn_id)
 
     async def list_for_model(self, agent_id: str, thread_id: str) -> list[Message]:
         M = ActantMessageModel
-        thread = (M.agent_id == agent_id, M.thread_id == thread_id)
         async with self.session_factory() as session:
             latest = (
                 await session.scalars(
                     select(M)
                     .options(selectinload(M.parts))
-                    .where(*thread, M.kind == "compaction")
-                    .order_by(M.created_at.desc(), M.message_id.desc())
+                    .where(M.agent_id == agent_id, M.thread_id == thread_id)
+                    .where(M.kind == "compaction")
+                    .order_by(M.position.desc())
                     .limit(1)
                 )
             ).first()
-            if latest is None:
-                return await self.list_for_thread(agent_id, thread_id)
-            block = compaction_of(message_from_header(latest))
-            kept = block.kept if block is not None else []
-            rows = (
-                await session.scalars(
-                    select(M)
-                    .options(selectinload(M.parts))
-                    .where(
-                        *thread,
-                        or_(
-                            tuple_(M.created_at, M.message_id)
-                            >= tuple_(literal(latest.created_at), literal(latest.message_id)),
-                            M.message_id.in_(kept),
-                        ),
-                    )
-                    .order_by(M.created_at, M.message_id)
-                )
-            ).all()
+        if latest is None:
+            return await self._transcript(agent_id, thread_id)
+        block = compaction_of(message_from_header(latest))
+        kept = block.kept if block is not None else []
+        return await self._transcript(
+            agent_id, thread_id, or_(M.position >= latest.position, M.message_id.in_(kept))
+        )
+
+    async def _transcript(
+        self, agent_id: str, thread_id: str, *where: ColumnElement[bool]
+    ) -> list[Message]:
+        M = ActantMessageModel
+        return await self._list(
+            M.agent_id == agent_id,
+            M.thread_id == thread_id,
+            M.position.is_not(None),
+            *where,
+            order=(M.position,),
+        )
+
+    async def _list(
+        self, *where: ColumnElement[bool], order: tuple[InstrumentedAttribute[Any], ...]
+    ) -> list[Message]:
+        async with self.session_factory() as session:
+            rows = await session.scalars(
+                select(ActantMessageModel)
+                .options(selectinload(ActantMessageModel.parts))
+                .where(*where)
+                .order_by(*order)
+            )
             return [message_from_header(row) for row in rows]
 
     async def _append(

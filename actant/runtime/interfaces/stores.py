@@ -63,6 +63,28 @@ class RunStore(Protocol):
 
 
 class MessageStore(Protocol):
+    async def enqueue(
+        self,
+        agent_id: str,
+        thread_id: str,
+        content: str | list[Block],
+        *,
+        tag: str | None = None,
+        key: str | None = None,
+    ) -> None:
+        """Store a message for the thread's next turn to take. A ``key`` the thread already
+        has stores nothing. Queued messages are in no transcript read."""
+        ...
+
+    async def queued(self, agent_id: str, thread_id: str) -> list[Message]:
+        """The messages no turn has taken, in the order they were sent."""
+        ...
+
+    async def take(self, messages: Sequence[Message], *, turn_id: str | None = None) -> None:
+        """Put queued messages at the transcript's end, in this order. One already taken
+        keeps its place."""
+        ...
+
     async def append_user(
         self,
         agent_id: str,

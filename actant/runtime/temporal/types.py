@@ -199,7 +199,7 @@ class SignalName(StrEnum):
     them even when the workflow has not reached its wait condition yet.
     """
 
-    INBOUND = "inbound"
+    WAKE = "wake"
     CANCEL = "cancel"
     RESOLVE_TOOL = "resolve_tool"
 
@@ -248,23 +248,6 @@ class ExecuteStatus(StrEnum):
 
 
 @dataclass(frozen=True)
-class InboundMessage:
-    """Payload for the ``inbound`` workflow signal.
-
-    ``content`` mirrors the existing ``send_message`` API: either a plain
-    string or a list of multimodal content blocks.
-    """
-
-    content: str | list[dict[str, Any]]
-    source: str = "user"
-    correlation_id: str | None = None
-    # Stored on the message; ``CompactionConfig.keep`` names tags to keep.
-    tag: str | None = None
-    # A second message with a key the thread's open execution already took is dropped.
-    key: str | None = None
-
-
-@dataclass(frozen=True)
 class ThreadInput:
     agent_id: str
     thread_id: str
@@ -273,19 +256,12 @@ class ThreadInput:
     #: row so its tools see ``CallContext.parent_thread_id``.
     parent_thread_id: str | None = None
     external_resolution_timeout_seconds: int = 7 * 24 * 60 * 60
-    # Carry-forward state for continue_as_new. Empty on initial start.
-    carry_inbox: list[InboundMessage] = field(default_factory=list)
-    # Appended after carry_inbox to preserve the positional shape of the
-    # pre-0.1 payload while still carrying client configuration into the
-    # deterministic workflow.
     history_size_threshold: int = 5_000
     # Thread-level workflow state that must survive continue-as-new. The
     # per-agent-run turn budget intentionally does not carry forward.
     turn_count_total: int = 0
     # Deliver messages that arrive mid-run on the run's next turn, after the
     # previous turn's tool results, instead of holding them for the next run.
-    # Last and defaulted, like every field after carry_inbox: a history
-    # recorded before it existed decodes to False and replays the old path.
     interleave_inbox: bool = False
     # Model-context compaction for this thread; ``None`` never compacts. Last
     # and defaulted for the same reason as ``interleave_inbox``.
@@ -303,9 +279,6 @@ class ThreadInput:
     #: tool would otherwise query its starter's workflow for, which a busy workflow refuses
     #: once its query buffer is full. Kept across ``continue_as_new``.
     context: dict[str, Any] = field(default_factory=dict)
-    #: The keys of the keyed messages the execution before took (``InboundMessage.key``),
-    #: carried across ``continue_as_new`` like ``carry_inbox``. Last and defaulted.
-    carry_keys: list[str] = field(default_factory=list)
 
 
 # === Activity I/O ===
@@ -349,10 +322,9 @@ class RunTurnInput:
     run_id: str
     turn_id: str
     turn_index: int
-    # Inbox messages to apply before the turn. Only non-empty on the first
-    # turn of a run, unless the thread sets ``interleave_inbox``: then any
-    # turn carries whatever arrived since the previous one.
-    new_messages: list[InboundMessage] = field(default_factory=list)
+    # Take the thread's queued messages before the model call: a run's first turn, and
+    # every turn of a thread with ``interleave_inbox``.
+    take_queued: bool = False
     # How many text-only turns this run has already answered with a
     # reminder. Only meaningful for ``completion="terminal"`` agents.
     text_only_turns: int = 0

@@ -3,16 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from contextlib import suppress
 from datetime import timedelta
 from uuid import UUID
 import temporalio.client
 import temporalio.worker
 import temporalio.service
-from temporalio.common import WorkflowIDReusePolicy
-from temporalio.exceptions import WorkflowAlreadyStartedError
 
-from actant.infra.blocks import BLOCKS, Block
+from actant.infra.blocks import Block
 from actant.core import JSONObject
 from actant.llm.base import LLMClient
 from actant.runtime.cancellation import record_cancelled
@@ -33,7 +30,6 @@ from actant.runtime.temporal.activities.context import (
 )
 from actant.runtime.temporal.types import (
     DeferredToolResolution,
-    InboundMessage,
     SignalName,
     TemporalRuntimeConfig,
     ThreadInput,
@@ -48,6 +44,9 @@ from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
 from actant.infra.assets import AssetResolver, AssetStore
 from actant.infra.temporal import WORKFLOW_RUNNER
+
+#: The key of the message a thread was spawned with.
+SPAWN_KEY = "actant:spawn"
 
 
 class AgentRuntime:
@@ -152,12 +151,10 @@ class AgentRuntime:
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> str:
-        """Signal the thread workflow with a new inbound message.
+        """Queue a message for the thread, and wake it.
 
-        ``key`` makes a send safe to run again: a second message with a key the thread's
-        open execution already took is dropped, queued or read. An execution that closed
-        has forgotten its keys; by then the message is on the transcript (find it by
-        ``tag``), unless its run was refused before storing it, when sending again is right.
+        The message is stored before the thread is signalled, so a send that raises can be
+        made again: with a ``key``, a thread takes one message however often it is sent.
 
         ``parent_thread_id`` marks the thread as a subagent's; pass it when
         starting a sub-thread so the runtime records the link and its tools
@@ -171,14 +168,14 @@ class AgentRuntime:
         contact and signalled on every subsequent call. Idempotent:
         re-sending starts no new execution if one is already running.
         """
+        await self.stores.messages.enqueue(agent_id, thread_id, content, tag=tag, key=key)
         wf_id = self._workflow_id(agent_id, thread_id)
         await self.client.start_workflow(
             AgentThreadWorkflow.run,
             self._thread_input(agent_id, thread_id, parent_thread_id, sandbox_id, sandbox_access),
             id=wf_id,
             task_queue=self.config.task_queue,
-            start_signal=SignalName.INBOUND,
-            start_signal_args=[_inbound(content, tag, key)],
+            start_signal=SignalName.WAKE,
         )
         # Signals don't have ids in Temporal; return the workflow id as
         # a stable handle the caller can correlate against.
@@ -197,27 +194,20 @@ class AgentRuntime:
     ) -> None:
         """Start a thread with its first message. Spawning the same thread again does nothing.
 
-        Temporal refuses a second execution under the thread's workflow id, so a caller that
-        runs again (a worker restart, a replayed activity) cannot deliver the brief twice.
-        Later messages to the thread go through ``send_message``. ``sandbox_id`` and
-        ``sandbox_access`` are as for ``send_message``.
+        The brief has a key of its own, so a caller that runs again (a worker restart, a
+        replayed activity) cannot deliver it twice. Later messages to the thread go through
+        ``send_message``, whose other arguments these are.
         """
-        inbox = [_inbound(content, tag)]
-        with suppress(WorkflowAlreadyStartedError):
-            await self.client.start_workflow(
-                AgentThreadWorkflow.run,
-                self._thread_input(
-                    agent_id,
-                    thread_id,
-                    parent_thread_id,
-                    sandbox_id,
-                    sandbox_access,
-                    inbox=inbox,
-                ),
-                id=self._workflow_id(agent_id, thread_id),
-                task_queue=self.config.task_queue,
-                id_reuse_policy=WorkflowIDReusePolicy.REJECT_DUPLICATE,
-            )
+        await self.send_message(
+            agent_id,
+            thread_id,
+            content,
+            parent_thread_id=parent_thread_id,
+            tag=tag,
+            key=SPAWN_KEY,
+            sandbox_id=sandbox_id,
+            sandbox_access=sandbox_access,
+        )
 
     def _thread_input(
         self,
@@ -226,8 +216,6 @@ class AgentRuntime:
         parent_thread_id: str | None,
         sandbox_id: str | None,
         sandbox_access: SandboxAccess | None,
-        *,
-        inbox: list[InboundMessage] | None = None,
     ) -> ThreadInput:
         return ThreadInput(
             agent_id=agent_id,
@@ -241,7 +229,6 @@ class AgentRuntime:
             interleave_inbox=self.config.interleave_inbox,
             context_compaction=self.config.context_compaction,
             activity_timeouts=self.config.activity_timeouts,
-            carry_inbox=inbox or [],
         )
 
     async def resolve_tool_call(
@@ -310,6 +297,10 @@ class AgentRuntime:
                 raise ThreadNotFoundError(thread_id) from error
 
         await record_cancelled(self.stores, agent_id, thread_id)
+        # What was sent before the cancel is kept, after the tool results the cancel
+        # wrote, and starts nothing.
+        messages = self.stores.messages
+        await messages.take(await messages.queued(agent_id, thread_id))
         await self._cancel_children(thread_id)
 
     async def _cancel_children(self, thread_id: str) -> None:
@@ -336,21 +327,8 @@ class AgentRuntime:
         return ThreadStateView(
             agent_id=agent_id,
             thread_id=thread_id,
-            # Only a running workflow knows its queue depth, and this no
-            # longer asks one. Reported as unknown rather than zero, because
-            # a message arriving mid-run does queue and zero would be a lie.
-            inbox_size=None,
+            inbox_size=len(await self.stores.messages.queued(agent_id, thread_id)),
             turn_count_total=thread.turn_count,
             current_run_id=thread.active_run_id,
             cancelled=thread.status is ThreadStatus.CANCELLED,
         )
-
-
-def _inbound(
-    content: str | list[Block], tag: str | None, key: str | None = None
-) -> InboundMessage:
-    return InboundMessage(
-        content=BLOCKS.dump_python(content, mode="json") if isinstance(content, list) else content,
-        tag=tag,
-        key=key,
-    )

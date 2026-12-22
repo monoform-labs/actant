@@ -33,7 +33,6 @@ from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.types import (
-    InboundMessage,
     ThreadInput,
 )
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
@@ -177,13 +176,13 @@ async def test_admit_tool_swallows_can_execute_exception(stores: RuntimeStores) 
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "boom")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="boom")],
+            start_signal="wake",
         )
 
         async def two_assistants() -> bool:
@@ -245,13 +244,13 @@ async def test_execute_tool_swallows_execute_exception(stores: RuntimeStores) ->
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "boom")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="boom")],
+            start_signal="wake",
         )
 
         async def two_assistants() -> bool:
@@ -314,13 +313,13 @@ async def test_mixed_group_one_explodes_one_succeeds(stores: RuntimeStores) -> N
     )
 
     async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
+        await s.stores.messages.enqueue(_AGENT, _THREAD, "mixed")
         handle = await client.start_workflow(
             AgentThreadWorkflow.run,
             ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
-            start_signal="inbound",
-            start_signal_args=[InboundMessage(content="mixed")],
+            start_signal="wake",
         )
 
         async def two_assistants() -> bool:

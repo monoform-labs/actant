@@ -15,11 +15,12 @@ from temporalio.client import Client
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
+from actant.infra.blocks import Block
 from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import ActivityContext, AgentResolver
-from actant.runtime.temporal.types import InboundMessage, ThreadInput
+from actant.runtime.temporal.types import ThreadInput
 from actant.runtime.temporal.workflow import WORKFLOWS, AgentThreadWorkflow
 from actant.runtime.types.threads import AgentRun
 
@@ -77,16 +78,22 @@ class Host:
         self.workers.append(worker)
         return queue
 
-    async def run(self, queue: str, payload: ThreadInput, message: InboundMessage) -> AgentRun:
+    async def run(
+        self,
+        queue: str,
+        payload: ThreadInput,
+        content: str | list[Block],
+        *,
+        tag: str | None = None,
+    ) -> AgentRun:
         """One message to a closed thread, and the run that answered it."""
+        await self.stores.messages.enqueue(payload.agent_id, payload.thread_id, content, tag=tag)
         await asyncio.wait_for(
             self.client.execute_workflow(
                 AgentThreadWorkflow.run,
                 payload,
                 id=f"{queue}-{payload.thread_id}",
                 task_queue=queue,
-                start_signal="inbound",
-                start_signal_args=[message],
             ),
             30,
         )

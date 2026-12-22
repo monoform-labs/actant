@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     DateTime,
     Dialect,
@@ -16,6 +17,7 @@ from sqlalchemy import (
     Index,
     Integer,
     MetaData,
+    Sequence,
     Text,
     func,
     text,
@@ -32,6 +34,9 @@ from actant.infra.sandbox.postgres import SANDBOX_METADATA
 
 class ActantRuntimeBase(DeclarativeBase):
     pass
+
+
+MESSAGE_POSITION = Sequence("actant_message_position")
 
 
 class BlocksJSONB(TypeDecorator[list[Block]]):
@@ -104,6 +109,10 @@ class ActantMessageModel(ActantRuntimeBase):
     __tablename__ = "actant_messages"
 
     message_id: Mapped[str] = mapped_column(Text, primary_key=True)
+    # The transcript's order. NULL: sent, and queued until a turn takes it.
+    position: Mapped[int | None] = mapped_column(BigInteger, MESSAGE_POSITION)
+    # The sender's name for the message: one per thread, so a message sent again is one message.
+    key: Mapped[str | None] = mapped_column(Text)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
     thread_id: Mapped[str] = mapped_column(Text, nullable=False)
     turn_id: Mapped[str | None] = mapped_column(Text)
@@ -130,14 +139,8 @@ class ActantMessageModel(ActantRuntimeBase):
     )
 
     __table_args__ = (
-        Index(
-            "ix_actant_messages_thread_kind",
-            "agent_id",
-            "thread_id",
-            "kind",
-            "created_at",
-            "message_id",
-        ),
+        Index("ix_actant_messages_position", "agent_id", "thread_id", "position", unique=True),
+        Index("ix_actant_messages_key", "agent_id", "thread_id", "key", unique=True),
     )
 
 

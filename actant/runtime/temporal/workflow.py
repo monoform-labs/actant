@@ -1,17 +1,18 @@
 """Workflow definitions for the Actant Temporal runtime.
 
 One ``AgentThreadWorkflow`` execution per ``(agent_id, thread_id)``.
-The workflow id encodes the thread. Executions close when the inbox is empty;
+The workflow id encodes the thread. Executions close when no message is queued;
 a later message starts another execution with the same logical id. Commands
 (send a message, cancel) flow through Temporal.
 
 The workflow is a thin orchestrator. It:
 
-1. Receives ``inbound`` signals (user messages) into an in-memory inbox.
-2. For each agent run: drains the inbox and advances through turns until the model
-   stops emitting tool_calls or the turn budget is exhausted. With
-   ``interleave_inbox`` it also drains before each later turn, so a message
-   sent mid-run reaches the model on the next turn.
+1. Is woken by ``wake`` signals. The messages themselves are rows, queued in the
+   store before the signal is sent; the workflow never holds one.
+2. For each agent run: its first turn takes the queued messages, and it advances
+   through turns until the model stops emitting tool_calls or the turn budget is
+   exhausted. With ``interleave_inbox`` every turn takes what is queued, so a
+   message sent mid-run reaches the model on the next turn.
 3. For each turn's tool_calls: admits every tool, then executes EXECUTE
    tools and durably suspends AWAIT_HUMAN tools until a person answers.
 4. Finalizes each tool group via ``finalize_tool_group`` (writes the
@@ -67,7 +68,6 @@ from actant.runtime.temporal.types import (
     ExecuteOutcome,
     ExecuteStatus,
     FinalizeRunInput,
-    InboundMessage,
     ResolveToolInput,
     RunOutcome,
     RunTurnInput,
@@ -116,9 +116,8 @@ class AgentThreadWorkflow:
     """
 
     def __init__(self) -> None:
-        self._inbox: list[InboundMessage] = []
-        # The keys of the keyed messages this execution took, queued or already run.
-        self._keys: set[str] = set()
+        # A message may be queued that no turn has looked for. Starting is the first wake.
+        self._woken = True
         self._cancelled = False
         self._turn_count_total = 0
         self._current_run_id: str | None = None
@@ -141,14 +140,9 @@ class AgentThreadWorkflow:
     # === Signals ===
 
     @workflow.signal
-    def inbound(self, msg: InboundMessage) -> None:
-        # A sender that runs again (a retried activity) cannot tell a message still
-        # queued here from one never sent: its key is what refuses the second.
-        if msg.key is not None:
-            if msg.key in self._keys:
-                return
-            self._keys.add(msg.key)
-        self._inbox.append(msg)
+    def wake(self) -> None:
+        """A message was queued in the store."""
+        self._woken = True
 
     @workflow.signal
     def cancel(self) -> None:
@@ -175,7 +169,7 @@ class AgentThreadWorkflow:
         return ThreadStateView(
             agent_id=self._agent_id,
             thread_id=self._thread_id,
-            inbox_size=len(self._inbox),
+            inbox_size=None,
             turn_count_total=self._turn_count_total,
             current_run_id=self._current_run_id,
             cancelled=self._cancelled,
@@ -188,20 +182,12 @@ class AgentThreadWorkflow:
         self._agent_id = payload.agent_id
         self._thread_id = payload.thread_id
         self._turn_count_total = payload.turn_count_total
-        # Carry-forward inbox lands here on continue_as_new.
-        if payload.carry_inbox:
-            self._inbox.extend(payload.carry_inbox)
-        self._keys.update(payload.carry_keys)
-
         try:
-            while True:
-                await self._wait_for_message_or_cancellation()
-                if self._cancelled:
-                    break
+            while not self._cancelled:
                 await self._run_next_agent_run(payload)
-                if not self._inbox and self._summary_ready is not None:
+                if not self._woken and self._summary_ready is not None:
                     await self._store_ready_summary(payload)
-                if not self._inbox:
+                if not self._woken:
                     # Nothing left to do, so stop rather than sit open. The
                     # conversation is not over: history lives in the stores,
                     # and the next message starts this workflow again with
@@ -218,16 +204,11 @@ class AgentThreadWorkflow:
             raise
         return ThreadOutcome.CANCELLED.value
 
-    async def _wait_for_message_or_cancellation(self) -> None:
-        """Suspend the thread until a message arrives or it is cancelled."""
-        await workflow.wait_condition(lambda: bool(self._inbox) or self._cancelled)
-
     async def _run_next_agent_run(self, payload: ThreadInput) -> None:
-        """Open, execute, and finalize one agent run for the queued inbox."""
+        """Open, execute, and finalize one agent run, when a message is queued for it."""
         run_id = workflow.uuid4().hex
-        self._current_run_id = self._last_run_id = run_id
-        new_messages = self._drain_inbox()
-
+        self._current_run_id = run_id
+        self._woken = False
         # Seeded from the store, not carried: a thread ends when it is done
         # and restarts on the next message, so a count held only here would
         # reset and turn numbers would repeat within one thread.
@@ -245,13 +226,17 @@ class AgentThreadWorkflow:
             ),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
+        if started is None:  # an earlier turn took the message this wake was for
+            self._current_run_id = None
+            return
+        self._last_run_id = run_id
         self._turn_count_total = started.turn_count
         payload = replace(payload, max_turns_per_run=started.max_turns)
         self._stop_reason = started.error
         outcome = (
             RunOutcome.FAILED
             if started.error is not None
-            else await self._run_agent(payload, run_id, new_messages)
+            else await self._run_agent(payload, run_id)
         )
         await self._finalize_run(payload, run_id, outcome, self._stop_reason)
         self._current_run_id = None
@@ -282,21 +267,16 @@ class AgentThreadWorkflow:
         self,
         payload: ThreadInput,
         run_id: str,
-        new_messages: list[InboundMessage],
     ) -> RunOutcome:
         """Run agent turns until a stop condition or the turn budget."""
         assert payload.max_turns_per_run is not None
         turns_remaining = payload.max_turns_per_run
         text_only_turns = 0
+        take_queued = True
 
         while turns_remaining > 0 and not self._cancelled:
-            if payload.interleave_inbox and self._inbox:
-                # Messages that arrived while the last turn's tools ran. The
-                # previous group is finalized by now, so run_turn appends
-                # them after its tool results and ahead of this model call.
-                # Without the flag this branch is never taken, and a history
-                # recorded before the flag existed replays unchanged.
-                new_messages = [*new_messages, *self._drain_inbox()]
+            if take_queued:
+                self._woken = False
             turn_id = workflow.uuid4().hex
             turn_index = self._turn_count_total + 1
 
@@ -306,7 +286,7 @@ class AgentThreadWorkflow:
                 run_id=run_id,
                 turn_id=turn_id,
                 turn_index=turn_index,
-                new_messages=new_messages,
+                take_queued=take_queued,
                 text_only_turns=text_only_turns,
                 context_compaction=payload.context_compaction,
                 summary=self._ready_summary(),
@@ -329,11 +309,7 @@ class AgentThreadWorkflow:
                     # measure the same turn again.
                     summary = await self._take_summary()
                     if summary is not None:
-                        if payload.interleave_inbox and self._inbox:
-                            new_messages = [*new_messages, *self._drain_inbox()]
-                        turn_input = replace(
-                            turn_input, new_messages=new_messages, summary=summary, admitted=True
-                        )
+                        turn_input = replace(turn_input, summary=summary, admitted=True)
                         turn = await workflow.execute_activity_method(
                             RunActivities.run_turn,
                             turn_input,
@@ -367,15 +343,11 @@ class AgentThreadWorkflow:
                         retry_policy=_COMPACT_RETRY,
                     )
                     # The same turn, from the fresh context; it may not compact
-                    # again. Its new messages were not stored, so they land after
+                    # again. Its messages are still queued, so they land after
                     # the compaction row, with anything that arrived meanwhile.
-                    if payload.interleave_inbox and self._inbox:
-                        new_messages = [*new_messages, *self._drain_inbox()]
                     turn = await workflow.execute_activity_method(
                         RunActivities.run_turn,
-                        replace(
-                            turn_input, new_messages=new_messages, compacted=True, summary=None
-                        ),
+                        replace(turn_input, compacted=True, summary=None),
                         start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.turn_s),
                         heartbeat_timeout=timedelta(
                             seconds=payload.activity_timeouts.turn_heartbeat_s
@@ -390,7 +362,7 @@ class AgentThreadWorkflow:
                 # stays alive.
                 return RunOutcome.FAILED
 
-            new_messages = []
+            take_queued = payload.interleave_inbox
             self._turn_count_total += 1
             turns_remaining -= 1
             if turn.summarize is not None:
@@ -670,8 +642,6 @@ class AgentThreadWorkflow:
                 thread_id=payload.thread_id,
                 max_turns_per_run=payload.max_turns_per_run,
                 external_resolution_timeout_seconds=(payload.external_resolution_timeout_seconds),
-                carry_inbox=list(self._inbox),
-                carry_keys=sorted(self._keys),
                 history_size_threshold=payload.history_size_threshold,
                 turn_count_total=self._turn_count_total,
                 interleave_inbox=payload.interleave_inbox,
@@ -680,11 +650,6 @@ class AgentThreadWorkflow:
                 context=payload.context,
             )
         )
-
-    def _drain_inbox(self) -> list[InboundMessage]:
-        msgs = list(self._inbox)
-        self._inbox.clear()
-        return msgs
 
 
 def _history_rotation_threshold(payload: ThreadInput) -> int:
