@@ -64,6 +64,9 @@ async def test_each_activity_is_scheduled_with_the_configured_timeouts(
     assert turns and all(start == 301 for start, _ in turns)
     tools = [limit for name, limit in scheduled.items() if "execute" in name]
     assert tools == [(1900, 95)]
+    # A worker that dies in any of them is noticed by its missing heartbeat.
+    assert scheduled.keys() == {"run_turn", "admit_tool", "execute_tool"}
+    assert all(heartbeat > 0 for _, heartbeat in scheduled.values())
 
 
 def test_activity_timeouts_must_be_positive() -> None:

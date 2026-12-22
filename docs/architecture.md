@@ -46,6 +46,7 @@ The central invariant is:
    - `AgentThreadWorkflow._run_tool_group`: the group barrier.
 2. `actant/runtime/temporal/activities/`
    - `runs.py`: run lifecycle and one model turn.
+   - `compaction.py`: context summaries, and when a turn needs one.
    - `tools.py`: admission, execution, resolution, and group finalization.
    - `threads.py`: thread-level cancellation repair.
    - `context.py`: dependencies shared by worker-bound activities.
@@ -130,8 +131,7 @@ With `context_compaction`, `run_turn` also measures the request before sending
 or storing anything; one that would cross a limit returns a `TurnResult` with
 `compaction` set, and the workflow summarizes (`compact_context`, which appends
 a compaction row) and runs the same turn again, whose new messages land after
-that row. The branch is taken only on that activity result, so a history
-recorded without compaction replays unchanged.
+that row.
 
 ### Tool-group algorithm
 
@@ -194,7 +194,7 @@ therefore needs an explicit idempotency expectation.
 | `start_run` | Open a projected run | Thread/run writes | `run_id`; a run opened again is the same run |
 | `run_turn` | Produce one agent turn | Message reads/writes, model call, live events | `turn_id` identifies the logical turn; model calls are not inherently idempotent |
 | `admit_tool` | Classify one call | Tool construction/policy, tool-call write, event | `tool_call_id`; terminal failure conversion at activity boundary |
-| `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Tool implementations own external idempotency; automatic retries are disabled |
+| `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Tool implementations own external idempotency; a call lost with its worker is reported as interrupted unless the tool is `retry_safe` |
 | `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; the first stored answer stands; a tool that is not `retry_safe` is not run again after a lost worker |
 | `finalize_tool_group` | Append tool results | Message writes, resolved events | `group_id`; message stores must prevent duplicate materialization |
 | `finalize_run` | Close run projection | Run/thread writes; the completion event when no handler is set | `run_id`; terminal writes are repeatable |

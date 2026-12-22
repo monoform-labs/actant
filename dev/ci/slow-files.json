@@ -1,15 +1,18 @@
 {
   "tests/infra/test_inline_images.py": 3.1,
+  "tests/infra/test_sandbox_lifecycle.py": 3.0,
   "tests/infra/test_sandbox_processes.py": 4.74,
   "tests/layers/test_order.py": 5.71,
   "tests/layers/test_steps.py": 3.27,
   "tests/test_context_compaction.py": 31.9,
   "tests/test_lost_worker_retry.py": 12.38,
+  "tests/test_parallel_cancels.py": 14.0,
   "tests/test_parallel_group.py": 3.17,
   "tests/test_postgres_compatibility.py": 15.4,
   "tests/test_service.py": 26.02,
   "tests/test_stream_recovery.py": 4.49,
   "tests/test_unified_runtime.py": 3.94,
+  "tests/test_worker_killed.py": 18.0,
   "tests/test_workflow_interleave_inbox.py": 3.66,
   "tests/test_workflow_sandbox.py": 5.54,
   "tests/test_workflow_thread.py": 11.83

@@ -23,6 +23,10 @@ affect users.
 - A context summary no longer hides a message stored beside it.
 - A tool result that could not be stored is retried and reported as interrupted, where it read as a tool that failed. A message whose run was refused or failed before its first turn joins the transcript.
 - Breaking: `SandboxRegistry.close` stops the sandbox before it forgets the record, and raises when it could not, so a close can be made again. `SandboxStore.forget` takes the `provider_id` it expects. A Modal lookup that fails for any reason but "not found" raises, where it opened a second sandbox.
+- Every activity that runs an app's code or a model heartbeats, so a worker lost while it admits a tool, compacts, or follows up on a run is noticed within `tool_heartbeat_s` or `turn_heartbeat_s`, where it held the thread for up to ten minutes.
+- Service hosts: a cancelled call no longer aborts the `open` other calls share; an instance is closed after the thread still using it, or after a short grace; a plain method that returns an awaitable is awaited; a reply that is not the host's (a proxy's error page) is an error and stops the call; callers at once share one local host.
+- Closing a Modal sandbox checks that the host's final storage push worked, and pushes again when it did not, where a failed push was taken as done.
+- A rate limiter admits a request larger than its per-minute budget once the window is empty, where it waited forever and held up every other request. `fit_image` raises when no picture fits `max_bytes`, where it never returned.
 
 ## 0.43.3
 
