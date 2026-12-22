@@ -19,7 +19,11 @@ from sse_starlette.sse import EventSourceResponse
 
 from temporalio.service import RPCError
 
-from actant.runtime.exceptions import MessageConflict, ToolCallNotFoundError, ToolCallNotWaitingError
+from actant.runtime.exceptions import (
+    MessageConflict,
+    ToolCallNotFoundError,
+    ToolCallNotWaitingError,
+)
 
 from app.agents import AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID
 from app.coordinator import DemoCoordinator
