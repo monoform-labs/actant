@@ -1,6 +1,7 @@
 .venv/
 .env
 .env.*
+!examples/demo/server/.env.example
 .pytest_cache/
 .ruff_cache/
 .mypy_cache/

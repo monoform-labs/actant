@@ -159,7 +159,7 @@ approved=True)`.
 ## Demo
 
 The included FastAPI + React viewer demonstrates streaming, approvals,
-multiple-choice questions, mixed parallel tools, and nested subagents without
+multiple-choice questions, mixed parallel tools, and background delegation without
 an API key:
 
 ```bash
@@ -167,7 +167,8 @@ just demo-sync
 just demo
 ```
 
-Open `http://localhost:5173`.
+Open `http://localhost:5173`. When another app uses that port, run
+`ACTANT_DEMO_UI_PORT=5174 just demo` and open `http://localhost:5174`.
 
 ## Documentation
 

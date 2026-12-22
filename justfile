@@ -1,6 +1,8 @@
 # Actant development commands
 
 python_version := "3.11"
+requested_port := env("ACTANT_DEMO_UI_PORT", "5173")
+demo_port := if requested_port =~ "^[1-9][0-9]{0,4}$" { requested_port } else { error("Invalid ACTANT_DEMO_UI_PORT") }
 compose := "docker compose -f docker-compose.yml"
 
 default:
@@ -56,8 +58,8 @@ package:
 
 # Install demo dependencies (Python server + JS UI).
 demo-sync:
-    cd examples/demo/server && uv sync
-    cd examples/demo/ui && bun install
+    cd examples/demo/server && uv sync --locked
+    cd examples/demo/ui && bun install --frozen-lockfile
 
 # Run the demo FastAPI server (deterministic unless ACTANT_PROVIDER is set).
 demo-server:
@@ -65,7 +67,7 @@ demo-server:
 
 # Run just the demo UI.
 demo-ui:
-    cd examples/demo/ui && bun run dev
+    cd examples/demo/ui && bun run dev --port {{demo_port}} --strictPort
 
 # Start the demo's Postgres in the background.
 demo-db-up:
@@ -84,7 +86,7 @@ demo-status:
     set -euo pipefail
     service_name() {
         case "$1" in
-            5173) echo "UI (vite)" ;;
+            {{demo_port}}) echo "UI (vite)" ;;
             8181) echo "server (uvicorn)" ;;
             27233) echo "Temporal gRPC" ;;
             28233) echo "Temporal UI" ;;
@@ -92,7 +94,7 @@ demo-status:
         esac
     }
     any=0
-    for port in 5173 8181 27233 28233 55435; do
+    for port in {{demo_port}} 8181 27233 28233 55435; do
         line=$(lsof -nP -iTCP:$port -sTCP:LISTEN 2>/dev/null | sed -n '2p' || true)
         if [ -n "$line" ]; then
             cmd=$(echo "$line" | awk '{print $1}')
@@ -106,17 +108,18 @@ demo-status:
     fi
 
 # Preflight before `just demo`. Refuses to start if:
-#   - UI/server ports (5173/8181) are taken (uniquely ours).
-#   - Docker ports (7233/8233/55432) are taken by something that
-#     ISN'T our actant compose stack (e.g. another project's
-#     postgres on 55432 — docker can't reuse another container's
-#     port mapping).
+#   - UI/server ports are taken (uniquely ours).
+#   - Docker ports (27233/28233/55435) belong to a different stack.
 # If our own actant-* compose containers hold the port, that's fine
 # — `docker compose up` will see them and proceed.
 # Verify that every port required by the demo is available.
 demo-doctor:
     #!/usr/bin/env bash
     set -euo pipefail
+    if (( {{demo_port}} > 65535 )); then
+        echo "ACTANT_DEMO_UI_PORT must be between 1 and 65535." >&2
+        exit 1
+    fi
     blocking=0
     # Uniquely-ours ports — accept no occupant.
     check_exclusive() {
@@ -158,7 +161,7 @@ demo-doctor:
             blocking=1
         fi
     }
-    check_exclusive 5173 "UI"
+    check_exclusive {{demo_port}} "UI"
     check_exclusive 8181 "demo server"
     check_docker_port 27233   "actant-temporal-1"          "Temporal gRPC"
     check_docker_port 28233   "actant-temporal-ui-1"       "Temporal UI"
@@ -167,8 +170,7 @@ demo-doctor:
         echo
         echo "Fix:"
         echo "  - If a previous \`just demo\` is still running: \`just demo-down\`."
-        echo "  - If another project owns the port (e.g. kitsune-world-db on"
-        echo "    55432): stop that project's docker container first."
+        echo "  - For a UI port conflict, set ACTANT_DEMO_UI_PORT to a free port."
         echo "  - \`just demo-status\` shows what's bound."
         exit 1
     fi
@@ -200,7 +202,7 @@ demo:
     echo "→ Temporal:    localhost:27233 (UI: http://localhost:28233)"
     echo "→ Demo DB:     postgres://actant:actant@localhost:55435/actant_demo"
     echo "→ Demo server: http://localhost:8181"
-    echo "→ Demo UI:     http://localhost:5173"
+    echo "→ Demo UI:     http://localhost:{{demo_port}}"
 
     export ACTANT_TEMPORAL_ADDRESS="localhost:27233"
     export ACTANT_DEMO_DATABASE_URL="postgresql+asyncpg://actant:actant@localhost:55435/actant_demo"
@@ -211,7 +213,7 @@ demo:
     # not the wrapping subshell — kill on cleanup actually reaches them.
     (cd examples/demo/server && exec uv run python -m uvicorn app.main:app --port 8181 --reload) &
     SERVER_PID=$!
-    (cd examples/demo/ui && exec bun run dev --port 5173 --strictPort) &
+    (cd examples/demo/ui && exec bun run dev --port {{demo_port}} --strictPort) &
     UI_PID=$!
 
     cleanup() {

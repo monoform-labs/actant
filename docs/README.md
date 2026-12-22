@@ -25,7 +25,7 @@ that Actant models a durable thread, not a single model invocation.
 
 The [demo](../examples/demo/) combines FastAPI, Postgres, Temporal, and a React
 viewer. Its deterministic model exercises streaming, approvals,
-multiple-choice input, and nested delegation without an API key.
+multiple-choice input, and background delegation without an API key.
 
 ```bash
 just demo-sync

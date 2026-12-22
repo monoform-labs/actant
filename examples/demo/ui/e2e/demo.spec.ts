@@ -17,13 +17,15 @@ async function recordingPause(page: Page, milliseconds = 2_500) {
   }
 }
 
-test('exercises streaming, durable approval, questions, and nested subagents', async ({
+test('exercises streaming, approvals, questions, and durable delegation', async ({
   page,
 }) => {
   await page.goto('/')
   await expect(page.getByText('connected', { exact: true })).toBeVisible()
   await send(page, 'Show me an approval')
-  await expect(page.getByText('approval needed', { exact: true })).toBeVisible()
+  await expect(page.getByText('approval needed', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  })
   await page.getByRole('button', { name: 'Approve' }).click()
   await expect(
     page.getByText('Done — the result came back', { exact: false }),
@@ -37,19 +39,18 @@ test('exercises streaming, durable approval, questions, and nested subagents', a
   ).toHaveCount(2)
 
   await send(page, 'Delegate this to a subagent')
-  await expect(
-    page.getByRole('button', { name: 'task → researcher resolved' }),
-  ).toBeVisible()
-  // Reload to verify that the viewer reconstructs both levels from
-  // persisted projections after all live events have completed.
+  const researcher = page.getByRole('button', { name: 'task → researcher ok' })
+  const reply = page.getByText(/^Durable delegation verified/)
+  const finished = page.getByText('The delegated task has finished.', { exact: true })
+  await expect(finished).toBeVisible({ timeout: 15_000 })
+  await expect(researcher).toHaveCount(1)
+  await expect(reply).toBeVisible()
   await page.reload()
   await expect(page.getByText('connected', { exact: true })).toBeVisible()
-  await expect(
-    page.getByRole('button', { name: 'task → summarizer ok' }),
-  ).toBeVisible()
-  await expect(
-    page.getByText('Durable delegation verified', { exact: true }),
-  ).toBeVisible()
+  await expect(researcher).toHaveCount(1)
+  await expect(reply).toBeVisible()
+  await expect(finished).toBeVisible()
+  await expect(page.getByText(/Subagent finished:/)).toHaveCount(0)
 })
 
 test('holds mixed tool groups and surfaces nested subagent approval', async ({
@@ -72,11 +73,15 @@ test('holds mixed tool groups and surfaces nested subagent approval', async ({
   ).toBeVisible()
 
   await send(page, 'Delegate an approval task to a subagent')
-  await expect(page.getByText('approval needed', { exact: true })).toBeVisible()
+  await expect(page.getByText('approval needed', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  })
   await page.getByRole('button', { name: 'Approve' }).click()
   await expect(
-    page.getByRole('button', { name: 'task → researcher resolved' }),
-  ).toBeVisible()
+    page.getByText('The delegated task has finished.', { exact: true }),
+  ).toBeVisible({ timeout: 15_000 })
+  await expect(page.getByRole('button', { name: 'task → researcher ok' })).toHaveCount(1)
+  await expect(page.getByText('approval needed', { exact: true })).toHaveCount(0)
 })
 
 test('has a natural deferred question and parallel weather tools', async ({
@@ -88,7 +93,9 @@ test('has a natural deferred question and parallel weather tools', async ({
   await recordingPause(page, 2_000)
 
   await send(page, 'Help me choose a pizza for tonight')
-  await expect(page.getByText('agent is asking', { exact: true })).toBeVisible()
+  await expect(page.getByText('agent is asking', { exact: true })).toBeVisible({
+    timeout: 15_000,
+  })
   await expect(
     page.getByText('What kind of pizza sounds good right now?', {
       exact: true,

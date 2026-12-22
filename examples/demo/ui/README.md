@@ -34,7 +34,7 @@ ACTANT_DEMO_UI_URL=http://localhost:5173 bun run test:e2e
 ```
 
 The Playwright test drives the real UI through streaming, approval resolution,
-multiple-choice resolution, nested subagent delegation, and history reload.
+multiple-choice resolution, background delegation, and history reload.
 
 ## What's out of scope
 
