@@ -17,12 +17,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
 from actant.infra.sandbox.base import Sandbox, SandboxProvider, SandboxSpec
 from actant.infra.sandbox.store import SandboxStore, spec_to_json
+
+logger = logging.getLogger(__name__)
 
 # How long a verified handle is served without asking the backend again. A
 # backend reclaims a sandbox after minutes idle, so one verified seconds ago
@@ -156,13 +159,11 @@ class SandboxRegistry:
                     sandbox_id, expected=expected, provider_id=opened.id, spec=use
                 )
             except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(opened.close())
+                await asyncio.shield(_discard(opened))
                 raise
             if held is None or held.provider_id != opened.id:
                 # Another worker recorded one first, or the owner closed it: drop ours.
-                with contextlib.suppress(Exception):
-                    await opened.close()
+                await _discard(opened)
                 if held is None and spec is None:
                     raise KeyError(f"sandbox {sandbox_id} was closed while it was reopened")
                 continue
@@ -174,13 +175,11 @@ class SandboxRegistry:
         return sandbox
 
     async def close(self, sandbox_id: str) -> None:
-        """For the sandbox's owner: its record forgotten, and the sandbox stopped wherever it was
-        opened (attached by its recorded id when this process holds no handle).
+        """For the sandbox's owner: stop it wherever it was opened, then forget its record.
 
-        The record is forgotten first and the close never raises: a sandbox the backend
-        already reclaimed must not keep a cancellation retrying. An in-flight resolve is
-        cancelled and forgotten, and waited for at most :data:`CANCEL_WAIT_S` while it
-        terminates what it was opening: an open that never finishes must not hold the close.
+        One its backend already reclaimed is closed. A close that fails raises with the
+        record kept, so it can be made again. An in-flight resolve is cancelled, and waited
+        for at most :data:`CANCEL_WAIT_S` while it terminates what it was opening.
         """
         resolving = [
             self._resolving.pop(task_key)
@@ -193,18 +192,27 @@ class SandboxRegistry:
         for task in resolving:
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved: its callers already saw it
-        record = await self._store.get(sandbox_id)
-        await self._store.forget(sandbox_id)
         self._recorded.pop(sandbox_id, None)
-        verified = self._live.pop(sandbox_id, None)
-        sandboxes = [verified.sandbox] if verified is not None else []
-        if record is not None and record.provider_id not in {s.id for s in sandboxes}:
-            with contextlib.suppress(Exception):
-                provider = self.provider(record.spec.backend)
-                sandboxes.append(await provider.attach(record.spec, record.provider_id))
-        for sandbox in sandboxes:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
+        self._live.pop(sandbox_id, None)
+        record = await self._store.get(sandbox_id)
+        if record is None:
+            return
+        provider = self.provider(record.spec.backend)
+        sandbox = None
+        with contextlib.suppress(KeyError):  # its backend already reclaimed it
+            sandbox = await provider.attach(record.spec, record.provider_id)
+        if sandbox is not None:
+            await sandbox.close()
+        await self._store.forget(sandbox_id, provider_id=record.provider_id)
+
+
+async def _discard(sandbox: Sandbox) -> None:
+    """Close a sandbox opened here that lost its id to another. Nothing records it, so one
+    that cannot be closed runs until its backend's idle timeout."""
+    try:
+        await sandbox.close()
+    except Exception:  # noqa: BLE001 -- the caller goes on with the sandbox that won
+        logger.warning("a surplus sandbox was not closed: %r", sandbox, exc_info=True)
 
 
 def _json(spec: SandboxSpec) -> str:

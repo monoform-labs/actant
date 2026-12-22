@@ -41,6 +41,8 @@ class AgentThread:
     status: ThreadStatus = ThreadStatus.IDLE
     turn_count: int = 0
     active_run_id: str | None = None
+    #: The queue of the workers that run it: where its last message was sent through.
+    task_queue: str | None = None
     parent_thread_id: str | None = None
     parent_turn_id: str | None = None
     parent_tool_call_id: str | None = None

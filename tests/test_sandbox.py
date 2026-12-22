@@ -341,6 +341,26 @@ async def test_closing_survives_a_reclaimed_sandbox_and_an_unknown_key(
     assert await store.get("k") is None
 
 
+async def test_a_close_that_fails_keeps_the_record_to_close_again(
+    stores: RuntimeStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    provider = _Recording(tmp_path)
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes)
+    opened = await registry.open("k", SandboxSpec(backend="fake"))
+
+    async def down(self: object) -> None:
+        raise ConnectionError("backend is down")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Closable, "close", down)
+        with pytest.raises(ConnectionError):
+            await registry.close("k")
+    record = await stores.sandboxes.get("k")
+    assert record is not None and record.provider_id == opened.id
+    await registry.close("k")
+    assert opened.id in _Closable.closed and await stores.sandboxes.get("k") is None
+
+
 async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
     sb = LocalSandbox(tmp_path)
     assert (await sb.sync(["room.py", "jobs/a/result.json"])).returncode == 0

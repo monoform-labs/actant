@@ -71,11 +71,14 @@ class SQLAlchemySandboxStore:
                 found = await session.execute(select(ActantSandboxModel).where(row))
                 return _sandbox_record(found.scalar_one_or_none())
 
-    async def forget(self, sandbox_id: str) -> None:
+    async def forget(self, sandbox_id: str, *, provider_id: str) -> None:
         async with self.session_factory() as session:
             async with session.begin():
                 await session.execute(
-                    delete(ActantSandboxModel).where(ActantSandboxModel.sandbox_id == sandbox_id)
+                    delete(ActantSandboxModel).where(
+                        ActantSandboxModel.sandbox_id == sandbox_id,
+                        ActantSandboxModel.provider_id == provider_id,
+                    )
                 )
 
 

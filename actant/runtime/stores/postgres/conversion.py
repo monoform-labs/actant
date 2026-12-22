@@ -29,6 +29,7 @@ def thread_from_row(row: ActantThreadModel) -> AgentThread:
         status=ThreadStatus(row.status),
         turn_count=row.turn_count,
         active_run_id=row.active_run_id,
+        task_queue=row.task_queue,
         parent_thread_id=row.parent_thread_id,
         parent_turn_id=row.parent_turn_id,
         parent_tool_call_id=row.parent_tool_call_id,

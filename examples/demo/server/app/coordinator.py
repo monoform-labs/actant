@@ -100,23 +100,14 @@ class DemoCoordinator:
         if sub_agent_id is None:
             raise ValueError(f"unknown subagent name: {name!r}")
         sub_thread_id = f"sub_{uuid.uuid4().hex[:10]}"
-        thread = await self.stores.threads.get_or_create(sub_agent_id, sub_thread_id)
-        await self.stores.threads.update(
-            AgentThread(
-                id=thread.id,
-                agent_id=thread.agent_id,
-                status=thread.status,
-                turn_count=thread.turn_count,
-                active_run_id=thread.active_run_id,
-                parent_thread_id=parent_thread_id,
-            )
-        )
         composed = message
         if context:
             composed = (
                 f"{message}\n\nContext from caller:\n```json\n{json.dumps(context, indent=2)}\n```"
             )
-        await self.runtime.send_message(sub_agent_id, sub_thread_id, composed)
+        await self.runtime.send_message(
+            sub_agent_id, sub_thread_id, composed, parent_thread_id=parent_thread_id
+        )
         return sub_thread_id
 
     # ─── SubagentSupervisor protocol (supervision_tools) ────────────
@@ -244,7 +235,8 @@ class DemoCoordinator:
             thread.parent_thread_id,
             f"Subagent finished:\n```json\n{json.dumps(envelope, indent=2)}\n```",
             tag=COMPLETION_TAG,
-            key=f"child/{completion.thread_id}/{completion.delivery_id}",
+            key=f"child/{completion.thread_id}/{completion.run_id}",
+            wake_cancelled=False,
         )
 
     # ─── Shutdown ───────────────────────────────────────────────────

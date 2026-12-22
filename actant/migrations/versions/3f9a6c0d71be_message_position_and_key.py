@@ -1,4 +1,5 @@
-"""A message has a place in its transcript, or is queued, and may have a sender's key
+"""A message has a place in its transcript, or is queued, and may have a sender's key; a
+thread names its workers' queue
 
 Revision ID: 3f9a6c0d71be
 Revises: 2c17f5c373e8
@@ -34,9 +35,18 @@ def upgrade() -> None:
     op.drop_index("ix_actant_messages_thread_kind", _TABLE)
     op.create_index("ix_actant_messages_position", _TABLE, [*_THREAD, "position"], unique=True)
     op.create_index("ix_actant_messages_key", _TABLE, [*_THREAD, "key"], unique=True)
+    op.create_index(
+        "ix_actant_messages_queued",
+        _TABLE,
+        ["created_at"],
+        postgresql_where=sa.text("position IS NULL"),
+    )
+    op.add_column("actant_threads", sa.Column("task_queue", sa.Text(), nullable=True))
 
 
 def downgrade() -> None:
+    op.drop_column("actant_threads", "task_queue")
+    op.drop_index("ix_actant_messages_queued", _TABLE)
     op.drop_index("ix_actant_messages_key", _TABLE)
     op.drop_index("ix_actant_messages_position", _TABLE)
     op.create_index(

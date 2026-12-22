@@ -69,6 +69,7 @@ class ActantThreadModel(ActantRuntimeBase):
     status: Mapped[str] = mapped_column(Text, nullable=False)
     turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     active_run_id: Mapped[str | None] = mapped_column(Text)
+    task_queue: Mapped[str | None] = mapped_column(Text)
     parent_thread_id: Mapped[str | None] = mapped_column(Text)
     parent_turn_id: Mapped[str | None] = mapped_column(Text)
     parent_tool_call_id: Mapped[str | None] = mapped_column(Text)
@@ -141,6 +142,7 @@ class ActantMessageModel(ActantRuntimeBase):
     __table_args__ = (
         Index("ix_actant_messages_position", "agent_id", "thread_id", "position", unique=True),
         Index("ix_actant_messages_key", "agent_id", "thread_id", "key", unique=True),
+        Index("ix_actant_messages_queued", "created_at", postgresql_where=position.is_(None)),
     )
 
 

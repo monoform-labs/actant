@@ -30,12 +30,18 @@ class ThreadStore(Protocol):
         agent_id: str,
         thread_id: str,
         *,
+        task_queue: str | None = None,
         parent_thread_id: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
     ) -> AgentThread:
-        """The thread, created on first use. Each link given is recorded once: a thread
+        """The thread, created on first use. ``task_queue`` is kept current; each link given is recorded once: a thread
         keeps the first parent, sandbox and access it was given."""
+        ...
+
+    async def unanswered(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
+        """The queue's threads with no open run and a message queued ``older_than_s`` ago
+        that no run has started since: its sender never woke the thread."""
         ...
 
     async def cancel(self, agent_id: str, thread_id: str) -> str | None:
@@ -117,9 +123,12 @@ class MessageStore(Protocol):
         *,
         tag: str | None = None,
         key: str | None = None,
-    ) -> None:
-        """Store a message for the thread's next turn to take. A ``key`` the thread already
-        has stores nothing. Queued messages are in no transcript read."""
+        wake_cancelled: bool = True,
+    ) -> bool:
+        """Store a message for the thread's next turn to take; queued messages are in no
+        transcript read. A ``key`` the thread already has stores nothing. False when the
+        thread was cancelled and not ``wake_cancelled``: the message is in the transcript,
+        and nothing should run for it."""
         ...
 
     async def queued(self, agent_id: str, thread_id: str) -> list[Message]:

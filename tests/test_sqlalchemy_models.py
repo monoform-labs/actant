@@ -47,6 +47,7 @@ def test_sqlalchemy_models_match_key_runtime_columns() -> None:
         "status",
         "turn_count",
         "active_run_id",
+        "task_queue",
         "parent_thread_id",
         "parent_turn_id",
         "parent_tool_call_id",

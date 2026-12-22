@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, Select, null, or_, select, update
+from sqlalchemy import ColumnElement, Select, exists, func, null, or_, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -66,6 +66,7 @@ class SQLAlchemyThreadStore:
         agent_id: str,
         thread_id: str,
         *,
+        task_queue: str | None = None,
         parent_thread_id: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
@@ -73,11 +74,30 @@ class SQLAlchemyThreadStore:
         async with self.session_factory() as session:
             async with session.begin():
                 thread = await _get_or_create_thread(session, agent_id, thread_id)
+                thread.task_queue = task_queue or thread.task_queue
                 thread.parent_thread_id = thread.parent_thread_id or parent_thread_id
                 thread.sandbox_id = thread.sandbox_id or sandbox_id
                 if thread.sandbox_user is None:
                     set_thread_access(thread, sandbox_access)
                 return thread_from_row(thread)
+
+    async def unanswered(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
+        T, M, R = ActantThreadModel, ActantMessageModel, ActantRunModel
+        run_since = exists().where(
+            R.agent_id == M.agent_id, R.thread_id == M.thread_id, R.created_at >= M.created_at
+        )
+        waiting = exists().where(
+            M.agent_id == T.agent_id,
+            M.thread_id == T.thread_id,
+            M.position.is_(None),
+            M.created_at < func.now() - timedelta(seconds=older_than_s),
+            ~run_since,
+        )
+        async with self.session_factory() as session:
+            rows = await session.scalars(
+                select(T).where(T.task_queue == task_queue, T.active_run_id.is_(None), waiting)
+            )
+            return [thread_from_row(row) for row in rows]
 
     async def cancel(self, agent_id: str, thread_id: str) -> str | None:
         async with self.session_factory() as session:
@@ -107,6 +127,7 @@ class SQLAlchemyThreadStore:
                 model.status = thread.status.value
                 model.turn_count = thread.turn_count
                 model.active_run_id = thread.active_run_id
+                model.task_queue = thread.task_queue
                 model.parent_thread_id = thread.parent_thread_id
                 model.parent_turn_id = thread.parent_turn_id
                 model.parent_tool_call_id = thread.parent_tool_call_id
@@ -258,10 +279,12 @@ class SQLAlchemyMessageStore:
         *,
         tag: str | None = None,
         key: str | None = None,
-    ) -> None:
+        wake_cancelled: bool = True,
+    ) -> bool:
         async with self.session_factory() as session:
             async with session.begin():
-                await _get_or_create_thread(session, agent_id, thread_id)
+                thread = await _get_or_create_thread(session, agent_id, thread_id)
+                queue = wake_cancelled or thread.status != ThreadStatus.CANCELLED.value
                 if key is not None:
                     sent = await session.scalar(
                         select(ActantMessageModel.message_id).where(
@@ -271,7 +294,7 @@ class SQLAlchemyMessageStore:
                         )
                     )
                     if sent is not None:
-                        return
+                        return queue
                 message = Message(
                     role="user",
                     content=list(content) if isinstance(content, list) else content,
@@ -279,7 +302,9 @@ class SQLAlchemyMessageStore:
                 )
                 row = _add_message(session, agent_id, thread_id, None, message)
                 row.key = key
-                row.position = null()
+                if queue:
+                    row.position = null()
+                return queue
 
     async def queued(self, agent_id: str, thread_id: str) -> list[Message]:
         M = ActantMessageModel

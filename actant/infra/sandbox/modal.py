@@ -247,7 +247,7 @@ class ModalSandboxProvider:
             modal = importlib.import_module("modal")
             try:
                 sandbox = await modal.Sandbox.from_id.aio(provider_id, client=self.client)
-            except Exception as exc:  # noqa: BLE001 -- any lookup failure means "gone"
+            except modal.exception.NotFoundError as exc:
                 raise KeyError(provider_id) from exc
             if await sandbox.poll.aio() is not None:
                 raise KeyError(provider_id)
@@ -641,7 +641,7 @@ class ModalSandbox:
         """Stop the service host gracefully (its instances close and it pushes a ``disk_sync``
         disk), or push the disk here when there is no host; then terminate.
 
-        Best effort, bounded, and never raises. Modal's ``terminate``, ``timeout`` and ``idle_timeout``
+        Bounded. A final push that fails is logged; a stop that fails raises. Modal's ``terminate``, ``timeout`` and ``idle_timeout``
         kill the container outright, so this is the only path on which ``close`` runs.
         """
         if not await self._stop_host() and self._sync_argv is not None:
@@ -650,15 +650,11 @@ class ModalSandbox:
                 if pushed.returncode:
                     tail = pushed.stderr[-500:]
                     _log.warning("%r: final push exited %d: %s", self, pushed.returncode, tail)
-            except Exception:  # noqa: BLE001 -- close never raises
+            except Exception:  # noqa: BLE001 -- the sandbox must still be stopped
                 _log.warning("%r: final push failed", self, exc_info=True)
         # ``terminate`` only requests the stop; wait so ``attach`` sees it finished.
         # ``wait`` raises for a sandbox that ended by timeout; that is still closed.
-        try:
-            await asyncio.wait_for(self._sandbox.terminate.aio(), API_SLACK_S)
-        except Exception:  # noqa: BLE001 -- close never raises
-            _log.warning("%r: terminate failed", self, exc_info=True)
-            return
+        await asyncio.wait_for(self._sandbox.terminate.aio(), API_SLACK_S)
         with contextlib.suppress(Exception):
             await asyncio.wait_for(self._sandbox.wait.aio(raise_on_termination=False), API_SLACK_S)
 

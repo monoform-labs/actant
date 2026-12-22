@@ -51,6 +51,10 @@ async def test_the_store_sets_an_id_only_over_the_one_expected(
     assert lost == first
     moved = await store.claim("s", expected="a", provider_id="c", spec=spec)
     assert moved is not None and moved.provider_id == "c"
-    await store.forget("s")
+    await store.forget("s", provider_id="another")
+    assert await store.get("s") is not None
+    record = await store.get("s")
+    assert record is not None
+    await store.forget("s", provider_id=record.provider_id)
     assert await store.get("s") is None
     assert await store.claim("s", expected="c", provider_id="d", spec=spec) is None

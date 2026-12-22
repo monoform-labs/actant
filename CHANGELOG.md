@@ -12,6 +12,8 @@ affect users.
 - A cancel ends the thread's open run in the store at once, and names that run to the workflow: a turn or tool still in flight can add nothing to it, a late cancel never stops the run after it, and a message sent after the cancel is answered. The workflow's `cancel` signal takes the run id.
 - Breaking: cancelling a thread with no open run leaves its status as it was, where it became `cancelled`.
 - Breaking: `RunStore.save_turn` stores a turn whole and replaces `MessageStore.append_assistant_with_tool_calls` and `RunStore.update`. `RunStore.finish` returns the run, and its first end stands. The parent thread, sandbox and sandbox access are recorded when a message is sent, and are no longer in `ThreadInput`. The `get_state` query and `ThreadOutcome` are gone; `AgentRuntime.get_state` reads the stores as before.
+- A worker wakes its queue's threads whose sender stopped between storing a message and waking them (`TemporalRuntimeConfig.wake_unanswered_s`, 60 s). `send_message(wake_cancelled=False)`, for a finished subagent's result, leaves a cancelled thread stopped.
+- Breaking: `SandboxRegistry.close` stops the sandbox before it forgets the record, and raises when it could not, so a close can be made again. `SandboxStore.forget` takes the `provider_id` it expects. A Modal lookup that fails for any reason but "not found" raises, where it opened a second sandbox.
 
 ## 0.43.3
 

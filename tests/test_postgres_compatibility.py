@@ -179,7 +179,7 @@ async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
         "scene_1", expected=first.provider_id, provider_id="sb-new", spec=spec
     )
     assert moved is not None and moved.provider_id == "sb-new"
-    await stores.sandboxes.forget("scene_1")
+    await stores.sandboxes.forget("scene_1", provider_id="sb-new")
     assert await stores.sandboxes.get("scene_1") is None
     gone = await stores.sandboxes.claim("scene_1", expected="sb-new", provider_id="y", spec=spec)
     assert gone is None

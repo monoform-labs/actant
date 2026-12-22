@@ -84,17 +84,19 @@ from actant.runtime.temporal.types import (
 _ADMIT_TIMEOUT = timedelta(minutes=10)
 _FINALIZE_TIMEOUT = timedelta(seconds=60)
 _PROJECTION_TIMEOUT = timedelta(seconds=30)
-#: A blocking compaction whose summary call failed tries again, backing off, within the
-#: same run: a run that fails at once only has its caller start the next into the same
-#: failure. A refusal that would end the same way again is non-retryable and fails at once.
 #: A tool call whose worker was lost (it stopped heartbeating, or outlived its timeout)
 #: is attempted again: ``execute_tool`` returns a stored result as is, runs a
 #: ``retry_safe`` tool again, and closes any other as interrupted. Every failure inside
-#: the activity is already a result, so only a lost attempt reaches this policy.
+#: the activity is already a result, so only a lost attempt reaches this policy. The same
+#: holds for ``admit_tool``, which runs nothing the call would do.
 _LOST_TOOL_RETRY = RetryPolicy(maximum_attempts=3)
 #: A model turn whose worker was lost is attempted again: ``run_turn`` picks up from what
 #: the lost attempt stored, and fails every other error non-retryably.
 _LOST_TURN_RETRY = RetryPolicy(maximum_attempts=3)
+_CLEAN_UP_RETRY = RetryPolicy(maximum_attempts=5)
+#: A blocking compaction whose summary call failed tries again, backing off, within the
+#: same run: a run that fails at once only has its caller start the next into the same
+#: failure. A refusal that would end the same way again is non-retryable and fails at once.
 _COMPACT_RETRY = RetryPolicy(
     initial_interval=timedelta(seconds=2), backoff_coefficient=2.0, maximum_attempts=3
 )
@@ -251,16 +253,30 @@ class AgentThreadWorkflow:
             RunActivities.finalize_run, finalized, start_to_close_timeout=_PROJECTION_TIMEOUT
         )
         if ended.outcome == RunOutcome.CANCELLED.value:
-            await workflow.execute_activity_method(
-                ThreadActivities.apply_thread_cancellation,
-                ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
-                start_to_close_timeout=_PROJECTION_TIMEOUT,
-            )
+            await self._clean_up_cancelled(payload)
         if ended.notify:
             await workflow.execute_activity_method(
                 RunActivities.notify_run_completed,
                 replace(finalized, outcome=ended.outcome),
                 start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
+            )
+
+    async def _clean_up_cancelled(self, payload: ThreadInput) -> None:
+        """Stop the thread's descendants and close its sandbox. One that cannot be closed
+        stays recorded, for the next run to use or its backend's idle timeout to end."""
+        try:
+            await workflow.execute_activity_method(
+                ThreadActivities.apply_thread_cancellation,
+                ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
+                # closing a sandbox pushes its disk first
+                start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
+                retry_policy=_CLEAN_UP_RETRY,
+            )
+        except ActivityError as error:
+            workflow.logger.warning(
+                "actant.cancel.clean_up_failed thread=%s error=%s",
+                self._thread_id,
+                error.__cause__ or error,
             )
 
     async def _run_agent(
@@ -420,7 +436,7 @@ class AgentThreadWorkflow:
                     tool_call_id=spec.id,
                 ),
                 start_to_close_timeout=_ADMIT_TIMEOUT,
-                retry_policy=RetryPolicy(maximum_attempts=1),
+                retry_policy=_LOST_TOOL_RETRY,
             )
             for spec in turn.tool_calls
         ]

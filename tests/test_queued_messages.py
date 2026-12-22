@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from unittest.mock import AsyncMock
+from uuid import uuid4
 
 import pytest
 
@@ -12,6 +13,7 @@ from actant.runtime import AgentRuntime
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import TemporalRuntimeConfig
+from actant.runtime.types.threads import RunStatus
 from runtime_fixtures import Host, static_agents
 from test_workflow_thread import _AGENT, _THREAD, _agent
 
@@ -72,3 +74,56 @@ async def test_a_send_that_failed_to_wake_the_thread_can_be_made_again(host: Hos
         await asyncio.wait_for(host.client.get_workflow_handle(workflow_id).result(), 20)
     assert await _texts(host.stores) == ["hi", "answer"]
     assert len(await host.stores.runs.list_for_thread(_AGENT, _THREAD)) == 1
+
+
+async def test_a_worker_wakes_a_thread_whose_sender_stopped_before_waking_it(host: Host) -> None:
+    llm = FakeLLM([FakeResponse(text="answer")])
+    config = TemporalRuntimeConfig(
+        task_queue=uuid4().hex, workflow_id_prefix=uuid4().hex, wake_unanswered_s=0.2
+    )
+    runtime = AgentRuntime(
+        client=host.client,
+        stores=host.stores,
+        config=config,
+        resolve_agent=static_agents({_AGENT: _agent(llm)}),
+    )
+    await host.stores.threads.get_or_create(_AGENT, _THREAD, task_queue=config.task_queue)
+    await host.stores.messages.enqueue(_AGENT, _THREAD, "hi")
+    worker = asyncio.create_task(runtime.run_worker())
+    async with asyncio.timeout(20):
+        while await _texts(host.stores) != ["hi", "answer"]:
+            await asyncio.sleep(0.05)
+    await runtime.shutdown()
+    await worker
+
+
+async def test_only_a_message_no_run_started_for_is_unanswered(stores: RuntimeStores) -> None:
+    async def waiting(queue: str = "q") -> list[str]:
+        return [t.id for t in await stores.threads.unanswered(queue, older_than_s=0)]
+
+    await stores.threads.get_or_create(_AGENT, _THREAD, task_queue="q")
+    assert await waiting() == []
+    await stores.messages.enqueue(_AGENT, _THREAD, "hi")
+    assert await waiting() == [_THREAD] and await waiting("another app's") == []
+    assert await stores.threads.unanswered("q", older_than_s=60) == []
+    # A run that was refused before it took the message is not started again and again.
+    await stores.runs.create(_AGENT, _THREAD, run_id="r", max_turns=5)
+    assert await waiting() == []
+    await stores.runs.finish("r", RunStatus.FAILED)
+    assert await waiting() == []
+
+
+@pytest.mark.parametrize("ended", [RunStatus.IDLE, RunStatus.CANCELLED])
+async def test_a_subagents_result_does_not_restart_a_cancelled_thread(
+    stores: RuntimeStores, ended: RunStatus
+) -> None:
+    client = AsyncMock()
+    runtime = AgentRuntime(client=client, stores=stores)
+    await stores.runs.create(_AGENT, _THREAD, run_id="r", max_turns=5)
+    await stores.runs.finish("r", ended)
+    for _ in range(2):
+        await runtime.send_message(_AGENT, _THREAD, "result", key="child", wake_cancelled=False)
+    cancelled = ended is RunStatus.CANCELLED
+    assert client.start_workflow.await_count == (0 if cancelled else 2)
+    assert await _texts(stores) == (["result"] if cancelled else [])
+    assert len(await stores.messages.queued(_AGENT, _THREAD)) == (0 if cancelled else 1)

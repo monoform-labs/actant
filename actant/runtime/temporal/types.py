@@ -159,6 +159,9 @@ class TemporalRuntimeConfig:
     # How long a model turn, a compaction and a tool call may each run. Copied
     # into ``ThreadInput`` like ``interleave_inbox``.
     activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
+    # How often a worker looks for its queue's threads whose sender stopped before waking
+    # them, and how long a message waits before that is taken to have happened.
+    wake_unanswered_s: float = 60.0
 
 
 # === Names ===

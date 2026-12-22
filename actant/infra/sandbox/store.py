@@ -46,8 +46,8 @@ class SandboxStore(Protocol):
         has none."""
         ...
 
-    async def forget(self, sandbox_id: str) -> None:
-        """The sandbox's record removed; an id with none is left as it is."""
+    async def forget(self, sandbox_id: str, *, provider_id: str) -> None:
+        """The sandbox's record removed, if it still holds ``provider_id``."""
         ...
 
 

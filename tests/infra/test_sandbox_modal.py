@@ -104,6 +104,7 @@ class _FakeModal:
             fake.created = (args, kwargs)
             return fake.sandbox
 
+        self.exception = SimpleNamespace(NotFoundError=type("NotFoundError", (Exception,), {}))
         self.App = SimpleNamespace(lookup=_Aio(_async("app")))
         self.Sandbox = SimpleNamespace(create=_Aio(create), from_id=_Aio(_async(self.sandbox)))
         self.Secret = SimpleNamespace(
@@ -384,7 +385,27 @@ async def test_sync_and_close_are_bounded_when_modal_hangs(
         raise RuntimeError("modal is down")
 
     fake.sandbox.terminate = _Aio(broken)
-    await asyncio.wait_for(sandbox.close(), 5)  # neither hangs nor raises
+    with pytest.raises(RuntimeError, match="modal is down"):  # it may still be running
+        await asyncio.wait_for(sandbox.close(), 5)
+
+
+async def test_only_a_missing_sandbox_is_gone(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    """A lookup that failed any other way must not open a second sandbox beside the first."""
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    for error, seen in (
+        (fake.exception.NotFoundError, KeyError),
+        (ConnectionError, ConnectionError),
+    ):
+
+        async def from_id(*_: Any, error: type[Exception] = error, **__: Any) -> Any:
+            raise error("sb-1")
+
+        fake.Sandbox.from_id = _Aio(from_id)
+        with pytest.raises(seen):
+            await provider.attach(SandboxSpec(backend="modal"), "sb-1")
 
 
 async def test_a_seed_restores_and_copies_only_into_an_empty_thread_prefix(

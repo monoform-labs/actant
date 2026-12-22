@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 from collections.abc import Mapping
 from datetime import timedelta
 from uuid import UUID
@@ -43,6 +45,8 @@ from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
 from actant.infra.assets import AssetResolver, AssetStore
 from actant.infra.temporal import WORKFLOW_RUNNER
+
+logger = logging.getLogger(__name__)
 
 #: The key of the message a thread was spawned with.
 SPAWN_KEY = "actant:spawn"
@@ -103,6 +107,7 @@ class AgentRuntime:
         if self._running:
             raise RuntimeError("this runtime is already polling")
         self._running = True
+        waking = asyncio.create_task(self._wake_unanswered())
         try:
             activities = TemporalRuntimeActivities(self._context)
             self._worker = temporalio.worker.Worker(
@@ -118,6 +123,7 @@ class AgentRuntime:
             )
             await self._worker.run()
         finally:
+            waking.cancel()
             self._worker = None
             self._running = False
 
@@ -149,19 +155,23 @@ class AgentRuntime:
         key: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
+        wake_cancelled: bool = True,
     ) -> str:
         """Queue a message for the thread, and wake it.
 
         The message is stored before the thread is signalled, so a send that raises can be
         made again: with a ``key``, a thread takes one message however often it is sent.
 
+        ``wake_cancelled=False`` is for a message no person sent, a finished subagent's
+        result above all: a thread whose last run was cancelled keeps it and starts nothing.
+
         ``parent_thread_id`` marks the thread as a subagent's; pass it when
         starting a sub-thread so the runtime records the link and its tools
         see ``CallContext.parent_thread_id``. ``sandbox_id`` names a sandbox the
         caller opened (``SandboxRegistry.open``) for the thread to work in; it is
-        recorded on the thread's first run and the thread never closes it.
+        recorded on the thread and the thread never closes it.
         ``sandbox_access`` is what this thread may write in it, in place of the agent
-        definition's (``SandboxAccess``); recorded on the first run like ``sandbox_id``.
+        definition's (``SandboxAccess``); recorded like ``sandbox_id``.
 
         Uses ``signal_with_start`` so the workflow is created on first
         contact and signalled on every subsequent call. Idempotent:
@@ -170,22 +180,43 @@ class AgentRuntime:
         await self.stores.threads.get_or_create(
             agent_id,
             thread_id,
+            task_queue=self.config.task_queue,
             parent_thread_id=parent_thread_id,
             sandbox_id=sandbox_id,
             sandbox_access=sandbox_access,
         )
-        await self.stores.messages.enqueue(agent_id, thread_id, content, tag=tag, key=key)
-        wf_id = self._workflow_id(agent_id, thread_id)
+        queued = await self.stores.messages.enqueue(
+            agent_id, thread_id, content, tag=tag, key=key, wake_cancelled=wake_cancelled
+        )
+        if queued:
+            await self._wake(agent_id, thread_id)
+        # Signals don't have ids in Temporal; return the workflow id as
+        # a stable handle the caller can correlate against.
+        return self._workflow_id(agent_id, thread_id)
+
+    async def _wake(self, agent_id: str, thread_id: str) -> None:
         await self.client.start_workflow(
             AgentThreadWorkflow.run,
             self._thread_input(agent_id, thread_id),
-            id=wf_id,
+            id=self._workflow_id(agent_id, thread_id),
             task_queue=self.config.task_queue,
             start_signal=SignalName.WAKE,
         )
-        # Signals don't have ids in Temporal; return the workflow id as
-        # a stable handle the caller can correlate against.
-        return wf_id
+
+    async def _wake_unanswered(self) -> None:
+        """Until cancelled: wake the threads whose sender stopped between storing a message
+        and waking them."""
+        every_s = self.config.wake_unanswered_s
+        while True:
+            await asyncio.sleep(every_s)
+            try:
+                for thread in await self.stores.threads.unanswered(
+                    self.config.task_queue, older_than_s=every_s
+                ):
+                    logger.warning("waking thread %s: its message was never read", thread.id)
+                    await self._wake(thread.agent_id, thread.id)
+            except Exception:  # noqa: BLE001 -- the stores or Temporal are away: next time
+                logger.warning("could not wake unanswered threads", exc_info=True)
 
     async def spawn(
         self,
