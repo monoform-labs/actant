@@ -47,6 +47,7 @@ def _require_drained() -> None:
             SELECT count(*) INTO pending FROM actant_receipts
                 WHERE ready_at IS NOT NULL
                 OR (kind = 'inbox' AND state NOT IN ('completed', 'exhausted', 'cancelled', 'failed'))
+                OR (kind = 'note' AND state <> 'recorded')
                 OR (kind = 'effect' AND state NOT IN ('completed', 'failed', 'reconciled'))
                 OR (kind = 'stop' AND state NOT IN ('confirmed', 'already_finished'))
                 OR (kind IN ('completion', 'stop_notice') AND state = 'pending');
@@ -111,6 +112,8 @@ def _transcript() -> None:
             IF EXISTS (
                 SELECT 1 FROM actant_receipts i
                 WHERE i.kind = 'inbox' AND i.data #>> '{message,key}' IS NOT NULL
+                -- Only a turn that read the input wrote a user message. Completion requires one.
+                AND (i.state = 'completed' OR i.data #>> '{receipt,turn_id}' IS NOT NULL)
                 AND NOT EXISTS (
                     SELECT 1 FROM actant_messages m
                     WHERE m.agent_id = i.agent_id AND m.thread_id = i.thread_id
