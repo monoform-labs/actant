@@ -28,12 +28,18 @@ async def test_a_cancel_at_any_moment_leaves_every_call_answered_once(
 ) -> None:
     moments = random.Random(seed)
     running, most = 0, 0
+    overlap = asyncio.Event()
 
     async def work(n: str) -> str:
         nonlocal running, most
         running += 1
         most = max(most, running)
         try:
+            # Hold the first wave until a second group's calls have joined it.
+            # Short sleeps alone can finish before a busy runner schedules them.
+            if running > CALLS:
+                overlap.set()
+            await overlap.wait()
             await asyncio.sleep(random.uniform(0.0, 0.2))
         finally:
             running -= 1
