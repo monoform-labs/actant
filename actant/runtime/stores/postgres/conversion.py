@@ -168,6 +168,7 @@ def tool_call_from_row(row: ActantToolCallModel) -> ToolCallRecord:
         status=ToolCallStatus(row.status),
         prompt=row.prompt,
         wait_request=cast(JSONObject | None, row.wait_request),
+        resolution=cast(JSONObject | None, row.resolution),
         result=row.result,
     )
 
@@ -186,5 +187,6 @@ def tool_call_row(call: ToolCallRecord) -> ActantToolCallModel:
         status=call.status.value,
         prompt=call.prompt,
         wait_request=call.wait_request,
+        resolution=call.resolution,
         result=call.result,
     )

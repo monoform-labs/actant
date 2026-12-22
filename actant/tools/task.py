@@ -62,7 +62,8 @@ class SubagentSpawner(Protocol):
     """Background mode: ``spawn`` starts a sub-thread and returns its id.
 
     The id is what the parent gets back as the tool result, and what it
-    passes to ``check``/``message``/``stop``. Raising is how a spawner
+    passes to ``check``/``message``/``stop``. ``parent_run_id`` is for
+    ``AgentRuntime.send_message``: a run that was cancelled starts nothing. Raising is how a spawner
     reports that it could not start -- the caller turns that into a
     failed tool result rather than a parent waiting on nothing.
     """
@@ -74,6 +75,7 @@ class SubagentSpawner(Protocol):
         message: str,
         context: JSONObject,
         parent_thread_id: str,
+        parent_run_id: str | None,
     ) -> str: ...
 
 
@@ -186,6 +188,7 @@ class TaskTool:
             invoker=self.invoker,
             spawner=self.spawner,
             parent_thread_id=self.parent_thread_id or ctx.thread_id or None,
+            parent_run_id=ctx.run_id or None,
         )
 
     # ``can_execute`` validates and nothing more. Starting the subagent is
@@ -251,11 +254,13 @@ class TaskInvocation(BaseToolInvocation[JSONObject, object]):
         invoker: SubagentInvoker | None = None,
         spawner: SubagentSpawner | None = None,
         parent_thread_id: str | None = None,
+        parent_run_id: str | None = None,
     ) -> None:
         super().__init__(params)
         self._invoker = invoker
         self._spawner = spawner
         self._parent_thread_id = parent_thread_id
+        self._parent_run_id = parent_run_id
 
     def get_description(self) -> str:
         subagent = self.params.get("subagent")
@@ -287,6 +292,7 @@ class TaskInvocation(BaseToolInvocation[JSONObject, object]):
                 message=message,
                 context=context,
                 parent_thread_id=self._parent_thread_id,
+                parent_run_id=self._parent_run_id,
             )
         except Exception as exc:  # noqa: BLE001 -- a failed spawn is a failed tool
             return ToolResult.fail(f"Subagent spawn failed: {exc}")

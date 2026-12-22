@@ -144,3 +144,10 @@ async def test_thread_round_trip_preserves_message_order(stores: RuntimeStores) 
 
     messages = await store.list_for_thread("agent_1", "thread_x")
     assert [m.role for m in messages] == ["user", "assistant", "tool", "user"]
+
+
+async def test_a_transcript_is_one_agents_on_one_thread(stores: RuntimeStores) -> None:
+    for agent, thread in (("a", "t"), ("a", "u"), ("b", "t")):
+        await stores.messages.append_user(agent, thread, f"{agent} {thread}")
+    assert [m.content for m in await stores.messages.list_for_thread("a", "t")] == ["a t"]
+    assert await stores.messages.list_for_thread("a", "never") == []

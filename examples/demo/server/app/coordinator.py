@@ -88,6 +88,7 @@ class DemoCoordinator:
         message: str,
         context: JSONObject,
         parent_thread_id: str,
+        parent_run_id: str | None,
     ) -> str:
         """Start a sub-thread and hand its id back to the parent.
 
@@ -106,7 +107,11 @@ class DemoCoordinator:
                 f"{message}\n\nContext from caller:\n```json\n{json.dumps(context, indent=2)}\n```"
             )
         await self.runtime.send_message(
-            sub_agent_id, sub_thread_id, composed, parent_thread_id=parent_thread_id
+            sub_agent_id,
+            sub_thread_id,
+            composed,
+            parent_thread_id=parent_thread_id,
+            parent_run_id=parent_run_id,
         )
         return sub_thread_id
 

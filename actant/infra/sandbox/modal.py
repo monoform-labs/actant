@@ -252,7 +252,9 @@ class ModalSandboxProvider:
             if await sandbox.poll.aio() is not None:
                 raise KeyError(provider_id)
             # A live sandbox still has its disk: nothing to restore.
-            sandbox_id = (await sandbox.get_tags.aio())[THREAD_TAG]
+            sandbox_id = (await sandbox.get_tags.aio()).get(THREAD_TAG)
+            if sandbox_id is None:  # not a KeyError, which would say it is gone
+                raise RuntimeError(f"sandbox {provider_id} has no {THREAD_TAG} tag")
             return self._handle(sandbox, spec, sandbox_id)
         sandbox, handle = live
         if await sandbox.poll.aio() is not None:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import time
 from dataclasses import dataclass, replace
@@ -14,8 +13,9 @@ from temporalio.exceptions import ApplicationError
 from actant.agents import AgentDefinition
 from actant.infra.blocks import Block, CompactionBlock
 from actant.infra.assets import AssetContext
+from actant.llm.arguments import parse_arguments
 from actant.llm.assets import prepare_messages
-from actant.core import JSONObject, new_id
+from actant.core import new_id
 from actant.infra.temporal import heartbeating
 from actant.llm.base import LLMClient
 from actant.llm.errors import StreamCancelled
@@ -37,6 +37,7 @@ from actant.runtime.completion import RunCompletion
 from actant.runtime.gate import TurnStart
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
+    ApplyThreadCancellationInput,
     ActivityName,
     CompactContextInput,
     CompactionConfig,
@@ -54,9 +55,9 @@ from actant.runtime.temporal.types import (
     TurnResult,
     UNREGISTERED_SUMMARIZER,
 )
-from actant.runtime.types.threads import AgentThread, RunStatus
-from actant.tools.base import MetadataKey
-from actant.tools.calls import ToolCallRecord
+from actant.runtime.types.threads import ABANDONED, AgentThread, RunStatus
+from actant.tools.base import MetadataKey, ToolResult
+from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
 FINISH_REMINDER = (
     "<finish_required>\n"
@@ -129,6 +130,9 @@ class RunActivities:
                 type=UNREGISTERED_SUMMARIZER,
                 non_retryable=True,
             )
+        runs = self.context.stores.runs
+        if not await runs.wanted(payload.agent_id, payload.thread_id, payload.run_id):
+            return None
         resolution_error = None
         try:
             agent = await self.context.agent(payload.agent_id, payload.thread_id)
@@ -142,7 +146,7 @@ class RunActivities:
         if payload.max_turns is not None:
             max_turns = min(max_turns, max(1, payload.max_turns))
         # Idempotent: a retried start finds the run its first attempt created.
-        run = await self.context.stores.runs.create_for_queued(
+        run = await runs.create_for_queued(
             payload.agent_id, payload.thread_id, run_id=payload.run_id, max_turns=max_turns
         )
         if run is None:
@@ -314,19 +318,20 @@ class RunActivities:
         # transcript (and any replay) shows the nudge. Twice: the run ends.
         silent = not records and agent.completion == "terminal"
         reminder = FINISH_REMINDER if silent and payload.text_only_turns == 0 else None
-        if not await self.context.stores.runs.save_turn(
+        turn = await self.context.stores.runs.save_turn(
             payload.run_id, payload.turn_id, answer, records, reminder=reminder
-        ):
+        )
+        if turn is None:
             stored = await self._stored_turn(payload)
             assert stored is not None
             return stored
 
-        await events.on_assistant_message(answer)
-        for record in records:
+        await events.on_assistant_message(turn.answer)
+        for record in turn.tool_calls:
             await events.on_tool_call(record.id, record.name, record.args)
         if reminder is not None:
             await events.on_user_message(reminder)
-        return _turn_result(payload, agent, records, ahead)
+        return _turn_result(payload, agent, turn.tool_calls, ahead)
 
     async def _stored_turn(self, payload: RunTurnInput) -> TurnResult | None:
         """The result of a turn an earlier attempt stored before its worker was lost."""
@@ -584,6 +589,7 @@ class RunActivities:
         block = CompactionBlock(
             summary=summary.summary,
             kept=[i for i in kept if i is not None],
+            seen=rows[-1].id,
             reason=trigger.reason,
             tokens_before=trigger.tokens,
             images_before=trigger.images,
@@ -686,6 +692,29 @@ class RunActivities:
         )
         await self._on_complete(thread, payload)
 
+    @activity.defn(name=ActivityName.UNSETTLED_RUNS)
+    async def unsettled_runs(
+        self, payload: ApplyThreadCancellationInput
+    ) -> list[FinalizeRunInput]:
+        """What an earlier execution of the thread's workflow left owed. A run it left open
+        failed when that execution ended."""
+        runs = await self.context.stores.runs.unsettled(payload.agent_id, payload.thread_id)
+        return [
+            FinalizeRunInput(
+                agent_id=run.agent_id,
+                thread_id=run.thread_id,
+                run_id=run.id,
+                outcome=_OUTCOME.get(run.status, RunOutcome.FAILED).value,
+                turn_count=run.turn_count,
+                stop_reason=ABANDONED if run.status is RunStatus.ACTIVE else run.stop_reason,
+            )
+            for run in runs
+        ]
+
+    @activity.defn(name=ActivityName.SETTLE_RUN)
+    async def settle_run(self, run_id: str) -> None:
+        await self.context.stores.runs.settle(run_id)
+
     async def _on_complete(self, thread: AgentThread, payload: FinalizeRunInput) -> None:
         await self.context.events(thread, run_id=payload.run_id).on_complete(
             success=payload.outcome == RunOutcome.COMPLETED.value,
@@ -778,28 +807,29 @@ def _compaction_trigger(
 
 def _tool_records(payload: RunTurnInput, answer: Message) -> list[ToolCallRecord]:
     group_id = new_id("group")[:12]
-    return [
-        ToolCallRecord(
-            id=call.id,
-            group_id=group_id,
-            run_id=payload.run_id,
-            agent_id=payload.agent_id,
-            thread_id=payload.thread_id,
-            turn_id=payload.turn_id,
-            turn_index=payload.turn_index,
-            name=call.function.name,
-            args=_parse_tool_args(call),
-        )
-        for call in answer.tool_calls or []
-    ]
+    return [_tool_record(payload, group_id, call) for call in answer.tool_calls or []]
 
 
-def _parse_tool_args(tool_call: LLMToolCall) -> JSONObject:
+def _tool_record(payload: RunTurnInput, group_id: str, call: LLMToolCall) -> ToolCallRecord:
+    """The call as asked for. One whose arguments cannot be read is over before it starts:
+    the model is told, and the tool never sees a guess."""
+    record = ToolCallRecord(
+        id=call.id,
+        group_id=group_id,
+        run_id=payload.run_id,
+        agent_id=payload.agent_id,
+        thread_id=payload.thread_id,
+        turn_id=payload.turn_id,
+        turn_index=payload.turn_index,
+        name=call.function.name,
+        args={},
+    )
     try:
-        parsed = json.loads(tool_call.function.arguments or "{}")
-    except json.JSONDecodeError:
-        return {}
-    return cast(JSONObject, parsed) if isinstance(parsed, dict) else {}
+        record.args = parse_arguments(call.function.arguments or "{}")
+    except ValueError as error:
+        record.status = ToolCallStatus.BLOCKED
+        record.result = ToolResult.fail(f"The call was not run. Its arguments: {error}").to_dict()
+    return record
 
 
 def _turn_result(

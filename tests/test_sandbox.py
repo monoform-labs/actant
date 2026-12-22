@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import sys
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -366,3 +367,18 @@ async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
     assert (await sb.sync(["room.py", "jobs/a/result.json"])).returncode == 0
     with pytest.raises(ValueError, match="escapes"):
         await sb.sync(["../outside.py"])
+
+
+async def test_a_cancelled_command_is_killed_and_stays_cancelled(tmp_path: Path) -> None:
+    """It once came back as a result that said it had timed out."""
+    script = "import time; open('started', 'w').close(); time.sleep(1); open('late', 'w').close()"
+    running = asyncio.create_task(
+        LocalSandbox(tmp_path).exec([sys.executable, "-c", script], timeout=30)
+    )
+    while not (tmp_path / "started").exists():
+        await asyncio.sleep(0.01)
+    running.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+    await asyncio.sleep(1.2)
+    assert not (tmp_path / "late").exists()

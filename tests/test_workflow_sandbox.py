@@ -3,6 +3,7 @@ driven through the real Temporal workflow against Postgres."""
 
 from __future__ import annotations
 
+from actant.runtime.types.threads import ThreadLinks
 from actant.runtime.temporal.activities.context import ActivityContext
 from runtime_fixtures import static_agents
 
@@ -87,7 +88,9 @@ class _Setup:
     async def start(  # type: ignore[no-untyped-def]
         self, message: str, max_turns: int = 6, sandbox_id: str | None = None
     ):
-        await self.stores.threads.get_or_create(_AGENT, _THREAD, sandbox_id=sandbox_id)
+        await self.stores.threads.get_or_create(
+            _AGENT, _THREAD, ThreadLinks(sandbox_id=sandbox_id)
+        )
         await self.stores.messages.enqueue(_AGENT, _THREAD, message)
         return await cast("object", self.client).start_workflow(  # type: ignore[attr-defined]
             AgentThreadWorkflow.run,

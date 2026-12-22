@@ -13,7 +13,8 @@ from actant.agents import AgentDefinition
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
-from actant.runtime.temporal.types import DeferredToolResolution, ThreadInput
+from actant.tools.admission import ToolResolution
+from actant.runtime.temporal.types import ThreadInput
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
 from actant.runtime.types.threads import RunStatus
 from actant.tools import ToolRegistry
@@ -121,9 +122,11 @@ async def test_one_group_with_every_kind_of_call(
     await _wait_for(group.only_the_approval_is_open)
     assert len(group.llm.calls) == 1
     handle = host.client.get_workflow_handle(f"{queue}-{_THREAD}")
+    asked = group.calls["needs_approval"].id
+    await host.stores.tool_calls.answer(asked, ToolResolution(approved=True).to_dict())
     await handle.signal(
         AgentThreadWorkflow.resolve_tool,
-        DeferredToolResolution(group.calls["needs_approval"].id, approved=True),
+        group.calls["needs_approval"].id,
     )
     run = await running
     assert run.status is RunStatus.IDLE and len(group.llm.calls) == 2

@@ -1,8 +1,7 @@
 """Runtime store interfaces.
 
-The Temporal runtime owns durable execution (inbox, leases, scheduling).
-Stores hold projections — threads, runs, messages, and tool calls —
-written from inside activities and read by application code.
+The rows are the truth: what was said, what ran, and what is still owed. Temporal is
+told of them by signals that carry no facts, and does the work.
 """
 
 from __future__ import annotations
@@ -17,8 +16,9 @@ from actant.runtime.types.threads import (
     AgentThread,
     MessageRecord,
     RunStatus,
+    StoredTurn,
+    ThreadLinks,
 )
-from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.store import SandboxStore
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 from collections.abc import Sequence
@@ -26,28 +26,21 @@ from collections.abc import Sequence
 
 class ThreadStore(Protocol):
     async def get_or_create(
-        self,
-        agent_id: str,
-        thread_id: str,
-        *,
-        task_queue: str | None = None,
-        parent_thread_id: str | None = None,
-        sandbox_id: str | None = None,
-        sandbox_access: SandboxAccess | None = None,
+        self, agent_id: str, thread_id: str, links: ThreadLinks | None = None
     ) -> AgentThread:
-        """The thread, created on first use. ``task_queue`` is kept current; each link given is recorded once: a thread
-        keeps the first parent, sandbox and access it was given."""
+        """The thread with ``links`` recorded, as ``MessageStore.enqueue`` does."""
         ...
 
-    async def unanswered(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
-        """The queue's threads with no open run and a message queued ``older_than_s`` ago
-        that no run has started since: its sender never woke the thread."""
+    async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
+        """The queue's threads with something owed for that long, and for less than a day: a
+        message no run was opened for, or a run not settled. One whose workflow is running
+        may be among them."""
         ...
 
     async def cancel(self, agent_id: str, thread_id: str) -> str | None:
         """Finish the open run as cancelled and take what is queued into the transcript, so
-        it starts nothing. The run's id; ``None``, when none was open. ``KeyError``: no
-        such thread."""
+        it starts nothing. The id of the cancelled run whose workflow may still be on it: the
+        same one however often this is made. ``KeyError``: no such thread."""
         ...
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread: ...
@@ -77,13 +70,18 @@ class RunStore(Protocol):
         run_id: str,
         max_turns: int,
     ) -> AgentRun:
-        """Open the thread's run; if ``run_id`` exists already, that run, unchanged."""
+        """Open the thread's run, for every message now queued; one still open is ended as
+        abandoned. If ``run_id`` exists already, that run, unchanged."""
+        ...
+
+    async def wanted(self, agent_id: str, thread_id: str, run_id: str) -> bool:
+        """Whether ``create_for_queued`` has a message to open this run for, or opened it."""
         ...
 
     async def create_for_queued(
         self, agent_id: str, thread_id: str, *, run_id: str, max_turns: int
     ) -> AgentRun | None:
-        """``create``, when a message is queued for the run to answer; else ``None``."""
+        """``create``, when a message is queued that no run was opened for; else ``None``."""
         ...
 
     async def get(self, run_id: str) -> AgentRun: ...
@@ -96,9 +94,9 @@ class RunStore(Protocol):
         tool_calls: Sequence[ToolCallRecord],
         *,
         reminder: str | None = None,
-    ) -> bool:
+    ) -> StoredTurn | None:
         """Store a turn whole: the answer, its tool calls, the turn counts, and the user
-        message ``reminder`` after them. False, storing nothing, when the turn is stored
+        message ``reminder`` after them. ``None``, storing nothing, when the turn is stored
         already; ``RunClosedError`` when the run has ended."""
         ...
 
@@ -107,6 +105,15 @@ class RunStore(Protocol):
     ) -> AgentRun | None:
         """End a run, with a result for each of its tool calls that has none. The run as it
         ended: the first end stands. ``None``: no such run."""
+        ...
+
+    async def unsettled(self, agent_id: str, thread_id: str) -> list[AgentRun]:
+        """The thread's runs that have not been settled, oldest first."""
+        ...
+
+    async def settle(self, run_id: str) -> None:
+        """Nothing more is owed for this ended run: its parent knows, its cancel is cleaned
+        up."""
         ...
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[AgentRun]:
@@ -124,11 +131,13 @@ class MessageStore(Protocol):
         tag: str | None = None,
         key: str | None = None,
         wake_cancelled: bool = True,
+        links: ThreadLinks | None = None,
     ) -> bool:
         """Store a message for the thread's next turn to take; queued messages are in no
         transcript read. A ``key`` the thread already has stores nothing. False when the
         thread was cancelled and not ``wake_cancelled``: the message is in the transcript,
-        and nothing should run for it."""
+        and nothing should run for it. ``links`` are recorded with it, or
+        ``RunClosedError`` when their ``parent_run_id`` has ended."""
         ...
 
     async def queued(self, agent_id: str, thread_id: str) -> list[Message]:
@@ -204,17 +213,11 @@ class ToolCallStore(Protocol):
         """Atomically update a nonterminal call; terminal outcomes are immutable."""
         ...
 
-    async def finish_waiting(
-        self,
-        tc_id: str,
-        status: ToolCallStatus,
-        *,
-        result: object,
-    ) -> bool:
-        """Atomically finish a WAITING call; return whether this caller won."""
-        ...
-
     async def get(self, tc_id: str) -> ToolCallRecord: ...
+
+    async def answer(self, tc_id: str, resolution: JSONObject) -> None:
+        """Store a person's answer to a waiting call; the first stands."""
+        ...
 
     async def get_group(self, group_id: str) -> list[ToolCallRecord]: ...
 

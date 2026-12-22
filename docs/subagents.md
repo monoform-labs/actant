@@ -54,6 +54,9 @@ task_tool = TaskTool(
 )
 ```
 
+The spawner passes `parent_run_id` on to `send_message` or `spawn`. A run that has ended then
+starts no child: the call raises `RunClosedError`, even if a tool is still stopping.
+
 The parent thread ID is normally taken from the live tool call. An application
 that builds one tool instance per thread may set `parent_thread_id` explicitly.
 
@@ -95,8 +98,7 @@ That message is what resumes the parent. It arrives on the same inbox a
 person's message would, so a completing subagent and a user speaking are the
 same kind of event, and a parent that has already closed is restarted by it.
 
-Deliver it idempotently: completion handlers retry, and signals are not
-deduplicated.
+Completion handlers retry, so give the message a `key`: the parent then takes it once.
 
 ## Nested delegation
 
@@ -114,7 +116,6 @@ reconstructs both levels after a browser reload.
 - Whether child definitions are global or built per thread.
 - What context crosses the boundary.
 - How results and artifacts are harvested.
-- Whether cancellation cascades.
 - How link state is recovered after a process restart.
 - Limits on depth, fan-out, cost, and concurrent delegation.
 

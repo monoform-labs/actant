@@ -15,6 +15,7 @@ from typing import Any, cast
 import pytest
 
 import actant.infra.sandbox.local as local_backend
+from actant.runtime.types.threads import ThreadLinks
 from actant.infra.sandbox import ExecResult, LocalSandbox, SandboxAccess
 from actant.infra.sandbox.access import enforceable, run_argv, setup_argv
 from actant.infra.sandbox.modal import ModalSandbox
@@ -339,10 +340,10 @@ async def test_a_thread_started_with_access_keeps_it_over_the_definitions(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     chair = SandboxAccess("author-chair", writable=["objects/chair"])
-    await stores.threads.get_or_create("author", "chair", sandbox_access=chair)
+    await stores.threads.get_or_create("author", "chair", ThreadLinks(sandbox_access=chair))
     # A later message without it, or with another, keeps what was recorded.
     await stores.threads.get_or_create("author", "chair")
-    await stores.threads.get_or_create("author", "chair", sandbox_access=_DEFAULT)
+    await stores.threads.get_or_create("author", "chair", ThreadLinks(sandbox_access=_DEFAULT))
     await stores.threads.get_or_create("author", "plain")
     assert (await stores.threads.get("author", "chair")).sandbox_access == chair
     assert await _context_access(stores, "chair", monkeypatch) == chair

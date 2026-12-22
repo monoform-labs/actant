@@ -35,6 +35,7 @@ activity, worker thread, or polling loop remains active while a human decides.
 from __future__ import annotations
 
 import asyncio
+from contextlib import suppress
 from collections.abc import Awaitable, Sequence
 from typing import TypeVar, cast
 from datetime import timedelta
@@ -65,7 +66,6 @@ from actant.runtime.temporal.types import (
     CompactionConfig,
     CompactionTrigger,
     ContextSummary,
-    DeferredToolResolution,
     ExecuteInput,
     ExecuteOutcome,
     FinalizeRunInput,
@@ -93,7 +93,7 @@ _LOST_TOOL_RETRY = RetryPolicy(maximum_attempts=3)
 #: A model turn whose worker was lost is attempted again: ``run_turn`` picks up from what
 #: the lost attempt stored, and fails every other error non-retryably.
 _LOST_TURN_RETRY = RetryPolicy(maximum_attempts=3)
-_CLEAN_UP_RETRY = RetryPolicy(maximum_attempts=5)
+_AFTER_RUN_RETRY = RetryPolicy(maximum_attempts=3)
 #: A blocking compaction whose summary call failed tries again, backing off, within the
 #: same run: a run that fails at once only has its caller start the next into the same
 #: failure. A refusal that would end the same way again is non-retryable and fails at once.
@@ -127,9 +127,7 @@ class AgentThreadWorkflow:
         self._cancelled_run_id: str | None = None
         self._turn_count_total = 0
         self._current_run_id: str | None = None
-        self._tool_resolutions: dict[str, DeferredToolResolution] = {}
-        self._resolving_tool_ids: set[str] = set()
-        self._resolved_tool_ids: set[str] = set()
+        self._answered: set[str] = set()
         # Populated by ``run()`` so ``get_state`` can echo the workflow's
         # logical identity without parsing workflow_id strings.
         self._agent_id: str = ""
@@ -158,12 +156,9 @@ class AgentThreadWorkflow:
             self._turns.cancel()
 
     @workflow.signal
-    def resolve_tool(self, resolution: DeferredToolResolution) -> None:
-        """Record the first resolution for a tool; duplicates are harmless."""
-        tool_call_id = resolution.tool_call_id
-        if tool_call_id in self._resolving_tool_ids or tool_call_id in self._resolved_tool_ids:
-            return
-        self._tool_resolutions.setdefault(tool_call_id, resolution)
+    def resolve_tool(self, tool_call_id: str) -> None:
+        """A person's answer to this waiting call was stored."""
+        self._answered.add(tool_call_id)
 
     @workflow.signal
     def summary_ready(self, summary: ContextSummary) -> None:
@@ -178,22 +173,29 @@ class AgentThreadWorkflow:
         self._agent_id = payload.agent_id
         self._thread_id = payload.thread_id
         self._turn_count_total = payload.turn_count_total
+        await self._settle_earlier_runs(payload)
         # Nothing left to do ends the execution. The conversation is not over: history lives
         # in the stores, and the next message starts this workflow again with the same id.
         while self._woken:
-            await self._run_next_agent_run(payload)
+            self._woken = False
+            while await self._run_next_agent_run(payload):
+                self._rotate_history_if_needed(payload)
             if not self._woken and self._summary_ready is not None:
                 await self._store_ready_summary(payload)
-            if self._woken:
-                # Messages arrived while the run was working: the one case where history
-                # accumulates, and the only reason to rotate it.
-                self._rotate_history_if_needed(payload)
 
-    async def _run_next_agent_run(self, payload: ThreadInput) -> None:
-        """Open, execute, and finalize one agent run, when a message is queued for it."""
+    async def _settle_earlier_runs(self, payload: ThreadInput) -> None:
+        """Do what is owed for the runs of an execution that was ended from outside."""
+        for left in await workflow.execute_local_activity_method(
+            RunActivities.unsettled_runs,
+            ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
+            start_to_close_timeout=_PROJECTION_TIMEOUT,
+        ):
+            await self._finalize_run(payload, left)
+
+    async def _run_next_agent_run(self, payload: ThreadInput) -> bool:
+        """Open, execute, and finalize one agent run. False when no message is queued for it."""
         run_id = workflow.uuid4().hex
         self._current_run_id = run_id
-        self._woken = False
         # Seeded from the store, not carried: a thread ends when it is done
         # and restarts on the next message, so a count held only here would
         # reset and turn numbers would repeat within one thread.
@@ -208,9 +210,9 @@ class AgentThreadWorkflow:
             ),
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
-        if started is None:  # an earlier turn took the message this wake was for
+        if started is None:
             self._current_run_id = None
-            return
+            return False
         self._last_run_id = run_id
         self._turn_count_total = started.turn_count
         payload = replace(payload, max_turns_per_run=started.max_turns)
@@ -218,8 +220,9 @@ class AgentThreadWorkflow:
         outcome = RunOutcome.FAILED
         if started.error is None:
             outcome = await self._run_until_cancelled(payload, run_id)
-        await self._finalize_run(payload, run_id, outcome, self._stop_reason)
+        await self._finalize_run(payload, self._ending(run_id, outcome, self._stop_reason))
         self._current_run_id = None
+        return True
 
     async def _run_until_cancelled(self, payload: ThreadInput, run_id: str) -> RunOutcome:
         """The run's turns, in a task the ``cancel`` signal stops."""
@@ -232,52 +235,55 @@ class AgentThreadWorkflow:
             if self._cancelled_run_id == run_id:
                 return RunOutcome.CANCELLED
             # The workflow itself was cancelled, from outside the runtime.
-            await asyncio.shield(self._finalize_run(payload, run_id, RunOutcome.CANCELLED, None))
+            cancelled = self._ending(run_id, RunOutcome.CANCELLED, None)
+            await asyncio.shield(self._finalize_run(payload, cancelled))
             raise
         finally:
             self._turns = None
 
-    async def _finalize_run(
-        self, payload: ThreadInput, run_id: str, outcome: RunOutcome, stop_reason: str | None
-    ) -> None:
-        """Close the run's projection, then tell the completion handler, if there is one."""
-        finalized = FinalizeRunInput(
-            agent_id=payload.agent_id,
-            thread_id=payload.thread_id,
+    def _ending(
+        self, run_id: str, outcome: RunOutcome, stop_reason: str | None
+    ) -> FinalizeRunInput:
+        return FinalizeRunInput(
+            agent_id=self._agent_id,
+            thread_id=self._thread_id,
             run_id=run_id,
             outcome=outcome.value,
             turn_count=self._turn_count_total,
             stop_reason=stop_reason,
         )
+
+    async def _finalize_run(self, payload: ThreadInput, finalized: FinalizeRunInput) -> None:
+        """Close the run's row, do what its end calls for, then mark it settled. What fails
+        stays owed: a later execution does it again, and the next message is not held up."""
         ended = await workflow.execute_local_activity_method(
             RunActivities.finalize_run, finalized, start_to_close_timeout=_PROJECTION_TIMEOUT
         )
-        if ended.outcome == RunOutcome.CANCELLED.value:
-            await self._clean_up_cancelled(payload)
-        if ended.notify:
-            await workflow.execute_activity_method(
-                RunActivities.notify_run_completed,
-                replace(finalized, outcome=ended.outcome),
-                start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
-            )
-
-    async def _clean_up_cancelled(self, payload: ThreadInput) -> None:
-        """Stop the thread's descendants and close its sandbox. One that cannot be closed
-        stays recorded, for the next run to use or its backend's idle timeout to end."""
+        timeout = timedelta(seconds=payload.activity_timeouts.tool_s)
         try:
-            await workflow.execute_activity_method(
-                ThreadActivities.apply_thread_cancellation,
-                ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
-                # closing a sandbox pushes its disk first
-                start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
-                retry_policy=_CLEAN_UP_RETRY,
-            )
+            if ended.outcome == RunOutcome.CANCELLED.value:
+                await workflow.execute_activity_method(
+                    ThreadActivities.apply_thread_cancellation,
+                    ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
+                    start_to_close_timeout=timeout,  # closing a sandbox pushes its disk first
+                    retry_policy=_AFTER_RUN_RETRY,
+                )
+            if ended.notify:
+                await workflow.execute_activity_method(
+                    RunActivities.notify_run_completed,
+                    replace(finalized, outcome=ended.outcome),
+                    start_to_close_timeout=timeout,
+                    retry_policy=_AFTER_RUN_RETRY,
+                )
         except ActivityError as error:
+            _raise_if_cancelled(error)
             workflow.logger.warning(
-                "actant.cancel.clean_up_failed thread=%s error=%s",
-                self._thread_id,
-                error.__cause__ or error,
+                "actant.run.unsettled run=%s error=%s", finalized.run_id, error.__cause__ or error
             )
+            return
+        await workflow.execute_local_activity_method(
+            RunActivities.settle_run, finalized.run_id, start_to_close_timeout=_PROJECTION_TIMEOUT
+        )
 
     async def _run_agent(
         self,
@@ -291,8 +297,6 @@ class AgentThreadWorkflow:
         take_queued = True
 
         while turns_remaining > 0:
-            if take_queued:
-                self._woken = False
             turn_id = workflow.uuid4().hex
             turn_index = self._turn_count_total + 1
 
@@ -503,34 +507,25 @@ class AgentThreadWorkflow:
         run_id: str,
         tool_call_id: str,
     ) -> ExecuteOutcome:
-        """Suspend until one external resolution arrives, then persist it."""
-        try:
+        """Suspend until a person answers, then apply it."""
+        with suppress(asyncio.TimeoutError):  # the step finds no answer, and says so
             await workflow.wait_condition(
-                lambda: tool_call_id in self._tool_resolutions,
+                lambda: tool_call_id in self._answered,
                 timeout=timedelta(seconds=payload.external_resolution_timeout_seconds),
                 timeout_summary=f"resolve-tool-{tool_call_id}",
             )
-        except asyncio.TimeoutError:
-            resolution = None
-        else:
-            resolution = self._tool_resolutions.pop(tool_call_id)
-            self._resolving_tool_ids.add(tool_call_id)
-
-        outcome = await workflow.execute_activity_method(
+        return await workflow.execute_activity_method(
             ToolActivities.resolve_tool,
             ResolveToolInput(
                 agent_id=payload.agent_id,
                 thread_id=payload.thread_id,
                 run_id=run_id,
                 tool_call_id=tool_call_id,
-                resolution=resolution,
             ),
             start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.tool_s),
-            retry_policy=RetryPolicy(maximum_attempts=1),
+            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s),
+            retry_policy=_LOST_TOOL_RETRY,
         )
-        self._resolving_tool_ids.discard(tool_call_id)
-        self._resolved_tool_ids.add(tool_call_id)
-        return outcome
 
     async def _start_summary(
         self,

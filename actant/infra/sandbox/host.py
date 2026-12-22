@@ -65,6 +65,7 @@ import mimetypes
 import os
 import select
 import signal
+import socket
 import sys
 import threading
 import time
@@ -94,11 +95,10 @@ from actant.infra.sandbox.protocol import (
     ServiceConfig,
     StorageStatus,
 )
+from actant.infra.sandbox.command import run_command
 from actant.infra.sandbox.processes import Workers
 
 TOKEN_ENV = "ACTANT_HOST_TOKEN"
-#: The line the host prints to stdout once it accepts connections: ``<prefix> <port>``.
-READY_PREFIX = "actant-host-listening"
 #: A pooled client connection idle longer than this is not reused: a proxy may have
 #: dropped it, and a request lost on a half-closed connection cannot be told apart
 #: from one that ran.
@@ -302,29 +302,16 @@ async def run_bounded(
     """Run ``argv`` (its process group killed after ``timeout``); its short failure reason
     (``None`` when it exited 0) and, with ``capture``, its stdout."""
     try:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
-            # A push lists every file it uploads: not worth holding.
-            stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,  # a timeout kills s5cmd and anything it started
-        )
+        # A push lists every file it uploads: not worth holding.
+        done = await run_command(argv, timeout=timeout, stdin=stdin, capture=capture)
     except OSError as error:
         return f"could not start: {error}"[:500], b""
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout)
-    except (TimeoutError, asyncio.CancelledError) as stopped:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        await process.wait()
-        if isinstance(stopped, asyncio.CancelledError):
-            raise
+    if done.returncode is None:
         return f"timed out after {timeout:g}s", b""
-    if process.returncode:
-        tail = stderr.decode(errors="replace").strip()[-500:]
-        return f"exited {process.returncode}: {tail}", stdout or b""
-    return None, stdout or b""
+    if done.returncode:
+        tail = done.stderr.decode(errors="replace").strip()[-500:]
+        return f"exited {done.returncode}: {tail}", done.stdout
+    return None, done.stdout
 
 
 _idle: dict[tuple[str, str], list[tuple[HTTPConnection, float]]] = {}
@@ -476,6 +463,8 @@ class Host:
                 error=f"unknown service method {request.method!r}"
             )
         entry = self.calls.get(request.call_id)
+        if entry is None and self._shutdown is not None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, CallResponse(error="service host is closing")
         if entry is None:
             self._forget_finished()
             entry = _Call(request, asyncio.create_task(self._run(request)))
@@ -536,9 +525,10 @@ class Host:
             payload = failure(error)
         finally:
             _CALL_SERVICE.reset(token)
+            if self.push:  # a cancelled call may have written files too
+                self._pending = True
+                self._push_due.set()
         if self.push:
-            self._pending = True
-            self._push_due.set()
             payload = payload.model_copy(update={"storage": self.storage_status()})
         return payload
 
@@ -672,6 +662,12 @@ class Host:
         return *(await self.route(body)), close
 
     async def close_instances(self) -> None:
+        """Stop the calls still running, then close what they were running on."""
+        running = [entry.task for entry in self.calls.values() if not entry.task.done()]
+        for task in running:
+            task.cancel()
+        if running:
+            await asyncio.wait(running, timeout=CANCEL_GRACE_S)
         await asyncio.gather(*(workers.close() for workers in self.workers.values()))
         for future in self.instances.values():
             if future.done() and not future.cancelled() and future.exception() is None:
@@ -725,13 +721,14 @@ async def settle_tasks() -> None:
                 task.exception()
 
 
-async def serve(host: Host, bind: str, port: int) -> None:
+async def serve(host: Host, config: HostConfig) -> None:
     """Serve until SIGTERM, SIGINT, SIGHUP or ``POST /v1/shutdown``; on any exit, close
     the instances and push storage once more. Modal's ``terminate`` and timeouts send
     SIGKILL, which nothing can handle: close the sandbox through its handle instead."""
-    server = await asyncio.start_server(host.connection, bind, port)
-    bound = server.sockets[0].getsockname()[1]
-    print(f"{READY_PREFIX} {bound}", flush=True)
+    server = await asyncio.start_server(host.connection, config.bind, config.port)
+    if config.ready_fd is not None:
+        with socket.socket(fileno=config.ready_fd) as ready:
+            ready.sendall(str(server.sockets[0].getsockname()[1]).encode())
     pusher = asyncio.create_task(host.pusher()) if host.push else None
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
@@ -765,5 +762,5 @@ def main(config: HostConfig, services: Mapping[str, type] | None = None) -> int:
     token = os.environ.pop(TOKEN_ENV, None)
     placed = {n: s for n, s in config.services.items() if isinstance(s, ServiceConfig)}
     host = Host(services, placed=placed, token=token, push=config.push)
-    asyncio.run(serve(host, config.bind, config.port))
+    asyncio.run(serve(host, config))
     return 0

@@ -139,6 +139,8 @@ class HostConfig(_Message):
     #: ``0`` picks a free port.
     port: int = Field(default=8080, ge=0, le=65535)
     bind: str = "0.0.0.0"
+    #: An inherited socket the host writes its port to once it accepts connections.
+    ready_fd: int | None = None
     #: Names :func:`actant.infra.sandbox.host.script_env` removes.
     scrub: list[str] = Field(default_factory=list)
     push: PushConfig | None = None

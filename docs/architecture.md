@@ -11,8 +11,9 @@ you are trying to change or debug the runtime, start here.
 
 Actant uses one logical Temporal workflow ID for each `(agent_id, thread_id)`.
 Executions close when idle; later messages reopen the same logical thread.
-The workflow is the durable coordinator. Activities perform all work that can
-touch the outside world.
+The database holds the truth: what was said, what ran, and what is still owed. The
+workflow decides what runs next, and activities do it. A signal carries no facts, only
+"go and read your rows", so one that is lost or repeated does no harm.
 
 ```text
 AgentRuntime (client API)
@@ -93,8 +94,9 @@ The following pseudocode mirrors `AgentThreadWorkflow` intentionally. Keep the
 documentation and method order aligned when changing the algorithm.
 
 ```python
+settle_earlier_runs()  # what an execution that was ended from outside left undone
 while True:
-    if not start_run():  # nothing queued
+    if not start_run():  # no message is owed a run
         break
 
     turns_remaining = max_turns_per_run
@@ -113,7 +115,9 @@ while True:
             break
 
     finalize_run()
+    apply_thread_cancellation()  # only after a cancel: children, open calls, sandbox
     notify_run_completed()  # only with a completion handler
+    settle_run()  # nothing more is owed for it
     rotate_temporal_history_if_needed()
 ```
 
@@ -170,10 +174,10 @@ Deferred tools use a durable workflow signal and condition:
 1. Admission persists `WAITING` and publishes the wait request.
 2. The workflow suspends on `workflow.wait_condition`; no Python task or
    worker slot remains occupied.
-3. `AgentRuntime.resolve_tool_call` signals the owning thread workflow.
-4. Temporal records the signal durably and wakes the workflow.
-5. A short `resolve_tool` activity transforms and persists the result.
-6. The group barrier closes only when every sibling outcome is terminal.
+3. `AgentRuntime.resolve_tool_call` stores the answer on the call's row, where the first
+   one stands, then signals the thread's workflow with the call's id.
+4. A `resolve_tool` activity reads the answer, transforms it and persists the result.
+5. The group barrier closes only when every sibling outcome is terminal.
 
 Signals may arrive before the workflow reaches its condition. Temporal retains
 them in workflow history, so deferred resolution has no registration race and
@@ -187,13 +191,14 @@ therefore needs an explicit idempotency expectation.
 
 | Activity | Responsibility | External effects | Idempotency key/expectation |
 |---|---|---|---|
-| `start_run` | Open a projected run | Thread/run writes | `run_id`; safe to observe an existing run |
+| `start_run` | Open a projected run | Thread/run writes | `run_id`; a run opened again is the same run |
 | `run_turn` | Produce one agent turn | Message reads/writes, model call, live events | `turn_id` identifies the logical turn; model calls are not inherently idempotent |
 | `admit_tool` | Classify one call | Tool construction/policy, tool-call write, event | `tool_call_id`; terminal failure conversion at activity boundary |
 | `execute_tool` | Run one allowed call | Arbitrary tool side effect, tool-call write, event | Tool implementations own external idempotency; automatic retries are disabled |
-| `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; first workflow signal wins |
+| `resolve_tool` | Apply an external resolution | Tool-call write, resolved event | `tool_call_id`; the first stored answer stands; a tool that is not `retry_safe` is not run again after a lost worker |
 | `finalize_tool_group` | Append tool results | Message writes, resolved events | `group_id`; message stores must prevent duplicate materialization |
 | `finalize_run` | Close run projection | Run/thread writes; the completion event when no handler is set | `run_id`; terminal writes are repeatable |
+| `unsettled_runs` / `settle_run` | List the ended runs still owed their follow-ups; mark one as owed nothing | Run writes | `run_id`; repeatable |
 | `notify_run_completed` | Tell the completion handler, when one is set | The handler's own effects, completion event | `run_id`; handlers must be idempotent |
 | `apply_thread_cancellation` | Repair open projected state | Run/thread/tool/message writes | Thread identity; explicitly idempotent |
 
@@ -234,13 +239,19 @@ wait requests, and results. APIs and viewers query these
 stores instead of replaying workflow history.
 
 It is also authoritative for messages and for whether a run is open. A message is a row
-before the workflow hears of it: one without a `position` is queued, and a turn takes it by
-giving it one. The signal only wakes the workflow, so it can be lost or repeated; a worker
-wakes its queue's threads whose message no run has started for.
+before the workflow hears of it. Its `position` is its place in the transcript, given when a
+turn reads it: a message sent while a tool runs belongs after that tool's result, so its place
+is not the time it was sent. Without one it is queued. Its `run_id` is the run opened for it;
+without one it is owed a run.
+
+A thread has at most one open run, held by a unique index. An ended run with no `settled_at`
+is still owed its follow-ups. One scan in each worker (`attend_every_s`) starts, or signals
+again, the threads of its queue that are owed something.
 
 Every write that opens, advances or ends a run holds the lock on the thread's row. A turn's
 answer, tool calls and counts are saved together, once, and only while its run is open, so a
-reply that arrives after a cancel is refused. The first end a run is given stands.
+reply that arrives after a cancel is refused. The first end a run is given stands. A child
+thread is stored with its first message, and only while the parent's run that asked is open.
 
 ### Sandboxes
 
@@ -305,6 +316,20 @@ resume.
 
 See [subagents](subagents.md) for the public patterns and
 [coordinator guide](coordinator-guide.md) for application wiring.
+
+## Tests by layer
+
+`tests/layers/` states what each layer promises, one behavior per test, so a failure names the
+layer that broke.
+
+| File | Layer | What is real |
+|---|---|---|
+| `test_rows.py` | Stores: facts are saved whole, whoever writes first | Postgres |
+| `test_steps.py` | Activities: one run again leaves the same rows | Postgres |
+| `test_order.py` | Workflow: what runs next, and beside what | Temporal |
+| `test_client.py` | `AgentRuntime`: rows first, signals after | Postgres |
+
+The other runtime tests drive the layers together.
 
 ## Change checklist
 

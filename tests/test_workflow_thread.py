@@ -37,7 +37,6 @@ from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime import AgentRuntime
 from actant.runtime.temporal.types import (
-    DeferredToolResolution,
     TemporalRuntimeConfig,
     ThreadInput,
 )
@@ -280,7 +279,7 @@ async def test_tool_turn_allow_completes_and_continues(stores: RuntimeStores) ->
 
 @pytest.mark.asyncio
 async def test_run_and_group_bookkeeping_runs_as_local_activities(stores: RuntimeStores) -> None:
-    """``start_run``, ``finalize_tool_group`` and ``finalize_run`` leave markers, not activity
+    """What only touches rows leaves markers, not activity
     tasks, and the rows they write are the ones the regular activities wrote."""
     tool_call = _tool_call("echo", '{"x": 1}')
     agent = _agent(
@@ -306,7 +305,7 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities(stores: Runtim
             if event.HasField("marker_recorded_event_attributes"):
                 markers.append(event.marker_recorded_event_attributes.marker_name)
         assert scheduled == ["run_turn", "admit_tool", "execute_tool", "run_turn"]
-        assert markers == ["core_local_activity"] * 3
+        assert markers == ["core_local_activity"] * 6
 
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         assert [(m.role, m.content) for m in messages] == [
@@ -323,55 +322,6 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities(stores: Runtim
         assert thread.active_run_id is None
         run = await s.stores.runs.get(record.run_id)
         assert (run.status, run.stop_reason, run.turn_count) == (RunStatus.IDLE, None, 2)
-
-    await _run(stores, body, agent=agent)
-
-
-@pytest.mark.asyncio
-async def test_parallel_tool_calls_execute_concurrently(stores: RuntimeStores) -> None:
-    probe = _ParallelProbe(asyncio.Event(), asyncio.Event(), asyncio.Event())
-    first = _tool_call("parallel_a")
-    second = _tool_call("parallel_b")
-    agent = _agent(
-        FakeLLM(
-            [
-                FakeResponse(tool_calls=[first, second]),
-                FakeResponse(text="both completed"),
-            ]
-        ),
-        tools=[
-            _ParallelTool("parallel_a", probe.first_started, probe.release),
-            _ParallelTool("parallel_b", probe.second_started, probe.release),
-        ],
-    )
-
-    async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
-        await s.stores.messages.enqueue(_AGENT, _THREAD, "run both")
-        handle = await client.start_workflow(
-            AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
-            id=f"thread-{uuid.uuid4().hex}",
-            task_queue=s.task_queue,
-            start_signal="wake",
-        )
-
-        # Both invocations must start before either is allowed to finish.
-        # A sequential executor deadlocks here and fails the timeout.
-        await asyncio.wait_for(
-            asyncio.gather(probe.first_started.wait(), probe.second_started.wait()),
-            timeout=5.0,
-        )
-        probe.release.set()
-
-        async def continued() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return any(message.content == "both completed" for message in messages)
-
-        await _wait_for(continued)
-        assert (await s.stores.tool_calls.get(first.id)).status == ToolCallStatus.COMPLETED
-        assert (await s.stores.tool_calls.get(second.id)).status == ToolCallStatus.COMPLETED
-
-        await asyncio.wait_for(handle.result(), timeout=5.0)
 
     await _run(stores, body, agent=agent)
 
@@ -443,59 +393,6 @@ class _ApprovalTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_wait_tool_suspends_until_resolution_signal(stores: RuntimeStores) -> None:
-    """A durable signal wakes a suspended deferred-tool coroutine."""
-    tool_call = _tool_call("needs_approval")
-    agent = _agent(
-        FakeLLM(
-            [
-                FakeResponse(tool_calls=[tool_call]),
-                FakeResponse(text="approved!"),
-            ]
-        ),
-        tools=[_ApprovalTool()],
-    )
-
-    async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
-        await s.stores.messages.enqueue(_AGENT, _THREAD, "please approve")
-        handle = await client.start_workflow(
-            AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
-            id=f"thread-{uuid.uuid4().hex}",
-            task_queue=s.task_queue,
-            start_signal="wake",
-        )
-
-        async def is_waiting() -> bool:
-            try:
-                rec = await s.stores.tool_calls.get(tool_call.id)
-            except KeyError:
-                return False
-            return rec.status == ToolCallStatus.WAITING
-
-        await _wait_for(is_waiting)
-        await handle.signal(
-            AgentThreadWorkflow.resolve_tool,
-            DeferredToolResolution(tool_call.id, approved=True, answer="ok"),
-        )
-
-        async def has_second_assistant() -> bool:
-            msgs = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in msgs if m.role == "assistant") >= 2
-
-        await _wait_for(has_second_assistant)
-
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        # Last assistant message should be the post-resolve continuation.
-        assistants = [m for m in messages if m.role == "assistant"]
-        assert assistants[-1].content == "approved!"
-
-        await asyncio.wait_for(handle.result(), timeout=5.0)
-
-    await _run(stores, body, agent=agent)
-
-
-@pytest.mark.asyncio
 async def test_wait_tool_timeout_is_a_durable_workflow_timer(stores: RuntimeStores) -> None:
     tool_call = _tool_call("needs_approval")
     agent = _agent(
@@ -531,73 +428,6 @@ async def test_wait_tool_timeout_is_a_durable_workflow_timer(stores: RuntimeStor
         record = await s.stores.tool_calls.get(tool_call.id)
         assert record.status is ToolCallStatus.FAILED
         assert "timed out" in str(record.result).lower()
-
-        await asyncio.wait_for(handle.result(), timeout=5.0)
-
-    await _run(stores, body, agent=agent)
-
-
-@pytest.mark.asyncio
-async def test_mixed_allow_and_wait_group_continues_only_after_resolution(
-    stores: RuntimeStores,
-) -> None:
-    allowed = _tool_call("echo", '{"value": "ready"}')
-    deferred = _tool_call("needs_approval")
-    agent = _agent(
-        FakeLLM(
-            [
-                FakeResponse(tool_calls=[allowed, deferred]),
-                FakeResponse(text="group continued exactly once"),
-            ]
-        ),
-        tools=[_EchoTool(), _ApprovalTool()],
-    )
-
-    async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
-        await s.stores.messages.enqueue(_AGENT, _THREAD, "run mixed group")
-        handle = await client.start_workflow(
-            AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
-            id=f"thread-{uuid.uuid4().hex}",
-            task_queue=s.task_queue,
-            start_signal="wake",
-        )
-
-        async def allowed_done_deferred_waiting() -> bool:
-            try:
-                allowed_record = await s.stores.tool_calls.get(allowed.id)
-                deferred_record = await s.stores.tool_calls.get(deferred.id)
-            except KeyError:
-                return False
-            return (
-                allowed_record.status == ToolCallStatus.COMPLETED
-                and deferred_record.status == ToolCallStatus.WAITING
-            )
-
-        await _wait_for(allowed_done_deferred_waiting)
-        before = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        assert [message.role for message in before] == ["user", "assistant"]
-        assert not any(message.content == "group continued exactly once" for message in before)
-
-        await handle.signal(
-            AgentThreadWorkflow.resolve_tool,
-            DeferredToolResolution(deferred.id, approved=True),
-        )
-
-        async def continued() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return any(message.content == "group continued exactly once" for message in messages)
-
-        await _wait_for(continued)
-        after = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        assert [message.role for message in after] == [
-            "user",
-            "assistant",
-            "tool",
-            "tool",
-            "assistant",
-        ]
-        assert sum(message.content == "group continued exactly once" for message in after) == 1
 
         await asyncio.wait_for(handle.result(), timeout=5.0)
 

@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from uuid import uuid4
 
 import pytest
+from temporalio import activity
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
@@ -102,3 +103,15 @@ class Host:
     async def stop(self) -> None:
         for worker in self.workers:
             await worker.shutdown()
+
+
+def lose_first_turn_heartbeats(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The first attempt of a turn stops beating, as if its worker had died."""
+    deliver = activity.heartbeat
+
+    def heartbeat(*details: object) -> None:
+        info = activity.info()
+        if info.activity_type != "run_turn" or info.attempt > 1:
+            deliver(*details)
+
+    monkeypatch.setattr(activity, "heartbeat", heartbeat)

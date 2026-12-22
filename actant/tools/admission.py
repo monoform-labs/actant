@@ -65,6 +65,11 @@ class ToolResolution:
             "payload": self.payload,
         }
 
+    def output(self) -> JSONObject:
+        """The result of a tool with nothing of its own to do. ``payload`` cannot speak for
+        the person: ``approved`` and ``answer`` stand."""
+        return {**self.payload, "approved": self.approved, "answer": self.answer}
+
 
 @dataclass(frozen=True)
 class ToolDecision:

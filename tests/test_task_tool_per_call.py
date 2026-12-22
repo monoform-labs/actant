@@ -11,6 +11,7 @@ handle it can supervise instead of stopping until the subagent is done.
 
 from __future__ import annotations
 
+from actant.runtime.types.threads import ThreadLinks
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities.context import ActivityContext
 from runtime_fixtures import static_agents
@@ -63,6 +64,7 @@ class _CapturingSpawner:
         message: str,
         context: JSONObject,
         parent_thread_id: str,
+        parent_run_id: str | None,
     ) -> str:
         self.spawns.append(
             _RecordedSpawn(
@@ -270,7 +272,7 @@ async def test_the_parent_passed_at_thread_start_reaches_the_call_context(
 ) -> None:
     from actant.runtime.temporal.activities.tools import ToolActivities
 
-    await stores.threads.get_or_create("demo", "child", parent_thread_id="root")
+    await stores.threads.get_or_create("demo", "child", ThreadLinks(parent_thread_id="root"))
     record = _FakeCall(id="tc-9", thread_id="child")
     ctx = await ToolActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({}))

@@ -255,7 +255,7 @@ using sequential labels in production.
 `send` stores the message, then wakes the thread's workflow, starting it if it is closed.
 A send that raises can be made again: pass a `key`, and the thread takes one message
 however often it is sent. Should the sender stop between the two steps, a worker wakes the
-thread after `wake_unanswered_s`. Messages arriving while a run is active stay queued until
+thread after `attend_every_s`. Messages arriving while a run is active stay queued until
 the next run. Set `TemporalRuntimeConfig(interleave_inbox=True)` to hand them to
 the model on the run's next turn instead: they land after that turn's tool
 results, so the model never sees a user message between a tool call and its
@@ -288,7 +288,7 @@ subagent's result, pass `wake_cancelled=False`: a cancelled thread keeps it and 
 await thread.resolve(tool_call_id, approved=True, answer="Approved")
 ```
 
-Resolution durably signals the owning thread workflow. See
+The answer is stored on the call, then the thread's workflow is signalled to read it. See
 [pauses and deferred work](pauses-and-resume.md) for the full lifecycle.
 
 ## Workflow lifecycle

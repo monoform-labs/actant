@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import replace
 from datetime import timedelta
 from typing import Any, cast
 
@@ -37,19 +38,24 @@ from actant.runtime.stores.postgres.models import (
 )
 from actant.runtime.interfaces.stores import RunClosedError
 from actant.runtime.types.session import PartKind
-from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.postgres import SQLAlchemySandboxStore
 from actant.runtime.types.threads import (
+    ABANDONED,
     AgentRun,
     AgentThread,
     MessageRecord,
     RunStatus,
+    StoredTurn,
+    ThreadLinks,
     ThreadStatus,
 )
 from actant.tools.calls import TERMINAL, ToolCallRecord, ToolCallStatus
 
 #: The result an open tool call of a cancelled run is closed with: it ran to no completion.
 CANCELLED_RESULT = {"status": "cancelled", "reason": "session_cancelled"}
+
+#: How long after it was last touched a thread is still looked after.
+ATTENDED_FOR = timedelta(days=1)
 
 _THREAD_STATUS = {
     RunStatus.FAILED: ThreadStatus.FAILED,
@@ -62,56 +68,53 @@ class SQLAlchemyThreadStore:
         self.session_factory = session_factory
 
     async def get_or_create(
-        self,
-        agent_id: str,
-        thread_id: str,
-        *,
-        task_queue: str | None = None,
-        parent_thread_id: str | None = None,
-        sandbox_id: str | None = None,
-        sandbox_access: SandboxAccess | None = None,
+        self, agent_id: str, thread_id: str, links: ThreadLinks | None = None
     ) -> AgentThread:
         async with self.session_factory() as session:
             async with session.begin():
-                thread = await _get_or_create_thread(session, agent_id, thread_id)
-                thread.task_queue = task_queue or thread.task_queue
-                thread.parent_thread_id = thread.parent_thread_id or parent_thread_id
-                thread.sandbox_id = thread.sandbox_id or sandbox_id
-                if thread.sandbox_user is None:
-                    set_thread_access(thread, sandbox_access)
+                thread = await _linked_thread(session, agent_id, thread_id, links)
                 return thread_from_row(thread)
 
-    async def unanswered(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
+    async def unattended(self, task_queue: str, *, older_than_s: float) -> list[AgentThread]:
         T, M, R = ActantThreadModel, ActantMessageModel, ActantRunModel
-        run_since = exists().where(
-            R.agent_id == M.agent_id, R.thread_id == M.thread_id, R.created_at >= M.created_at
-        )
-        waiting = exists().where(
+        before = func.now() - timedelta(seconds=older_than_s)
+        since = func.now() - ATTENDED_FOR
+        unread = exists().where(
             M.agent_id == T.agent_id,
             M.thread_id == T.thread_id,
             M.position.is_(None),
-            M.created_at < func.now() - timedelta(seconds=older_than_s),
-            ~run_since,
+            M.run_id.is_(None),
+            M.created_at.between(since, before),
+        )
+        unsettled = exists().where(
+            R.agent_id == T.agent_id,
+            R.thread_id == T.thread_id,
+            R.settled_at.is_(None),
+            R.updated_at.between(since, before),
         )
         async with self.session_factory() as session:
             rows = await session.scalars(
-                select(T).where(T.task_queue == task_queue, T.active_run_id.is_(None), waiting)
+                select(T).where(T.task_queue == task_queue, or_(unread, unsettled))
             )
             return [thread_from_row(row) for row in rows]
 
     async def cancel(self, agent_id: str, thread_id: str) -> str | None:
+        R = ActantRunModel
         async with self.session_factory() as session:
             async with session.begin():
                 thread = await _lock_thread(session, agent_id, thread_id)
                 if thread is None:
                     raise KeyError(thread_id)
-                run_id = thread.active_run_id
-                run = await session.get(ActantRunModel, run_id) if run_id else None
-                if run is not None:
-                    await _finish_run(session, thread, run, RunStatus.CANCELLED, None)
+                await _end_open_run(session, thread, RunStatus.CANCELLED, None)
                 for message_id in await session.scalars(_queued(agent_id, thread_id)):
-                    await _take(session, message_id, turn_id=None)
-                return run_id if run is not None else None
+                    await _take(session, message_id)
+                return await session.scalar(
+                    select(R.run_id)
+                    .where(R.agent_id == agent_id, R.thread_id == thread_id)
+                    .where(R.status == RunStatus.CANCELLED.value, R.settled_at.is_(None))
+                    .order_by(R.created_at.desc())
+                    .limit(1)
+                )
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread:
         async with self.session_factory() as session:
@@ -162,13 +165,20 @@ class SQLAlchemyRunStore:
             async with session.begin():
                 return await _open_run(session, agent_id, thread_id, run_id, max_turns)
 
+    async def wanted(self, agent_id: str, thread_id: str, run_id: str) -> bool:
+        unread = _queued(agent_id, thread_id).where(ActantMessageModel.run_id.is_(None))
+        opened = select(ActantRunModel.run_id).where(ActantRunModel.run_id == run_id)
+        async with self.session_factory() as session:
+            return bool(await session.scalar(select(or_(unread.exists(), opened.exists()))))
+
     async def create_for_queued(
         self, agent_id: str, thread_id: str, *, run_id: str, max_turns: int
     ) -> AgentRun | None:
         async with self.session_factory() as session:
             async with session.begin():
                 await _lock_thread(session, agent_id, thread_id)
-                queued = await session.scalar(_queued(agent_id, thread_id).limit(1))
+                unread = _queued(agent_id, thread_id).where(ActantMessageModel.run_id.is_(None))
+                queued = await session.scalar(unread.limit(1))
                 if queued is None and await session.get(ActantRunModel, run_id) is None:
                     return None
                 return await _open_run(session, agent_id, thread_id, run_id, max_turns)
@@ -188,7 +198,7 @@ class SQLAlchemyRunStore:
         tool_calls: Sequence[ToolCallRecord],
         *,
         reminder: str | None = None,
-    ) -> bool:
+    ) -> StoredTurn | None:
         async with self.session_factory() as session:
             async with session.begin():
                 thread, run = await _lock_open_run(session, run_id)
@@ -203,16 +213,35 @@ class SQLAlchemyRunStore:
                     .limit(1)
                 )
                 if stored is not None:
-                    return False
-                _add_message(session, run.agent_id, run.thread_id, turn_id, answer)
-                session.add_all(tool_call_row(call) for call in tool_calls)
+                    return None
+                turn = await _add_calls(session, answer, tool_calls)
+                _add_message(session, run.agent_id, run.thread_id, turn_id, turn.answer)
                 if reminder is not None:
                     await session.flush()  # the answer's place comes first
                     nudge = Message(role="user", content=reminder)
                     _add_message(session, run.agent_id, run.thread_id, turn_id, nudge)
                 thread.turn_count += 1
                 run.turn_count += 1
-                return True
+                return turn
+
+    async def unsettled(self, agent_id: str, thread_id: str) -> list[AgentRun]:
+        R = ActantRunModel
+        async with self.session_factory() as session:
+            rows = await session.scalars(
+                select(R)
+                .where(R.agent_id == agent_id, R.thread_id == thread_id, R.settled_at.is_(None))
+                .order_by(R.created_at)
+            )
+            return [run_from_row(row) for row in rows]
+
+    async def settle(self, run_id: str) -> None:
+        async with self.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(ActantRunModel)
+                    .where(ActantRunModel.run_id == run_id)
+                    .values(settled_at=func.now())
+                )
 
     async def list_for_thread(self, agent_id: str, thread_id: str) -> list[AgentRun]:
         async with self.session_factory() as session:
@@ -279,10 +308,11 @@ class SQLAlchemyMessageStore:
         tag: str | None = None,
         key: str | None = None,
         wake_cancelled: bool = True,
+        links: ThreadLinks | None = None,
     ) -> bool:
         async with self.session_factory() as session:
             async with session.begin():
-                thread = await _get_or_create_thread(session, agent_id, thread_id)
+                thread = await _linked_thread(session, agent_id, thread_id, links)
                 queue = wake_cancelled or thread.status != ThreadStatus.CANCELLED.value
                 if key is not None:
                     sent = await session.scalar(
@@ -320,7 +350,7 @@ class SQLAlchemyMessageStore:
             async with session.begin():
                 await _lock_open_run(session, run_id)
                 for message in messages:
-                    await _take(session, message.id, turn_id=turn_id)
+                    await _take(session, message.id, run_id=run_id, turn_id=turn_id)
 
     async def append_compaction(
         self, agent_id: str, thread_id: str, block: CompactionBlock
@@ -377,8 +407,13 @@ class SQLAlchemyMessageStore:
             return await self._transcript(agent_id, thread_id)
         block = compaction_of(message_from_header(latest))
         kept = block.kept if block is not None else []
+        # Not its own place: a message stored while the summary was being written comes
+        # before it, unread by it.
+        read = select(M.position).where(M.message_id == (block.seen if block else None))
+        after = func.coalesce(read.scalar_subquery(), latest.position)
+        kept = [*kept, latest.message_id]
         return await self._transcript(
-            agent_id, thread_id, or_(M.position >= latest.position, M.message_id.in_(kept))
+            agent_id, thread_id, or_(M.position > after, M.message_id.in_(kept))
         )
 
     async def _transcript(
@@ -455,31 +490,23 @@ class SQLAlchemyToolCallStore:
                     raise KeyError(tc_id)
                 return False
 
-    async def finish_waiting(
-        self,
-        tc_id: str,
-        status: ToolCallStatus,
-        *,
-        result: object,
-    ) -> bool:
-        async with self.session_factory() as session:
-            async with session.begin():
-                outcome = await session.execute(
-                    update(ActantToolCallModel)
-                    .where(
-                        ActantToolCallModel.tool_call_id == tc_id,
-                        ActantToolCallModel.status == ToolCallStatus.WAITING.value,
-                    )
-                    .values(status=status.value, result=result)
-                )
-                return cast(CursorResult[object], outcome).rowcount == 1
-
     async def get(self, tc_id: str) -> ToolCallRecord:
         async with self.session_factory() as session:
             tc = await session.get(ActantToolCallModel, tc_id)
             if tc is None:
                 raise KeyError(tc_id)
             return tool_call_from_row(tc)
+
+    async def answer(self, tc_id: str, resolution: JSONObject) -> None:
+        C = ActantToolCallModel
+        async with self.session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    update(C)
+                    .where(C.tool_call_id == tc_id, C.status == ToolCallStatus.WAITING.value)
+                    .where(C.resolution.is_(None))
+                    .values(resolution=resolution)
+                )
 
     async def get_group(self, group_id: str) -> list[ToolCallRecord]:
         async with self.session_factory() as session:
@@ -543,6 +570,23 @@ async def _get_thread(
     )
 
 
+async def _linked_thread(
+    session: AsyncSession, agent_id: str, thread_id: str, links: ThreadLinks | None
+) -> ActantThreadModel:
+    """The thread's row, held, with ``links`` recorded. A cancel ends the parent's run, then
+    stops the children it can see: with that run held open here, this is one of them."""
+    links = links or ThreadLinks()
+    if links.parent_run_id is not None:
+        await _lock_open_run(session, links.parent_run_id)
+    thread = await _get_or_create_thread(session, agent_id, thread_id)
+    thread.task_queue = links.task_queue or thread.task_queue
+    thread.parent_thread_id = thread.parent_thread_id or links.parent_thread_id
+    thread.sandbox_id = thread.sandbox_id or links.sandbox_id
+    if thread.sandbox_user is None:
+        set_thread_access(thread, links.sandbox_access)
+    return thread
+
+
 async def _get_or_create_thread(
     session: AsyncSession, agent_id: str, thread_id: str
 ) -> ActantThreadModel:
@@ -589,6 +633,7 @@ async def _open_run(
     thread = await _get_or_create_thread(session, agent_id, thread_id)
     run = await session.get(ActantRunModel, run_id)
     if run is None:
+        await _end_open_run(session, thread, RunStatus.FAILED, ABANDONED)
         opened = AgentRun(id=run_id, agent_id=agent_id, thread_id=thread_id, max_turns=max_turns)
         run = ActantRunModel(
             run_id=run_id,
@@ -597,14 +642,32 @@ async def _open_run(
             status=opened.status.value,
             turn_count=0,
             max_turns=max_turns,
-            created_at=func.clock_timestamp(),  # under the lock: after every message it opens for
+            created_at=func.clock_timestamp(),  # under the lock: in the order opened
         )
         session.add(run)
         await session.flush()
         await session.refresh(run)
         thread.active_run_id = run_id
         thread.status = ThreadStatus.ACTIVE.value
+        M = ActantMessageModel
+        await session.execute(
+            update(M)
+            .where(M.agent_id == agent_id, M.thread_id == thread_id, M.position.is_(None))
+            .values(run_id=run_id)
+        )
     return run_from_row(run)
+
+
+async def _end_open_run(
+    session: AsyncSession, thread: ActantThreadModel, status: RunStatus, stop_reason: str | None
+) -> None:
+    """End the held thread's open run, if it has one."""
+    if thread.active_run_id is None:
+        return
+    run = await session.get(ActantRunModel, thread.active_run_id, populate_existing=True)
+    if run is not None and run.status == RunStatus.ACTIVE.value:
+        await _finish_run(session, thread, run, status, stop_reason)
+        await session.flush()
 
 
 async def _finish_run(
@@ -644,10 +707,10 @@ async def _finish_run(
             call.result if call.result is not None else {"error": "No result"},
         )
     opened_for = _queued(run.agent_id, run.thread_id).where(
-        ActantMessageModel.created_at <= run.created_at
+        ActantMessageModel.run_id == run.run_id
     )
     for message_id in await session.scalars(opened_for):
-        await _take(session, message_id, turn_id=None)
+        await _take(session, message_id, run_id=run.run_id)
     if thread.active_run_id == run.run_id:
         thread.active_run_id = None
         thread.status = _THREAD_STATUS.get(status, ThreadStatus.IDLE).value
@@ -662,15 +725,47 @@ def _queued(agent_id: str, thread_id: str) -> Select[tuple[str]]:
     )
 
 
-async def _take(session: AsyncSession, message_id: str | None, *, turn_id: str | None) -> None:
+async def _take(
+    session: AsyncSession,
+    message_id: str | None,
+    *,
+    run_id: str | None = None,
+    turn_id: str | None = None,
+) -> None:
     await session.execute(
         update(ActantMessageModel)
         .where(
             ActantMessageModel.message_id == message_id,
             ActantMessageModel.position.is_(None),
         )
-        .values(position=MESSAGE_POSITION.next_value(), turn_id=turn_id)
+        .values(position=MESSAGE_POSITION.next_value(), run_id=run_id, turn_id=turn_id)
     )
+
+
+async def _add_calls(
+    session: AsyncSession, answer: Message, tool_calls: Sequence[ToolCallRecord]
+) -> StoredTurn:
+    """Add the answer's calls. An id that names another call is replaced by one that does
+    not: some providers count from zero in every reply."""
+    records = [await _add_call(session, call) for call in tool_calls]
+    asked = [
+        replace(call, id=record.id)
+        for call, record in zip(answer.tool_calls or [], records, strict=True)
+    ]
+    return StoredTurn(replace(answer, tool_calls=asked) if asked else answer, records)
+
+
+async def _add_call(session: AsyncSession, call: ToolCallRecord) -> ToolCallRecord:
+    C = ActantToolCallModel
+    values = {
+        column.key: value
+        for column in C.__table__.columns
+        if (value := getattr(tool_call_row(call), column.key)) is not None
+    }
+    added = await session.scalar(
+        insert(C).values(values).on_conflict_do_nothing().returning(C.tool_call_id)
+    )
+    return call if added else await _add_call(session, replace(call, id=new_id("call")))
 
 
 def _add_message(

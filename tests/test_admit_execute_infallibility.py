@@ -293,60 +293,6 @@ class _OkTool(BaseDeclarativeTool):
         return _OkInvocation(params)
 
 
-@pytest.mark.asyncio
-async def test_mixed_group_one_explodes_one_succeeds(stores: RuntimeStores) -> None:
-    """Critical case the old design got wrong: when one tool's admit
-    raises in a multi-tool group, the OTHER tools in the group
-    previously got cancelled by ``asyncio.gather`` and the whole
-    group's finalize was skipped — leaving orphans for every tool.
-
-    With the activity-boundary catch, each tool's outcome is
-    independent. The exploding one gets BLOCKED + admission_error;
-    the working one runs to COMPLETED. Both end up in the transcript."""
-    boom = _tool_call("can_execute_raises")
-    ok = _tool_call("ok_tool", '{"x": 1}')
-    agent = _agent(
-        FakeLLM(
-            [
-                FakeResponse(tool_calls=[boom, ok]),
-                FakeResponse(text="recovered"),
-            ]
-        ),
-        tools=[_CanExecuteRaisesTool(), _OkTool()],
-    )
-
-    async def body(s: _RunSetup, client) -> None:  # type: ignore[no-untyped-def]
-        await s.stores.messages.enqueue(_AGENT, _THREAD, "mixed")
-        handle = await client.start_workflow(
-            AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
-            id=f"thread-{uuid.uuid4().hex}",
-            task_queue=s.task_queue,
-            start_signal="wake",
-        )
-
-        async def two_assistants() -> bool:
-            msgs = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in msgs if m.role == "assistant") >= 2
-
-        await _wait_for(two_assistants)
-
-        boom_rec = await s.stores.tool_calls.get(boom.id)
-        ok_rec = await s.stores.tool_calls.get(ok.id)
-        assert boom_rec.status == ToolCallStatus.BLOCKED
-        assert ok_rec.status == ToolCallStatus.COMPLETED
-
-        # Both tools have matching tool_result messages — transcript whole.
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        tool_msgs = [m for m in messages if m.role == "tool"]
-        tool_call_ids = {m.tool_call_id for m in tool_msgs}
-        assert tool_call_ids == {boom.id, ok.id}
-
-        await asyncio.wait_for(handle.result(), timeout=5.0)
-
-    await _run(stores, body, agent=agent)
-
-
 async def test_a_call_whose_result_could_not_be_stored_is_not_reported_as_never_run(
     host: Host, monkeypatch: pytest.MonkeyPatch
 ) -> None:

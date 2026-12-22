@@ -30,6 +30,8 @@ class TemporalRuntimeActivities:
             self.tools.finalize_tool_group,
             self.runs.finalize_run,
             self.runs.notify_run_completed,
+            self.runs.unsettled_runs,
+            self.runs.settle_run,
             self.threads.apply_thread_cancellation,
         ]
 

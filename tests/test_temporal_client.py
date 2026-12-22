@@ -119,40 +119,6 @@ async def _run(
             await test(_RunSetup(env=env, stores=stores, runtime=runtime, task_queue=task_queue))
 
 
-@pytest.mark.asyncio
-async def test_temporal_client_send_message_signals_existing_workflow(
-    stores: RuntimeStores,
-) -> None:
-    agent = _agent(FakeLLM([FakeResponse(text="one"), FakeResponse(text="two")]))
-
-    async def body(s: _RunSetup) -> None:
-        await s.runtime.send_message(_AGENT, _THREAD, "first")
-
-        async def one_assistant() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in messages if m.role == "assistant") >= 1
-
-        await _wait_for(one_assistant)
-        await s.runtime.send_message(_AGENT, _THREAD, "second")
-
-        async def two_assistants() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in messages if m.role == "assistant") >= 2
-
-        await _wait_for(two_assistants)
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        assert [(m.role, m.content) for m in messages] == [
-            ("user", "first"),
-            ("assistant", "one"),
-            ("user", "second"),
-            ("assistant", "two"),
-        ]
-
-        await s.runtime.cancel_thread(_AGENT, _THREAD)
-
-    await _run(stores, body, agent=agent)
-
-
 class _ApprovalInvocation(BaseToolInvocation[JSONObject, object]):
     async def execute(self) -> ToolResult:  # pragma: no cover - WAIT only
         return ToolResult.ok({"never": True})
@@ -189,60 +155,6 @@ class _ApprovalTool(BaseDeclarativeTool):
 
     async def build(self, params: JSONObject, ctx: CallContext) -> _ApprovalInvocation:
         return _ApprovalInvocation(params)
-
-
-@pytest.mark.asyncio
-async def test_temporal_client_resolves_deferred_tool_call(stores: RuntimeStores) -> None:
-    tool_call = _tool_call("needs_approval")
-    agent = _agent(
-        FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="approved!")]),
-        tools=[_ApprovalTool()],
-    )
-
-    async def body(s: _RunSetup) -> None:
-        await s.runtime.send_message(_AGENT, _THREAD, "please approve")
-
-        async def is_waiting() -> bool:
-            try:
-                record = await s.stores.tool_calls.get(tool_call.id)
-            except KeyError:
-                return False
-            return record.status == ToolCallStatus.WAITING
-
-        await _wait_for(is_waiting)
-        await s.runtime.resolve_tool_call(
-            _AGENT,
-            _THREAD,
-            tool_call.id,
-            approved=True,
-            answer="ok",
-            payload={"source": "test"},
-        )
-
-        async def post_resolution_assistant() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in messages if m.role == "assistant") >= 2
-
-        await _wait_for(post_resolution_assistant)
-        record = await s.stores.tool_calls.get(tool_call.id)
-        assert record.status == ToolCallStatus.COMPLETED
-        assert record.result == {
-            "result": {
-                "resolved_call_id": tool_call.id,
-                "approved": True,
-                "answer": "ok",
-                "payload": {"source": "test"},
-            },
-            "tool_call_id": tool_call.id,
-        }
-
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]
-        assert messages[-1].content == "approved!"
-
-        await s.runtime.cancel_thread(_AGENT, _THREAD)
-
-    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
@@ -293,47 +205,6 @@ async def test_function_tool_approval_uses_the_existing_deferred_workflow(
             "tool_call_id": tool_call.id,
         }
         assert publications == ["Launch"]
-        await s.runtime.cancel_thread(_AGENT, _THREAD)
-
-    await _run(stores, body, agent=agent)
-
-
-@pytest.mark.asyncio
-async def test_duplicate_resolutions_use_the_first_signal(stores: RuntimeStores) -> None:
-    tool_call = _tool_call("needs_approval")
-    agent = _agent(
-        FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="done")]),
-        tools=[_ApprovalTool()],
-    )
-
-    async def body(s: _RunSetup) -> None:
-        await s.runtime.send_message(_AGENT, _THREAD, "please approve")
-
-        async def is_waiting() -> bool:
-            try:
-                return (
-                    await s.stores.tool_calls.get(tool_call.id)
-                ).status is ToolCallStatus.WAITING
-            except KeyError:
-                return False
-
-        await _wait_for(is_waiting)
-        await s.runtime.resolve_tool_call(
-            _AGENT, _THREAD, tool_call.id, approved=True, answer="first"
-        )
-        await s.runtime.resolve_tool_call(
-            _AGENT, _THREAD, tool_call.id, approved=False, answer="second"
-        )
-
-        async def is_terminal() -> bool:
-            return (await s.stores.tool_calls.get(tool_call.id)).status is ToolCallStatus.COMPLETED
-
-        await _wait_for(is_terminal)
-        record = await s.stores.tool_calls.get(tool_call.id)
-        assert isinstance(record.result, dict)
-        assert record.result["result"]["approved"] is True
-        assert record.result["result"]["answer"] == "first"
-
         await s.runtime.cancel_thread(_AGENT, _THREAD)
 
     await _run(stores, body, agent=agent)

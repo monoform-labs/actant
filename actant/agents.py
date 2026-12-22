@@ -10,6 +10,7 @@ from actant.llm.base import LLMClient
 from actant.llm.messages import Message
 from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import SandboxSpec
+from actant.tools.base import Tool
 from actant.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
@@ -55,6 +56,12 @@ class AgentDefinition:
         if not self.llm.supports_allowed_tools:
             raise ValueError(f"{type(self.llm).__name__} cannot honour final_tools")
 
+    def tool(self, name: str) -> Tool | None:
+        """The tool this agent may use by that name, whatever the model asks for."""
+        if self.tool_allowlist and name not in self.tool_allowlist:
+            return None
+        return self.tools.get(name)
+
     async def complete(
         self,
         messages: Sequence[Message],
@@ -63,7 +70,7 @@ class AgentDefinition:
         final_turn: bool = False,
     ) -> Message:
         if final_turn and self.final_tools:
-            return await self.llm.complete(
+            answer = await self.llm.complete(
                 self.persona,
                 [
                     *messages,
@@ -76,6 +83,10 @@ class AgentDefinition:
                 listener,
                 allowed_tools=self.final_tools,
             )
+            called = {call.function.name for call in answer.tool_calls or []}
+            if not called or not called <= set(self.final_tools):
+                raise ValueError(f"the last turn must call only {list(self.final_tools)}")
+            return answer
         return await self.llm.complete(
             self.persona,
             list(messages),

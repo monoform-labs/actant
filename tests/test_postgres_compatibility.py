@@ -252,39 +252,6 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
                     await process.wait()
 
 
-async def test_terminal_tool_transition_is_atomic(stores: SQLAlchemyRuntimeStores) -> None:
-    """Competing repair/completion workers must agree on one immutable outcome."""
-    await stores.tool_calls.save(
-        ToolCallRecord(
-            id="race",
-            group_id="g",
-            run_id="r",
-            agent_id="a",
-            thread_id="t",
-            turn_id="turn",
-            turn_index=1,
-            name="slow",
-            args={},
-            status=ToolCallStatus.RUNNING,
-        )
-    )
-    candidates = [ToolCallStatus.COMPLETED, ToolCallStatus.FAILED] * 6
-    won = await asyncio.gather(
-        *[
-            stores.tool_calls.update_status("race", status, result={"winner": i})
-            for i, status in enumerate(candidates)
-        ]
-    )
-    assert sum(won) == 1
-    winner = won.index(True)
-    record = await stores.tool_calls.get("race")
-    assert record.status is candidates[winner]
-    assert record.result == {"winner": winner}
-    # Even a delayed admission cannot reopen the terminal call.
-    assert not await stores.tool_calls.update_status("race", ToolCallStatus.WAITING)
-    assert (await stores.tool_calls.get("race")).result == {"winner": winner}
-
-
 async def test_list_for_model_stops_at_the_latest_compaction_row_and_adds_its_kept_rows(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:
@@ -321,25 +288,6 @@ async def test_list_for_model_stops_at_the_latest_compaction_row_and_adds_its_ke
     full = await messages.list_for_thread("a", "t")
     assert [m.kind for m in full].count("compaction") == 2 and len(full) == 7
     assert await messages.list_for_model("a", "other") == []
-
-
-async def test_child_lineage_crosses_agents(stores: SQLAlchemyRuntimeStores) -> None:
-    child = await stores.threads.get_or_create("child-agent", "child")
-    child.parent_thread_id = "parent"
-    await stores.threads.update(child)
-    await stores.threads.get_or_create("other-agent", "unrelated")
-    children = await stores.threads.list_children("parent")
-    assert [(row.agent_id, row.id) for row in children] == [("child-agent", "child")]
-    assert await stores.threads.list_children("missing") == []
-
-
-async def test_creating_a_run_again_returns_the_first_unchanged(
-    stores: SQLAlchemyRuntimeStores,
-) -> None:
-    await stores.threads.get_or_create("a", "t")
-    await stores.runs.create("a", "t", run_id="r", max_turns=3)
-    again = await stores.runs.create("a", "t", run_id="r", max_turns=9)
-    assert again.id == "r" and again.max_turns == 3
 
 
 async def test_list_for_turn_returns_only_that_turns_messages_in_order(

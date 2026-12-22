@@ -6,7 +6,10 @@ tool-call state to applications without replaying workflow history.
 
 from __future__ import annotations
 
+import math
+import re
 from datetime import UTC, datetime
+from typing import Any, cast
 
 from sqlalchemy import (
     BigInteger,
@@ -37,6 +40,41 @@ class ActantRuntimeBase(DeclarativeBase):
 
 
 MESSAGE_POSITION = Sequence("actant_message_position")
+_UNSTORABLE = re.compile("[\x00\ud800-\udfff]")
+
+
+def storable(value: Any) -> Any:
+    """``value`` as Postgres can hold it. A tool's output may be any bytes read as text: a NUL
+    or half a surrogate pair becomes U+FFFD, and a number that is not finite its name."""
+    if isinstance(value, str):
+        return _UNSTORABLE.sub("\ufffd", value)
+    if isinstance(value, float) and not math.isfinite(value):
+        return str(value)
+    if isinstance(value, dict):
+        return {storable(name): storable(item) for name, item in value.items()}
+    if isinstance(value, list | tuple):
+        return [storable(item) for item in value]
+    return value
+
+
+class StoredText(TypeDecorator[str]):
+    """Text someone else wrote, made :func:`storable`."""
+
+    impl = Text
+    cache_ok = True
+
+    def process_bind_param(self, value: str | None, dialect: Dialect) -> str | None:
+        return cast(str | None, storable(value))
+
+
+class StoredJSONB(TypeDecorator[Any]):
+    """JSON someone else wrote, made :func:`storable`."""
+
+    impl = JSONB(none_as_null=True)
+    cache_ok = True
+
+    def process_bind_param(self, value: Any, dialect: Dialect) -> Any:
+        return storable(value)
 
 
 class BlocksJSONB(TypeDecorator[list[Block]]):
@@ -49,7 +87,7 @@ class BlocksJSONB(TypeDecorator[list[Block]]):
         return (
             None
             if value is None
-            else BLOCKS.dump_python(BLOCKS.validate_python(value), mode="json")
+            else storable(BLOCKS.dump_python(BLOCKS.validate_python(value), mode="json"))
         )
 
     def process_result_value(self, value: object, dialect: Dialect) -> list[Block] | None:
@@ -98,7 +136,10 @@ class ActantRunModel(ActantRuntimeBase):
     status: Mapped[str] = mapped_column(Text, nullable=False)
     turn_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     max_turns: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("25"))
-    stop_reason: Mapped[str | None] = mapped_column(Text)
+    stop_reason: Mapped[str | None] = mapped_column(StoredText)
+    # When its parent had been told and its cancel cleaned up. NULL on a run that has ended:
+    # that is still owed.
+    settled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -107,6 +148,17 @@ class ActantRunModel(ActantRuntimeBase):
         nullable=False,
         server_default=func.now(),
         onupdate=lambda: datetime.now(UTC),
+    )
+
+    __table_args__ = (
+        Index("ix_actant_runs_unsettled", "updated_at", postgresql_where=settled_at.is_(None)),
+        Index(
+            "ix_actant_runs_open",
+            "agent_id",
+            "thread_id",
+            unique=True,
+            postgresql_where=status == "active",
+        ),
     )
 
 
@@ -122,6 +174,8 @@ class ActantMessageModel(ActantRuntimeBase):
     key: Mapped[str | None] = mapped_column(Text)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
     thread_id: Mapped[str] = mapped_column(Text, nullable=False)
+    # The run it was read by, or was opened for: a queued message with none is owed a run.
+    run_id: Mapped[str | None] = mapped_column(Text)
     turn_id: Mapped[str | None] = mapped_column(Text)
     role: Mapped[str] = mapped_column(Text, nullable=False)
     # Provider-reported usage for assistant messages. NULL means the
@@ -164,14 +218,14 @@ class ActantMessagePartModel(ActantRuntimeBase):
     )
     part_index: Mapped[int] = mapped_column(Integer, primary_key=True)
     kind: Mapped[str] = mapped_column(Text, nullable=False)
-    content: Mapped[str | None] = mapped_column(Text)
+    content: Mapped[str | None] = mapped_column(StoredText)
     content_blocks: Mapped[list[Block] | None] = mapped_column(BlocksJSONB)
-    signature: Mapped[str | None] = mapped_column(Text)
-    reasoning_items: Mapped[list[object] | None] = mapped_column(JSONB)
+    signature: Mapped[str | None] = mapped_column(StoredText)
+    reasoning_items: Mapped[list[object] | None] = mapped_column(StoredJSONB)
     tool_call_id: Mapped[str | None] = mapped_column(Text)
     tool_name: Mapped[str | None] = mapped_column(Text)
-    args: Mapped[dict[str, object] | None] = mapped_column(JSONB)
-    result: Mapped[dict[str, object] | None] = mapped_column(JSONB)
+    args: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
+    result: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
     wait_status: Mapped[str | None] = mapped_column(Text)
 
     __table_args__ = (Index("ix_actant_message_parts_tool_call_id", "tool_call_id"),)
@@ -189,12 +243,14 @@ class ActantToolCallModel(ActantRuntimeBase):
     turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
     name: Mapped[str] = mapped_column(Text, nullable=False)
     args: Mapped[dict[str, object]] = mapped_column(
-        JSONB, nullable=False, server_default=text("'{}'::jsonb")
+        StoredJSONB, nullable=False, server_default=text("'{}'::jsonb")
     )
     status: Mapped[str] = mapped_column(Text, nullable=False)
-    prompt: Mapped[str | None] = mapped_column(Text)
-    wait_request: Mapped[dict[str, object] | None] = mapped_column(JSONB)
-    result: Mapped[object | None] = mapped_column(JSONB)
+    prompt: Mapped[str | None] = mapped_column(StoredText)
+    wait_request: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
+    # The person's answer to a waiting call, stored before its workflow is told of it.
+    resolution: Mapped[dict[str, object] | None] = mapped_column(StoredJSONB)
+    result: Mapped[object | None] = mapped_column(StoredJSONB)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

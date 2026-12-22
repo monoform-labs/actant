@@ -35,4 +35,6 @@ class ToolCallRecord:
     status: ToolCallStatus = ToolCallStatus.REQUESTED
     prompt: str | None = None
     wait_request: JSONObject | None = None
+    #: A person's answer (``ToolResolution.to_dict``), from when it is given.
+    resolution: JSONObject | None = None
     result: object | None = None

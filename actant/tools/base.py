@@ -79,7 +79,7 @@ class ToolResult:
         result: dict[str, object] = {}
         if self.tool_call_id:
             result["tool_call_id"] = self.tool_call_id
-        if self.error:
+        if self.error is not None:
             result["error"] = self.error
         else:
             result["result"] = self.output

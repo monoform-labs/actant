@@ -30,15 +30,20 @@ HEARTBEAT_EVERY_S = 30.0
 
 @contextlib.asynccontextmanager
 async def heartbeating(every_s: float | None = None) -> AsyncIterator[None]:
-    """Heartbeat the current activity every ``every_s`` (``HEARTBEAT_EVERY_S``) while the
-    body runs."""
+    """Heartbeat the current activity while the body runs: every ``every_s``
+    (``HEARTBEAT_EVERY_S``), and at least three times within its heartbeat timeout."""
     if not activity.in_activity():
         yield
         return
 
+    interval = HEARTBEAT_EVERY_S if every_s is None else every_s
+    timeout = activity.info().heartbeat_timeout
+    if timeout:
+        interval = min(interval, timeout.total_seconds() / 3)
+
     async def beat() -> None:
         while True:
-            await asyncio.sleep(HEARTBEAT_EVERY_S if every_s is None else every_s)
+            await asyncio.sleep(interval)
             activity.heartbeat()
 
     ticker = asyncio.create_task(beat())

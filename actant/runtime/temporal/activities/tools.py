@@ -53,6 +53,8 @@ class ToolActivities:
     async def admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
         """Classify one tool as allowed, blocked, or waiting."""
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
+        if record.status in TERMINAL:
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
         try:
             decision, prompt = await self._decide(record)
         except Exception as exc:  # noqa: BLE001 -- the tool's own code
@@ -71,7 +73,7 @@ class ToolActivities:
     async def _decide(self, record: ToolCallRecord) -> tuple[ToolDecision, str]:
         """What the tool says of this call, and how to describe it to a person."""
         agent = await self.context.agent(record.agent_id, record.thread_id)
-        tool = agent.tools.get(record.name)
+        tool = agent.tool(record.name)
         if tool is None:
             return ToolDecision.deny(f"Tool {record.name} not found"), ""
         # Built as execution builds it, so ``can_execute`` sees the invocation that will run.
@@ -141,11 +143,10 @@ class ToolActivities:
         self, record: ToolCallRecord, context: Mapping[str, Any] | None
     ) -> ToolResult:
         agent = await self.context.agent(record.agent_id, record.thread_id)
-        tool = agent.tools.get(record.name)
+        tool = agent.tool(record.name)
         if tool is None:
             return ToolResult.fail(f"Tool {record.name} not found")
-        attempted = activity.in_activity() and activity.info().attempt > 1
-        if attempted and not getattr(tool, "retry_safe", False):
+        if _lost_before(tool):
             return ToolResult.fail(TOOL_INTERRUPTED)
         ctx = await self._call_context(agent, tool, record, context)
         with calling(ctx):
@@ -226,6 +227,9 @@ class ToolActivities:
         if sandbox is None:
             thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
             sandbox = await self.context.sandbox_for(agent, thread)
+        names = [path.rsplit("/", 1)[-1] for path in paths]
+        if len(set(names)) < len(names):  # stored by name: one would replace the other
+            return _not_terminal(result, "deliverables need distinct file names")
         refs: list[dict[str, object]] = []
         for path in paths:
             try:
@@ -249,19 +253,17 @@ class ToolActivities:
             reason = f"Tool call is {record.status.value}, not waiting"
             return await self._save_result(record, ToolResult.fail(reason))
 
-        if payload.resolution is None:
+        if record.resolution is None:
             result = ToolResult.fail("Deferred tool resolution timed out")
         else:
-            resolution = ToolResolution(
-                approved=payload.resolution.approved,
-                answer=payload.resolution.answer,
-                payload=payload.resolution.payload,
-            )
-            result = await self._apply_resolution(payload.agent_id, record, resolution)
+            async with heartbeating():
+                result = await self._apply_resolution(
+                    record, ToolResolution.from_dict(record.resolution)
+                )
 
         result.tool_call_id = record.id
         status = ToolCallStatus.COMPLETED if result.is_success() else ToolCallStatus.FAILED
-        if not await self.context.stores.tool_calls.finish_waiting(
+        if not await self.context.stores.tool_calls.update_status(
             record.id, status, result=result.to_dict()
         ):
             return _outcome_from_record(await self.context.stores.tool_calls.get(record.id))
@@ -270,28 +272,22 @@ class ToolActivities:
         return _outcome(record.id, result)
 
     async def _apply_resolution(
-        self,
-        agent_id: str,
-        record: ToolCallRecord,
-        resolution: ToolResolution,
+        self, record: ToolCallRecord, resolution: ToolResolution
     ) -> ToolResult:
         try:
-            agent = await self.context.agent(agent_id, record.thread_id)
-            tool = agent.tools.get(record.name)
-            if tool is not None and callable(getattr(tool, "on_resolve", None)):
-                resolve = cast(ToolResolve, tool).on_resolve
-                if "ctx" in inspect.signature(resolve).parameters:
-                    ctx = await self._call_context(agent, tool, record)
-                    return await cast(Any, resolve)(record, resolution, ctx=ctx)
-                return await resolve(record, resolution)
-        except Exception as error:
+            agent = await self.context.agent(record.agent_id, record.thread_id)
+            tool = agent.tool(record.name)
+            if tool is None or not callable(getattr(tool, "on_resolve", None)):
+                return ToolResult.ok(resolution.output())
+            if _lost_before(tool):
+                return ToolResult.fail(TOOL_INTERRUPTED)
+            resolve = cast(ToolResolve, tool).on_resolve
+            if "ctx" in inspect.signature(resolve).parameters:
+                ctx = await self._call_context(agent, tool, record)
+                return await cast(Any, resolve)(record, resolution, ctx=ctx)
+            return await resolve(record, resolution)
+        except Exception as error:  # noqa: BLE001 -- the tool's own code
             return ToolResult.fail(f"on_resolve failed: {error}")
-        output: dict[str, object] = {
-            "approved": resolution.approved,
-            "answer": resolution.answer,
-        }
-        output.update(resolution.payload)
-        return ToolResult.ok(output)
 
     @activity.defn(name=ActivityName.FINALIZE_TOOL_GROUP)
     async def finalize_tool_group(self, group_id: str) -> None:
@@ -307,6 +303,12 @@ class ToolActivities:
                 record.name,
                 result,
             )
+
+
+def _lost_before(tool: object) -> bool:
+    """An earlier attempt may have run this tool, and it is not one to run twice."""
+    attempted = activity.in_activity() and activity.info().attempt > 1
+    return attempted and not getattr(tool, "retry_safe", False)
 
 
 async def _tool_decision(

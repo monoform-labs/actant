@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping, Sequence
 from datetime import timedelta
 from uuid import UUID
 import temporalio.client
 import temporalio.worker
 import temporalio.service
+from temporalio.exceptions import WorkflowAlreadyStartedError
 
 from actant.infra.blocks import Block
 from actant.core import JSONObject
@@ -30,7 +31,6 @@ from actant.runtime.temporal.activities.context import (
     MessagePreprocessor,
 )
 from actant.runtime.temporal.types import (
-    DeferredToolResolution,
     SignalName,
     TemporalRuntimeConfig,
     ThreadInput,
@@ -38,8 +38,9 @@ from actant.runtime.temporal.types import (
 )
 from actant.runtime.temporal.workflow import WORKFLOWS, AgentThreadWorkflow
 from actant.runtime.thread import ThreadHandle
-from actant.runtime.types.threads import ThreadStatus
+from actant.runtime.types.threads import AgentThread, RunStatus, ThreadLinks, ThreadStatus
 from actant.infra.sandbox.access import SandboxAccess
+from actant.tools.admission import ToolResolution
 from actant.tools.calls import TERMINAL, ToolCallStatus
 from actant.infra.sandbox.base import ArtifactSink
 from actant.infra.sandbox.registry import SandboxRegistry
@@ -107,7 +108,7 @@ class AgentRuntime:
         if self._running:
             raise RuntimeError("this runtime is already polling")
         self._running = True
-        waking = asyncio.create_task(self._wake_unanswered())
+        waking = asyncio.create_task(self._attend())
         try:
             activities = TemporalRuntimeActivities(self._context)
             self._worker = temporalio.worker.Worker(
@@ -142,7 +143,9 @@ class AgentRuntime:
         return ThreadHandle(self, agent_id=agent_id, thread_id=str(thread_id))
 
     def _workflow_id(self, agent_id: str, thread_id: str) -> str:
-        return f"{self.config.workflow_id_prefix}-{agent_id}-{thread_id}"
+        # The agent's own hyphens are escaped, so the next one ends it.
+        agent = agent_id.replace("%", "%25").replace("-", "%2D")
+        return f"{self.config.workflow_id_prefix}-{agent}-{thread_id}"
 
     async def send_message(
         self,
@@ -151,6 +154,7 @@ class AgentRuntime:
         content: str | list[Block],
         *,
         parent_thread_id: str | None = None,
+        parent_run_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
         sandbox_id: str | None = None,
@@ -167,7 +171,9 @@ class AgentRuntime:
 
         ``parent_thread_id`` marks the thread as a subagent's; pass it when
         starting a sub-thread so the runtime records the link and its tools
-        see ``CallContext.parent_thread_id``. ``sandbox_id`` names a sandbox the
+        see ``CallContext.parent_thread_id``. A tool passes its ``CallContext.run_id`` as
+        ``parent_run_id``: once that run has ended the send raises ``RunClosedError``, so a
+        tool still stopping starts nothing its cancel would miss. ``sandbox_id`` names a sandbox the
         caller opened (``SandboxRegistry.open``) for the thread to work in; it is
         recorded on the thread and the thread never closes it.
         ``sandbox_access`` is what this thread may write in it, in place of the agent
@@ -177,16 +183,17 @@ class AgentRuntime:
         contact and signalled on every subsequent call. Idempotent:
         re-sending starts no new execution if one is already running.
         """
-        await self.stores.threads.get_or_create(
-            agent_id,
-            thread_id,
-            task_queue=self.config.task_queue,
-            parent_thread_id=parent_thread_id,
-            sandbox_id=sandbox_id,
-            sandbox_access=sandbox_access,
+        links = ThreadLinks(
+            self.config.task_queue, parent_thread_id, parent_run_id, sandbox_id, sandbox_access
         )
         queued = await self.stores.messages.enqueue(
-            agent_id, thread_id, content, tag=tag, key=key, wake_cancelled=wake_cancelled
+            agent_id,
+            thread_id,
+            content,
+            tag=tag,
+            key=key,
+            wake_cancelled=wake_cancelled,
+            links=links,
         )
         if queued:
             await self._wake(agent_id, thread_id)
@@ -203,20 +210,39 @@ class AgentRuntime:
             start_signal=SignalName.WAKE,
         )
 
-    async def _wake_unanswered(self) -> None:
-        """Until cancelled: wake the threads whose sender stopped between storing a message
-        and waking them."""
-        every_s = self.config.wake_unanswered_s
+    async def _attend(self) -> None:
+        """Until cancelled: see to the threads that are owed something. A sender stopped
+        before waking one, or its workflow was ended from outside or missed a cancel."""
+        every_s = self.config.attend_every_s
         while True:
             await asyncio.sleep(every_s)
             try:
-                for thread in await self.stores.threads.unanswered(
+                owed = await self.stores.threads.unattended(
                     self.config.task_queue, older_than_s=every_s
-                ):
-                    logger.warning("waking thread %s: its message was never read", thread.id)
-                    await self._wake(thread.agent_id, thread.id)
-            except Exception:  # noqa: BLE001 -- the stores or Temporal are away: next time
-                logger.warning("could not wake unanswered threads", exc_info=True)
+                )
+            except Exception:  # noqa: BLE001 -- the stores are away: next time
+                logger.warning("could not look for waiting threads", exc_info=True)
+                continue
+            for thread in owed:
+                try:
+                    await self._attend_to(thread)
+                except Exception:  # noqa: BLE001 -- the others are still owed
+                    logger.warning("could not attend to thread %s", thread.id, exc_info=True)
+
+    async def _attend_to(self, thread: AgentThread) -> None:
+        try:
+            await self.client.start_workflow(
+                AgentThreadWorkflow.run,
+                self._thread_input(thread.agent_id, thread.id),
+                id=self._workflow_id(thread.agent_id, thread.id),
+                task_queue=self.config.task_queue,
+            )
+        except WorkflowAlreadyStartedError:
+            for run in await self.stores.runs.unsettled(thread.agent_id, thread.id):
+                if run.status is RunStatus.CANCELLED:
+                    await self._stop_workflow_run(thread.agent_id, thread.id, run.id)
+        else:
+            logger.warning("started thread %s for work it had left", thread.id)
 
     async def spawn(
         self,
@@ -225,6 +251,7 @@ class AgentRuntime:
         content: str | list[Block],
         *,
         parent_thread_id: str | None = None,
+        parent_run_id: str | None = None,
         tag: str | None = None,
         sandbox_id: str | None = None,
         sandbox_access: SandboxAccess | None = None,
@@ -240,6 +267,7 @@ class AgentRuntime:
             thread_id,
             content,
             parent_thread_id=parent_thread_id,
+            parent_run_id=parent_run_id,
             tag=tag,
             key=SPAWN_KEY,
             sandbox_id=sandbox_id,
@@ -268,7 +296,8 @@ class AgentRuntime:
         answer: str = "",
         payload: JSONObject | None = None,
     ) -> None:
-        """Signal a waiting thread workflow with an external tool result."""
+        """Store a person's answer to a waiting call, then tell its workflow. The first answer
+        stands, and a call that raised can be made again."""
         try:
             record = await self.stores.tool_calls.get(tool_call_id)
         except KeyError:
@@ -279,17 +308,10 @@ class AgentRuntime:
             return
         if record.status is not ToolCallStatus.WAITING:
             raise ToolCallNotWaitingError(tool_call_id, record.status)
-        client = self.client
-        handle = client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
-        await handle.signal(
-            AgentThreadWorkflow.resolve_tool,
-            DeferredToolResolution(
-                tool_call_id=tool_call_id,
-                approved=approved,
-                answer=answer,
-                payload=payload or {},
-            ),
-        )
+        resolution = ToolResolution(approved, answer, payload or {})
+        await self.stores.tool_calls.answer(tool_call_id, resolution.to_dict())
+        handle = self.client.get_workflow_handle(self._workflow_id(agent_id, thread_id))
+        await handle.signal(AgentThreadWorkflow.resolve_tool, tool_call_id)
 
     async def cancel_thread(self, agent_id: str, thread_id: str) -> None:
         """Stop a thread's run and its descendants', across agents and workers.
@@ -297,15 +319,16 @@ class AgentRuntime:
         The run has ended when this returns, its open tool calls closed, and no turn or
         tool still in flight can add to it. A message sent before the cancel is kept and
         starts nothing; one sent after it starts the next run. A thread with no open run
-        is left as it is.
+        is left as it is. One that raised can be made again.
         """
         try:
             run_id = await self.stores.threads.cancel(agent_id, thread_id)
         except KeyError as error:
             raise ThreadNotFoundError(thread_id) from error
+        stopping = [self._cancel_children(thread_id)]
         if run_id is not None:
-            await self._stop_workflow_run(agent_id, thread_id, run_id)
-        await self._cancel_children(thread_id)
+            stopping.append(self._stop_workflow_run(agent_id, thread_id, run_id))
+        await _each(stopping)
 
     async def _stop_workflow_run(self, agent_id: str, thread_id: str, run_id: str) -> None:
         """Have the workflow drop the run's work in flight, if it is still on that run."""
@@ -318,8 +341,8 @@ class AgentRuntime:
 
     async def _cancel_children(self, thread_id: str) -> None:
         # A finished child may itself have running delegated work.
-        for child in await self.stores.threads.list_children(thread_id):
-            await self.cancel_thread(child.agent_id, child.id)
+        children = await self.stores.threads.list_children(thread_id)
+        await _each([self.cancel_thread(child.agent_id, child.id) for child in children])
 
     async def get_state(self, agent_id: str, thread_id: str) -> ThreadStateView:
         """What the stores say about this thread.
@@ -342,3 +365,10 @@ class AgentRuntime:
             current_run_id=thread.active_run_id,
             cancelled=thread.status is ThreadStatus.CANCELLED,
         )
+
+
+async def _each(stopping: Sequence[Awaitable[None]]) -> None:
+    """All of them, though one fails; then its error."""
+    for outcome in await asyncio.gather(*stopping, return_exceptions=True):
+        if isinstance(outcome, BaseException):
+            raise outcome

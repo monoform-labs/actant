@@ -159,9 +159,10 @@ class TemporalRuntimeConfig:
     # How long a model turn, a compaction and a tool call may each run. Copied
     # into ``ThreadInput`` like ``interleave_inbox``.
     activity_timeouts: ActivityTimeouts = field(default_factory=ActivityTimeouts)
-    # How often a worker looks for its queue's threads whose sender stopped before waking
-    # them, and how long a message waits before that is taken to have happened.
-    wake_unanswered_s: float = 60.0
+    # How often a worker looks for its queue's threads that are owed something and have no
+    # workflow (a message never woke them, or their workflow was ended from outside), and
+    # how long it has to have been owed.
+    attend_every_s: float = 60.0
 
 
 # === Names ===
@@ -188,6 +189,8 @@ class ActivityName(StrEnum):
     FINALIZE_TOOL_GROUP = "finalize_tool_group"
     FINALIZE_RUN = "finalize_run"
     NOTIFY_RUN_COMPLETED = "notify_run_completed"
+    UNSETTLED_RUNS = "unsettled_runs"
+    SETTLE_RUN = "settle_run"
     APPLY_THREAD_CANCELLATION = "apply_thread_cancellation"
 
 
@@ -480,27 +483,13 @@ class ExecuteOutcome:
 
 
 @dataclass(frozen=True)
-class DeferredToolResolution:
-    """External input delivered durably to a thread workflow."""
-
-    tool_call_id: str
-    approved: bool | None = None
-    answer: str = ""
-    payload: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
 class ResolveToolInput:
-    """Persist a deferred tool result after its workflow is awakened.
-
-    ``resolution=None`` represents expiration of the durable workflow wait.
-    """
+    """Apply the answer on the call's row; with none there, the wait expired."""
 
     agent_id: str
     thread_id: str
     run_id: str
     tool_call_id: str
-    resolution: DeferredToolResolution | None
 
 
 @dataclass(frozen=True)

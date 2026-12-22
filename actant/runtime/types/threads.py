@@ -1,8 +1,6 @@
 """Agent thread lifecycle models.
 
-Temporal owns single-writer execution, so projection rows only need
-enough state to answer "is this thread alive, and how did the last run
-end."
+The rows say what is so and what is owed; Temporal only does the work they name.
 """
 
 from __future__ import annotations
@@ -11,6 +9,11 @@ from dataclasses import dataclass
 from enum import StrEnum
 
 from actant.infra.sandbox.access import SandboxAccess
+from actant.llm.messages import Message
+from actant.tools.calls import ToolCallRecord
+
+#: Why a run ended when a later execution or run found it open.
+ABANDONED = "the workflow running it ended first"
 
 
 class ThreadStatus(StrEnum):
@@ -53,6 +56,27 @@ class AgentThread:
     #: What this thread may write in its sandbox, set by whoever started it; ``None``: the
     #: agent definition's ``sandbox_access``.
     sandbox_access: SandboxAccess | None = None
+
+
+@dataclass(frozen=True)
+class ThreadLinks:
+    """What a thread is tied to, recorded with the message that opens it; the first of each
+    stands, but for ``task_queue``, which is the last message's."""
+
+    task_queue: str | None = None
+    parent_thread_id: str | None = None
+    #: The parent's run this is sent for. Nothing is stored once that run has ended.
+    parent_run_id: str | None = None
+    sandbox_id: str | None = None
+    sandbox_access: SandboxAccess | None = None
+
+
+@dataclass(frozen=True)
+class StoredTurn:
+    """A turn as its rows have it: a call whose id was taken has another."""
+
+    answer: Message
+    tool_calls: list[ToolCallRecord]
 
 
 @dataclass

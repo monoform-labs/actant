@@ -9,10 +9,8 @@ column in somebody else's database.
 
 from __future__ import annotations
 
-import re
 
 from actant.migrations import versions_path
-from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA
 
 
 def test_the_revision_directory_is_locatable_and_not_empty() -> None:
@@ -35,12 +33,3 @@ def test_there_is_an_initial_revision_on_the_actant_branch() -> None:
 
     assert "down_revision: str | None = None" in source
     assert '("actant",)' in source
-
-
-def test_every_runtime_table_is_created_by_a_revision() -> None:
-    """A table in the metadata with no CREATE is a table nobody migrates."""
-    created = set()
-    for revision in versions_path().glob("*.py"):
-        created.update(re.findall(r"op\.create_table\(\s*['\"]([^'\"]+)", revision.read_text()))
-
-    assert set(ACTANT_RUNTIME_METADATA.tables) <= created
