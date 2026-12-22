@@ -330,65 +330,65 @@ def _prune() -> None:
             del _idle[slot]
 
 
+def _take_idle(slot: tuple[str, str]) -> HTTPConnection | None:
+    """A pooled connection to use again. One that is readable was closed by the server, or
+    was sent something unasked: it is dropped."""
+    with _idle_lock:
+        _prune()
+        pool = _idle.get(slot, [])
+        while pool:
+            connection, _ = pool.pop()
+            if connection.sock is not None and not select.select([connection.sock], [], [], 0)[0]:
+                return connection
+            connection.close()
+    return None
+
+
+def _keep_idle(slot: tuple[str, str], connection: HTTPConnection) -> None:
+    with _idle_lock:
+        pool = _idle.setdefault(slot, [])
+        if len(pool) < MAX_IDLE_PER_HOST:
+            pool.append((connection, time.monotonic()))
+            return
+    connection.close()
+
+
 def post(endpoint: Endpoint, path: str, body: bytes, timeout: float) -> tuple[int, bytes]:
     """``POST`` to a host over a pooled keep-alive connection. Blocking: run it in a thread.
 
-    Never sends a call twice. An idle connection that is readable (the server closed
-    it, or sent something unasked) is discarded before use. If writing the request
-    fails on a reused connection, the server never received a complete request, so
-    it is sent again on another connection. Any failure once the request is written
-    raises ``OSError``: the call may have run, and repeating it could run it twice.
+    Never sends a call twice. A reused connection that fails while the request is written
+    left the server with part of one, which it does not run, so the request goes once more
+    on a new connection. Any later failure raises ``OSError``: the call may have run.
     """
     url = urlsplit(endpoint.url)
     slot = (url.scheme, url.netloc)
     headers = {Header.CONTENT_TYPE: "application/json", **endpoint.headers}
     target = url.path.rstrip("/") + path
-    while True:
-        connection = None
-        with _idle_lock:
-            _prune()
-            pool = _idle.get(slot, [])
-            while pool and connection is None:
-                candidate, _ = pool.pop()
-                sock = candidate.sock
-                if sock is not None and not select.select([sock], [], [], 0)[0]:
-                    connection = candidate
-                else:
-                    candidate.close()
-        reused = connection is not None
-        if connection is None:
-            factory = HTTPSConnection if url.scheme == "https" else HTTPConnection
-            connection = factory(url.netloc, timeout=timeout)
-        else:
-            assert connection.sock is not None
-            connection.sock.settimeout(timeout)
+    connection = _take_idle(slot)
+    if connection is not None:
+        assert connection.sock is not None
+        connection.sock.settimeout(timeout)
         try:
             connection.request("POST", target, body, headers)
         except OSError:
             connection.close()
-            if reused:  # the body is incomplete on the server's side: nothing ran
-                continue
-            raise
-        except BaseException:
+            connection = None
+    try:
+        if connection is None:
+            factory = HTTPSConnection if url.scheme == "https" else HTTPConnection
+            connection = factory(url.netloc, timeout=timeout)
+            connection.request("POST", target, body, headers)
+        reply = connection.getresponse()
+        data = reply.read()
+    except BaseException:
+        if connection is not None:
             connection.close()
-            raise
-        try:
-            reply = connection.getresponse()
-            data = reply.read()
-        except BaseException:
-            connection.close()
-            raise
-        if reply.will_close:
-            connection.close()
-        else:
-            with _idle_lock:
-                pool = _idle.setdefault(slot, [])
-                if len(pool) < MAX_IDLE_PER_HOST:
-                    pool.append((connection, time.monotonic()))
-                    connection = None
-            if connection is not None:
-                connection.close()
-        return reply.status, data
+        raise
+    if reply.will_close:
+        connection.close()
+    else:
+        _keep_idle(slot, connection)
+    return reply.status, data
 
 
 @dataclass

@@ -11,7 +11,7 @@ import urllib.error
 import urllib.request
 from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from actant.infra.blocks import (
     AssetBlock,
@@ -19,6 +19,9 @@ from actant.infra.blocks import (
     InlineImageBlock,
     UrlImageBlock,
 )
+
+if TYPE_CHECKING:
+    from PIL.Image import Image as PillowImage
 
 logger = logging.getLogger(__name__)
 
@@ -136,20 +139,27 @@ def fit_image(
         alpha = isinstance(low, (int, float)) and low < 255
     if not alpha:
         image = image.convert("RGB")
-    floor, step = quality - 30, quality
-    while True:
-        out = io.BytesIO()
-        if alpha:
-            image.save(out, format="PNG", optimize=True)
-        else:
-            image.save(out, format="JPEG", quality=step)
-        if out.tell() <= max_bytes:
-            return out.getvalue(), "image/png" if alpha else "image/jpeg"
-        if not alpha and step > floor:
-            step -= 10
+    floor = quality - 30
+    encoded = _encoded(image, alpha, quality)
+    while len(encoded) > max_bytes:
+        if not alpha and quality > floor:
+            quality -= 10
+        elif image.size == (1, 1):
+            raise ValueError(f"no picture fits in {max_bytes} bytes")
         else:  # smaller, a quarter each step
             size = (max(1, image.width * 3 // 4), max(1, image.height * 3 // 4))
             image = image.resize(size, Image.Resampling.LANCZOS)
+        encoded = _encoded(image, alpha, quality)
+    return encoded, "image/png" if alpha else "image/jpeg"
+
+
+def _encoded(image: PillowImage, alpha: bool, quality: int) -> bytes:
+    out = io.BytesIO()
+    if alpha:
+        image.save(out, format="PNG", optimize=True)
+    else:
+        image.save(out, format="JPEG", quality=quality)
+    return out.getvalue()
 
 
 class InlineImages:

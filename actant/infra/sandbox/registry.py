@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from actant.infra.sandbox.base import Sandbox, SandboxProvider, SandboxSpec
-from actant.infra.sandbox.store import SandboxStore, spec_to_json
+from actant.infra.sandbox.store import SandboxRecord, SandboxStore, spec_to_json
 
 logger = logging.getLogger(__name__)
 
@@ -130,44 +130,51 @@ class SandboxRegistry:
             del self._resolving[task_key]
 
     async def _resolve(self, sandbox_id: str, spec: SandboxSpec | None) -> Sandbox:
-        while True:
-            # The recorded id, not a cached one: another worker may have replaced it.
-            record = await self._store.get(sandbox_id)
-            if record is not None:
-                use = spec if spec is not None else record.spec
-            elif spec is not None:
-                use = spec
-            else:
-                raise KeyError(f"no sandbox is open under {sandbox_id!r}")
-            provider = self.provider(use.backend)
-            expected = record.provider_id if record is not None else None
-            sandbox = None
-            if record is not None:
-                with contextlib.suppress(KeyError):
-                    sandbox = await provider.attach(use, record.provider_id)
-            if sandbox is not None and record is not None:
-                if spec is not None and _json(spec) != _json(record.spec):
-                    held = await self._store.claim(
-                        sandbox_id, expected=expected, provider_id=record.provider_id, spec=spec
-                    )
-                    if held is None or held.provider_id != record.provider_id:
-                        continue  # replaced or closed meanwhile: look again
-                return self._keep(sandbox_id, sandbox, use)
-            opened = await provider.open(use, sandbox_id=sandbox_id)
-            try:
-                held = await self._store.claim(
-                    sandbox_id, expected=expected, provider_id=opened.id, spec=use
-                )
-            except asyncio.CancelledError:
-                await asyncio.shield(_discard(opened))
-                raise
-            if held is None or held.provider_id != opened.id:
-                # Another worker recorded one first, or the owner closed it: drop ours.
-                await _discard(opened)
-                if held is None and spec is None:
-                    raise KeyError(f"sandbox {sandbox_id} was closed while it was reopened")
-                continue
+        """The recorded sandbox, or a new one if there is none its backend still has. When
+        another worker records one first, that one is used and ours is closed."""
+        record = await self._store.get(sandbox_id)
+        use = spec or (record.spec if record is not None else None)
+        if use is None:
+            raise KeyError(f"no sandbox is open under {sandbox_id!r}")
+        if record is not None and (live := await self._adopt(record, spec)) is not None:
+            return live
+        opened = await self.provider(use.backend).open(use, sandbox_id=sandbox_id)
+        try:
+            held = await self._store.claim(
+                sandbox_id,
+                expected=record.provider_id if record is not None else None,
+                provider_id=opened.id,
+                spec=use,
+            )
+        except BaseException:  # unrecorded, nothing else would ever close it
+            await asyncio.shield(_discard(opened))
+            raise
+        if held is not None and held.provider_id == opened.id:
             return self._keep(sandbox_id, opened, use)
+        await _discard(opened)
+        if held is not None and (live := await self._adopt(held, spec)) is not None:
+            return live
+        raise KeyError(f"sandbox {sandbox_id} was closed or replaced while it was opened")
+
+    async def _adopt(self, record: SandboxRecord, spec: SandboxSpec | None) -> Sandbox | None:
+        """The recorded sandbox, its owner's new ``spec`` recorded with it. None when its
+        backend no longer has it, or it was closed or replaced meanwhile."""
+        use = spec or record.spec
+        provider = self.provider(use.backend)
+        try:
+            sandbox = await provider.attach(use, record.provider_id)
+        except KeyError:
+            return None
+        if _json(use) != _json(record.spec):
+            held = await self._store.claim(
+                record.sandbox_id,
+                expected=record.provider_id,
+                provider_id=record.provider_id,
+                spec=use,
+            )
+            if held is None or held.provider_id != record.provider_id:
+                return None
+        return self._keep(record.sandbox_id, sandbox, use)
 
     def _keep(self, sandbox_id: str, sandbox: Sandbox, spec: SandboxSpec) -> Sandbox:
         self._live[sandbox_id] = _Verified(sandbox, time.monotonic())

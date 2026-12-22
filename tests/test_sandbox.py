@@ -174,6 +174,33 @@ async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(
     assert record is not None and record.provider_id == fresh.id
 
 
+async def test_a_worker_that_loses_the_race_uses_the_winners_sandbox(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    store, spec = stores.sandboxes, SandboxSpec(backend="fake")
+    winner, loser = (_Recording(tmp_path / name) for name in ("winner", "loser"))
+    for provider in (winner, loser):
+        provider.root.mkdir()
+    opening = loser.open
+
+    async def beaten(spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
+        ours = await opening(spec, sandbox_id=sandbox_id)
+        await SandboxRegistry({"fake": winner}, store).open("k", spec)
+        return ours
+
+    loser.open = beaten  # type: ignore[method-assign]
+    used = await SandboxRegistry({"fake": loser}, store).open("k", spec)
+    assert used.id == str(winner.root / "k-1") and loser.opened == 1
+    assert str(loser.root / "k-1") in _Closable.closed
+
+    # Each time it opens one another takes its place, and that is gone too: it says so.
+    loser.gone |= {used.id, str(winner.root / "k-2")}
+    winner.gone.add(used.id)
+    with pytest.raises(KeyError, match="while it was opened"):
+        await SandboxRegistry({"fake": loser}, store).open("k", spec)
+    assert loser.opened == 2
+
+
 @pytest.mark.asyncio
 async def test_registry_keys_never_wait_on_each_other(
     stores: RuntimeStores, tmp_path: Path

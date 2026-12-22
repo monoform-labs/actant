@@ -166,6 +166,10 @@ class TemporalRuntimeConfig:
     # how long it has to have been owed.
     attend_every_s: float = 60.0
 
+    def __post_init__(self) -> None:
+        if self.attend_every_s <= 0:
+            raise ValueError("attend_every_s must be positive")
+
 
 # === Names ===
 #
