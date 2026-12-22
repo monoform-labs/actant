@@ -23,11 +23,10 @@ export function ToolCallRow({
   nestedTranscript?: ReactNode
 }) {
   const isTask = call.name === 'task'
-  // Default open when there's something the user should pay attention
-  // to: an error, an explicit wait state, OR a sub-agent transcript
-  // (the latter IS the interesting bit of a task() call).
+  // A task mounts before the first event from its child. Keep its
+  // transcript visible when it arrives unless the user closed the row.
   const [open, setOpen] = useState(
-    call.state === 'error' || call.state === 'waiting' || Boolean(nestedTranscript),
+    call.state === 'error' || call.state === 'waiting' || isTask,
   )
   const Icon = isTask ? Workflow : iconForState(call.state)
   const argsPreview = formatArgsPreview(call)

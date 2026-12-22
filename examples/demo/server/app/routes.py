@@ -20,6 +20,7 @@ from actant.runtime.exceptions import ToolCallNotFoundError, ToolCallNotWaitingE
 
 from app.agents import AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID
 from app.coordinator import DemoCoordinator
+from app.llm import COMPLETION_TAG
 
 
 router = APIRouter(prefix="/api")
@@ -92,7 +93,9 @@ async def get_messages(thread_id: str, request: Request) -> list[dict[str, Any]]
     for agent_id in (AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID):
         messages = await coord.stores.messages.list_for_thread(agent_id, thread_id)
         if messages:
-            return [m.to_dict() for m in messages]
+            # The completion is an internal inbox item. Show the child's
+            # transcript and the parent's reply, never an invented user turn.
+            return [m.to_dict() for m in messages if m.tag != COMPLETION_TAG]
     return []
 
 

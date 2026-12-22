@@ -18,7 +18,7 @@ HTTP/SSE API.
 
 The repository's `just demo` and `just demo-server` commands default to the
 deterministic local model even if API keys exist in your shell. It exercises
-streaming, deferred approvals, multiple-choice questions, and nested subagents.
+streaming, deferred approvals, multiple-choice questions, and background delegation.
 Set `ACTANT_PROVIDER` explicitly to opt into a live provider.
 
 Try asking it to help choose a pizza, then ask for the weather in New York,

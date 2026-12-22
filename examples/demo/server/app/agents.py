@@ -44,10 +44,9 @@ DEMO_PERSONA = (
     "destructive action before performing it. Returns whether they "
     "approved.\n"
     "- `task(subagent, message, context?)`: delegate a focused, "
-    "well-scoped task to a specialist subagent. The only subagent "
-    "you can delegate to directly is `researcher`, which can fetch "
-    "URLs, ask the user clarifying questions, and further delegate "
-    "summarization work. It returns a `thread_id` STRAIGHT AWAY, not "
+    "well-scoped task to a specialist. Use `researcher` to fetch URLs "
+    "or ask clarifying questions and `summarizer` to condense text. "
+    "The tool returns a `thread_id` STRAIGHT AWAY, not "
     "the answer — the subagent is still working. You may start "
     "several and carry on.\n"
     "- `check_subagent(thread_id)` / `message_subagent(thread_id, "
@@ -73,13 +72,6 @@ RESEARCHER_PERSONA = (
     "parent's UI — the parent does NOT need to forward it.\n"
     "- `request_approval(action)`: ask the human to approve a "
     "sensitive action.\n"
-    "- `task(subagent='summarizer', message)`: delegate condensation "
-    "or rewriting work to the `summarizer` subagent. Use this when "
-    "you've gathered material and want a concise, structured summary "
-    "produced by a specialist. It returns a `thread_id` straight "
-    "away; the summarizer messages you when it is done.\n"
-    "- `check_subagent` / `message_subagent` / `stop_subagent`: "
-    "supervise a delegation you started, by its `thread_id`.\n"
     "Produce a concise, structured final reply — that is what the "
     "parent is told when you finish. Do not chat. Cite the URLs you fetched. "
     "Stay under ~200 words unless the task obviously needs more."
@@ -98,9 +90,7 @@ SUMMARIZER_PERSONA = (
 def build_main_agent(
     llm: LLMClient, task_tool: TaskTool, supervision: list[Tool]
 ) -> AgentDefinition:
-    """The user-facing agent. Has all four user tools + the task() tool
-    wired to the coordinator's spawner (delegates to researcher), plus
-    the supervision tools for the delegations it starts."""
+    """The user-facing agent can delegate to either specialist and supervise its tasks."""
     return AgentDefinition(
         id=AGENT_ID,
         name="Demo Assistant",
@@ -110,19 +100,14 @@ def build_main_agent(
     )
 
 
-def build_researcher_agent(
-    llm: LLMClient, task_tool: TaskTool, supervision: list[Tool]
-) -> AgentDefinition:
-    """The researcher subagent. Can fetch, defer to user, AND delegate
-    summarization to the `summarizer` leaf subagent."""
+def build_researcher_agent(llm: LLMClient) -> AgentDefinition:
+    """Only the parent can delegate. The researcher can ask the user directly."""
     return AgentDefinition(
         id=RESEARCHER_AGENT_ID,
         name="Researcher",
         persona=RESEARCHER_PERSONA,
         llm=llm,
-        tools=ToolRegistry(
-            [FetchUrlTool(), AskUserTool(), RequestApprovalTool(), task_tool, *supervision]
-        ),
+        tools=ToolRegistry([FetchUrlTool(), AskUserTool(), RequestApprovalTool()]),
     )
 
 

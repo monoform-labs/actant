@@ -34,7 +34,7 @@ from app.agents import (
     build_researcher_agent,
     build_summarizer_agent,
 )
-from app.llm import build_llm
+from app.llm import COMPLETION_TAG, build_llm
 from app.events import DemoEvents
 
 
@@ -217,25 +217,6 @@ class DemoCoordinator:
         if thread.parent_thread_id is None:
             return
         parent_agent_id = await self.agent_id_for(thread.parent_thread_id)
-        # Completion handlers retry and signals are not deduplicated, so the
-        # parent's own transcript is the "already delivered" record: the
-        # envelope names the run that finished, and every run of a child
-        # gets its own delivery. Registry presence cannot serve here — the
-        # handler runs in whichever worker finalized the child's run, which
-        # is not necessarily the one that spawned it. The window between the
-        # signal and the workflow persisting the message is not covered; a
-        # host that cannot tolerate a repeat wants its own delivery table.
-        delivered = await self.stores.messages.list_for_thread(
-            parent_agent_id, thread.parent_thread_id
-        )
-        if any(
-            message.role == "user"
-            and isinstance(message.content, str)
-            and completion.run_id in message.content
-            for message in delivered
-        ):
-            return
-
         messages = await self.stores.messages.list_for_thread(
             completion.agent_id, completion.thread_id
         )
@@ -258,15 +239,14 @@ class DemoCoordinator:
             "succeeded": completion.succeeded,
             "text": text,
         }
-        # The parent may itself be a sub-thread whose link this worker has
-        # never seen, and the message is about to start a run on it.
+        # A retry of finalize_run must not deliver the same child reply twice.
         await self.runtime.send_message(
             parent_agent_id,
             thread.parent_thread_id,
             f"Subagent finished:\n```json\n{json.dumps(envelope, indent=2)}\n```",
+            tag=COMPLETION_TAG,
+            key=f"child/{completion.thread_id}/{completion.delivery_id}",
         )
-        # The child's run is over, so its routing entry is dead weight until
-        # something wakes it again — and whatever does re-links it first.
 
     # ─── Shutdown ───────────────────────────────────────────────────
 
@@ -320,36 +300,18 @@ async def build_coordinator() -> DemoCoordinator:
     # parent a running sub-thread, these are what it does with one.
     supervision: list[Tool] = supervision_tools(proxy)
 
-    # Main's task tool: can only delegate to researcher. The enum
-    # constraint stops the model from inventing other subagent names.
+    # TaskTool permits one level of delegation. Both specialists report to the parent.
     main_task_tool = TaskTool(
         spawner=spawner,
-        subagent_choices=[RESEARCHER_AGENT_ID],
+        subagent_choices=[RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID],
         subagent_descriptions={
-            RESEARCHER_AGENT_ID: (
-                "Fetches URLs, asks clarifying questions, and produces "
-                "summaries. Can further delegate to the summarizer "
-                "subagent. Best for multi-step research delegations."
-            ),
-        },
-    )
-
-    # Researcher's task tool: can only delegate to summarizer (a leaf
-    # agent with no tools). Demonstrates 2-level nesting and the
-    # publish-to-root chain.
-    researcher_task_tool = TaskTool(
-        spawner=spawner,
-        subagent_choices=[SUMMARIZER_AGENT_ID],
-        subagent_descriptions={
-            SUMMARIZER_AGENT_ID: (
-                "Condenses text or research notes into a compact "
-                "structured summary. No tools — pure rewrite."
-            ),
+            RESEARCHER_AGENT_ID: "Fetches URLs and asks clarifying questions.",
+            SUMMARIZER_AGENT_ID: "Condenses text or research notes into a compact summary.",
         },
     )
 
     main_agent = build_main_agent(llm, main_task_tool, supervision)
-    researcher = build_researcher_agent(llm, researcher_task_tool, supervision)
+    researcher = build_researcher_agent(llm)
     summarizer = build_summarizer_agent(llm)
     agents = {
         main_agent.id: main_agent,
