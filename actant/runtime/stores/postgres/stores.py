@@ -311,18 +311,22 @@ class SQLAlchemyMessageStore:
                 thread = await _linked_thread(session, agent_id, thread_id, links)
                 queue = wake_cancelled or thread.status is not ThreadStatus.CANCELLED
                 if key is not None:
-                    sent = await session.scalar(
-                        select(ActantMessageModel)
-                        .options(selectinload(ActantMessageModel.parts))
-                        .where(
-                            ActantMessageModel.agent_id == agent_id,
-                            ActantMessageModel.thread_id == thread_id,
-                            ActantMessageModel.key == key,
+                    # A user message has one prompt part. Compare through its column type
+                    # so a retry gets the same text and block normalization as the write.
+                    M, P = ActantMessageModel, ActantMessagePartModel
+                    same_input = (
+                        P.content == content
+                        if isinstance(content, str)
+                        else P.content_blocks == content
+                    )
+                    matches = await session.scalar(
+                        select(M.tag.is_not_distinct_from(tag) & M.parts.any(same_input)).where(
+                            M.agent_id == agent_id, M.thread_id == thread_id, M.key == key
                         )
                     )
-                    if sent is not None:
-                        if sent.tag != tag or message_from_header(sent).content != content:
-                            raise MessageConflict("Message key already used for another input")
+                    if matches is False:
+                        raise MessageConflict("Message key already used for another input")
+                    if matches:
                         return queue
                 message = Message(
                     role="user",
