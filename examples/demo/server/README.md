@@ -8,12 +8,13 @@ HTTP/SSE API.
 
 1. A local Temporal cluster (from the repo root:
    `actant server start --port 27233 --ui-port 28233`).
-2. Optionally, a live provider and model selection:
+2. For a live model, copy [the example](.env.example) to
+   `examples/demo/server/.env` and fill in `ACTANT_MODEL` and the matching
+   API key. Select the provider in the shell when starting the demo from
+   the repo root.
 
    ```bash
-   export ACTANT_PROVIDER=anthropic  # or openai / gemini
-   export ANTHROPIC_API_KEY=...
-   export ACTANT_MODEL=...           # model id supported by that provider
+   ACTANT_PROVIDER=anthropic just demo  # or openai / gemini
    ```
 
 The repository's `just demo` and `just demo-server` commands default to the
