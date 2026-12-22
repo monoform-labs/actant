@@ -5,7 +5,8 @@ under a per-sandbox prefix, in one of two ways (``SandboxSpec.storage``):
 
 ``"mount"``
     The prefix is mounted with ``CloudBucketMount``. Whole-file writes only (no
-    append, rename or seek). The bucket keys go to the mount, never the process.
+    append, rename or seek), unless ``SandboxSpec.durable`` keeps the mount to one folder of
+    the container's own disk. The bucket keys go to the mount, never the process.
 ``"disk_sync"``
     Files live on the container's own disk under :data:`DISK_PATH`, with normal
     POSIX semantics. ``open`` restores the prefix onto the disk with s5cmd (an empty
@@ -14,14 +15,13 @@ under a per-sandbox prefix, in one of two ways (``SandboxSpec.storage``):
     remote files removed locally; a service host also pushes after its calls and every
     ``sync_interval_s``, each push bounded by ``sync_timeout_s``, and ``close``
     pushes once more. Restored files get their objects' mtimes, so a push
-    uploads only what changed. A read-only input too large to pull
-    (a capture) can be mounted into the disk instead (`SandboxSpec.mounts`);
-    no pull or push touches a mount's path. The tradeoff: s5cmd
+    uploads only what changed. The tradeoff: s5cmd
     runs in the container, so the bucket keys are in the sandbox's environment;
     list them in ``scrub_env`` so agent-run code does not see them. The image
     needs s5cmd (:func:`with_s5cmd`).
 
-Either way a dead sandbox reopens on the same prefix. ``secret_name`` names a
+Either way a dead sandbox reopens on the same prefix, and a read-only input too large to
+copy can be mounted beside it (``SandboxSpec.mounts``). ``secret_name`` names a
 Modal secret holding ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY`` (plus
 ``AWS_REGION``: ``auto`` for R2, ``us-east-1`` for MinIO), or pass them inline as
 ``bucket_env``. The endpoint comes from ``endpoint_url`` (any https URL, a
@@ -51,6 +51,7 @@ import importlib
 import json
 import logging
 import shlex
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from functools import partial
@@ -117,6 +118,12 @@ _LS = (
     "print(json.dumps(out))\n"
 )
 
+#: Set for each command and inherited by what it starts: how a cancelled one is found.
+COMMAND_ENV = "ACTANT_COMMAND"
+_KILL = f"""for p in $(grep -lsF "{COMMAND_ENV}=$1" /proc/[0-9]*/environ | cut -d/ -f3); do
+  kill -KILL "$p" 2>/dev/null
+done; true"""
+
 
 @dataclass
 class ModalSandboxProvider:
@@ -168,30 +175,22 @@ class ModalSandboxProvider:
         if self.env:
             secrets.append(modal.Secret.from_dict(dict(self.env)))
         disk_sync = spec.storage == Storage.DISK_SYNC
-        if disk_sync:
-            root = DISK_PATH
-            volumes = {
-                _disk(m.path): modal.CloudBucketMount(
-                    m.source.bucket,
-                    key_prefix=m.source.prefix or None,
-                    bucket_endpoint_url=self.endpoint_url,
-                    secret=bucket_secret,
-                    read_only=True,
-                )
-                for m in self._plan(spec, sandbox_id).mounts
-            }
-            if bucket_secret is not None:
-                secrets.append(bucket_secret)
-        else:  # Storage.MOUNT; SandboxSpec rejects anything else
-            root = MOUNT_PATH
-            volumes = {
-                MOUNT_PATH: modal.CloudBucketMount(
-                    self.bucket,
-                    key_prefix=f"{self.key_prefix}{sandbox_id}/",
-                    bucket_endpoint_url=self.endpoint_url,
-                    secret=bucket_secret,
-                )
-            }
+        root = _root(spec)
+
+        def mounted(source: Location, **options: bool) -> Any:
+            return modal.CloudBucketMount(
+                source.bucket,
+                key_prefix=source.prefix or None,
+                bucket_endpoint_url=self.endpoint_url,
+                secret=bucket_secret,
+                **options,
+            )
+
+        volumes = {f"{root}/{m.path}": mounted(m.source, read_only=True) for m in spec.mounts}
+        if not disk_sync:
+            volumes[_at(root, spec.durable)] = mounted(self.own_location(sandbox_id))
+        elif bucket_secret is not None:
+            secrets.append(bucket_secret)
         command: list[str] = []
         probe = None
         if disk_sync or spec.services:
@@ -268,7 +267,7 @@ class ModalSandboxProvider:
         handle = ModalSandbox(
             sandbox,
             spec.env,
-            root=DISK_PATH if disk_sync else MOUNT_PATH,
+            root=_root(spec),
             sync_argv=self.sync_argv(spec, sandbox_id) if disk_sync else None,
             push_argv=partial(self.push_argv, spec, sandbox_id) if disk_sync else None,
             sync_timeout_s=spec.sync_timeout_s,
@@ -352,11 +351,9 @@ class ModalSandboxProvider:
             raise ValueError(f"a restore plan pushes exactly one entry, not {len(pushed)}")
         if len({r.path for r in plan}) != len(plan):
             raise ValueError("a restore plan's paths are distinct")
-        for i, mount in enumerate(mounts):
+        for mount in mounts:
             if any(_inside(r.path, mount.path) for r in plan):
                 raise ValueError(f"a restore entry is at or under mount {mount.path!r}")
-            if any(_inside(mount.path, m.path) or _inside(m.path, mount.path) for m in mounts[:i]):
-                raise ValueError(f"mount {mount.path!r} overlaps another mount")
         return _Plan(pushed[0], [r for r in plan if not r.push], mounts)
 
     def _s5cmd(self, *args: str) -> list[str]:
@@ -505,8 +502,16 @@ def _literal_dir(glob: str) -> str:
     return "".join(f"{f}/" for f in literal)
 
 
+def _root(spec: SandboxSpec) -> str:
+    return DISK_PATH if spec.storage == Storage.DISK_SYNC else MOUNT_PATH
+
+
+def _at(root: str, path: str) -> str:
+    return f"{root}/{path}" if path else root
+
+
 def _disk(path: str) -> str:
-    return f"{DISK_PATH}/{path}" if path else DISK_PATH
+    return _at(DISK_PATH, path)
 
 
 def with_s5cmd(image: Any) -> Any:
@@ -605,14 +610,37 @@ class ModalSandbox:
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
         workdir = f"{self._root}/{self._check(cwd)}" if cwd else self._root
+        mark = uuid.uuid4().hex
         # ``timeout`` runs inside the container, so the process group dies
         # there; 124 is its exit code, the same one the local backend uses.
-        process = await self._sandbox.exec.aio(
-            "timeout", str(int(timeout)), *argv, workdir=workdir, env={**self._env, **(env or {})}
+        starting = asyncio.ensure_future(
+            self._sandbox.exec.aio(
+                "timeout",
+                str(int(timeout)),
+                *argv,
+                workdir=workdir,
+                env={**self._env, **(env or {}), COMMAND_ENV: mark},
+            )
         )
-        stdout, stderr = await process.stdout.read.aio(), await process.stderr.read.aio()
-        code = await process.wait.aio()
+        try:
+            process = await asyncio.shield(starting)
+            stdout, stderr = await process.stdout.read.aio(), await process.stderr.read.aio()
+            code = await process.wait.aio()
+        except asyncio.CancelledError:
+            # Shielded, so a second cancellation still leaves the kill running.
+            await asyncio.shield(self._kill(starting, mark))
+            raise
         return ExecResult(code, stdout, stderr, timed_out=code == 124)
+
+    async def _kill(self, starting: asyncio.Future[Any], mark: str) -> None:
+        """Kill a cancelled command and all it started, once it has started."""
+        try:
+            async with asyncio.timeout(API_SLACK_S):
+                await starting
+                killing = await self._sandbox.exec.aio("sh", "-c", _KILL, "kill", mark)
+                await killing.wait.aio()
+        except Exception:  # noqa: BLE001 -- the caller is told of its cancellation, not of this
+            _log.warning("%r: a cancelled command was not killed", self, exc_info=True)
 
     async def sync(self, paths: Sequence[str] | None = None) -> ExecResult:
         """Push the disk to the bucket prefix (``disk_sync``), or just ``paths`` in their

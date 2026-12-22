@@ -170,17 +170,16 @@ class Restore:
 
 @dataclass(frozen=True)
 class Mount:
-    """A read-only bucket prefix mounted at ``path`` (relative to the disk's root, never
-    the root) of a ``disk_sync`` disk, with ``CloudBucketMount``: files are fetched when
-    read, so opening costs nothing however large ``source`` is. No pull, push or mtime
-    stamp touches ``path``."""
+    """A read-only bucket prefix mounted at ``path`` (relative to the root, never the root),
+    with ``CloudBucketMount``: files are fetched when read, so opening costs nothing however
+    large ``source`` is. No pull, push or mtime stamp touches ``path``."""
 
     source: Location
     path: str
 
     def __post_init__(self) -> None:
         if not self.path:
-            raise ValueError("a mount path is not the disk's root")
+            raise ValueError("a mount path is not the root")
         _check_path(self.path, "mount")
 
 
@@ -217,6 +216,10 @@ class SandboxSpec:
     scrub_env: tuple[str, ...] = ()
     #: How a cloud backend keeps files; see :class:`Storage`.
     storage: Storage = Storage.MOUNT
+    #: ``mount``: the folder, relative to the root, where the key's own prefix is mounted.
+    #: Empty: it is the root. Named: the root is the container's own disk, with ordinary file
+    #: semantics and gone with the sandbox, and only this folder is kept.
+    durable: str = ""
     #: Name to ``"pkg.mod:Class"``, served by one service host inside the sandbox (see
     #: :mod:`actant.infra.sandbox.service`). Fixed here, at launch; requests name a service
     #: and a method, never a module. A :class:`~actant.infra.sandbox.protocol.ServiceConfig` serves
@@ -248,13 +251,15 @@ class SandboxSpec:
     #: open, exactly one of them pushed back (the workspace; a ``seed`` fills it). Empty: the
     #: key's own prefix under the provider's ``key_prefix``, at the root.
     restore: tuple[Restore, ...] = ()
-    #: ``disk_sync``: read-only prefixes mounted into the disk, for inputs too large to pull.
-    #: A mount's path is inside no other mount's, and no restore entry's is at or under it.
+    #: Read-only prefixes mounted under the root, for inputs too large to copy. No two overlap,
+    #: nor does one overlap ``durable`` (so ``mount`` storage names it) or hold a restore entry.
+    #: The ``local`` backend mounts nothing.
     mounts: tuple[Mount, ...] = ()
 
     def __post_init__(self) -> None:
         # Coerce (and validate) a plain string from an untyped config.
         object.__setattr__(self, "storage", Storage(self.storage))
+        self._check_mounts()
         if self.sync_interval_s <= 0 or self.sync_timeout_s <= 0:
             raise ValueError("sync_interval_s and sync_timeout_s must be positive")
         if not (math.isfinite(self.restore_timeout_s) and self.restore_timeout_s > 0):
@@ -277,6 +282,18 @@ class SandboxSpec:
             self.storage != Storage.DISK_SYNC or not self.seed.endswith("/")
         ):
             raise ValueError("seed is a key prefix ending in '/', for disk_sync storage")
+
+    def _check_mounts(self) -> None:
+        _check_path(self.durable, "durable")
+        if self.durable and self.storage != Storage.MOUNT:
+            raise ValueError("durable is for mount storage")
+        held = [m.path for m in self.mounts]
+        if self.storage == Storage.MOUNT:
+            held.append(self.durable)
+        for i, path in enumerate(held):
+            for other in held[:i]:
+                if inside(path, other) or inside(other, path):
+                    raise ValueError(f"mount {other!r} overlaps {path or 'the root'!r}")
 
 
 class SandboxProvider(Protocol):

@@ -467,7 +467,9 @@ every open (thousands of frames) can be mounted instead: set the spec's
 root), with the provider's endpoint and bucket secret; files are fetched as they
 are read. No pull, push or mtime stamp touches a mount's path, so a thread prefix
 that still holds an old copy of the input restores without it. A restore entry
-may not sit at or under a mount, and mounts may not overlap:
+may not sit at or under a mount, and mounts may not overlap. With `storage="mount"`
+the bucket keys stay out of the sandbox altogether: `durable="saved"` keeps the thread's
+prefix to that folder of an ordinary local disk, and the mounts sit beside it:
 
 ```python
 from actant.infra.sandbox.base import Location, Mount
