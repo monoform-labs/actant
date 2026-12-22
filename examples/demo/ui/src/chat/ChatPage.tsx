@@ -94,6 +94,9 @@ function ChatPane({
     subThreads,
     streamState,
     sending,
+    sendError,
+    retrySend,
+    dismissError,
     isLoadingHistory,
     historyError,
     isEmpty,
@@ -150,8 +153,15 @@ function ChatPane({
             onResolve={resolveTool}
             subThreads={subThreads}
           />
+          {sendError !== null && (
+            <div role="alert" className="flex items-center gap-3 text-sm text-accent-warm">
+              <span className="min-w-0 flex-1 break-words">Could not confirm delivery. {sendError}</span>
+              <button type="button" className="underline" onClick={retrySend}>Retry</button>
+              <button type="button" className="underline" onClick={dismissError}>Dismiss</button>
+            </div>
+          )}
           <Composer
-            disabled={sending || streamState !== 'open' || isLoadingHistory}
+            disabled={sending || sendError !== null || streamState !== 'open' || isLoadingHistory}
             hero={isEmpty && !isLoadingHistory}
             onSubmit={sendMessage}
           />
