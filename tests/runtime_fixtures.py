@@ -10,7 +10,7 @@ from uuid import uuid4
 import pytest
 from temporalio import activity
 from sqlalchemy.engine import make_url
-from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 from sqlalchemy.schema import CreateSchema, DropSchema
 from temporalio.client import Client
 from temporalio.worker import Worker
@@ -33,15 +33,30 @@ def static_agents(agents: Mapping[str, AgentDefinition]) -> AgentResolver:
     return resolve
 
 
-@asynccontextmanager
-async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+def _engine(schema: str) -> AsyncEngine:
     raw = os.environ.get("ACTANT_TEST_POSTGRES_URL")
     if not raw:
         pytest.skip("requires disposable ACTANT_TEST_POSTGRES_URL")
     url = make_url(raw)
     if url.host not in {"localhost", "127.0.0.1"} or url.database != "actant_core_test":
         raise ValueError("test requires local actant_core_test database")
-    engine = create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
+    return create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
+
+
+@asynccontextmanager
+async def open_schema(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+    """The stores of a schema another process made."""
+    engine = _engine(schema)
+    try:
+        yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+    finally:
+        await engine.dispose()
+
+
+@asynccontextmanager
+async def postgres_stores(schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
+    """The stores of a new schema, dropped at the end."""
+    engine = _engine(schema)
     try:
         async with engine.begin() as connection:
             await connection.execute(CreateSchema(schema))

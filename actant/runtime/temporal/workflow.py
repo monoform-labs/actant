@@ -266,12 +266,14 @@ class AgentThreadWorkflow:
             start_to_close_timeout=_PROJECTION_TIMEOUT,
         )
         timeout = timedelta(seconds=payload.activity_timeouts.tool_s)
+        heartbeat = timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s)
         try:
             if ended.outcome is RunOutcome.CANCELLED:
                 await workflow.execute_activity_method(
                     ThreadActivities.apply_thread_cancellation,
                     ApplyThreadCancellationInput(payload.agent_id, payload.thread_id),
                     start_to_close_timeout=timeout,  # closing a sandbox pushes its disk first
+                    heartbeat_timeout=heartbeat,
                     retry_policy=_AFTER_RUN_RETRY,
                 )
             if ended.notify:
@@ -279,6 +281,7 @@ class AgentThreadWorkflow:
                     RunActivities.notify_run_completed,
                     replace(finalized, outcome=ended.outcome),
                     start_to_close_timeout=timeout,
+                    heartbeat_timeout=heartbeat,
                     retry_policy=_AFTER_RUN_RETRY,
                 )
         except ActivityError as error:
@@ -342,6 +345,7 @@ class AgentThreadWorkflow:
             CompactionActivities.compact_context,
             _compaction(asked, turn.compaction),
             start_to_close_timeout=timedelta(seconds=payload.activity_timeouts.compact_s),
+            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.turn_heartbeat_s),
             retry_policy=_COMPACT_RETRY,
         )
         return await self._ask(payload, replace(asked, compacted=True, summary=None))
@@ -390,6 +394,7 @@ class AgentThreadWorkflow:
                 tool_call_id=call.id,
             ),
             start_to_close_timeout=_ADMIT_TIMEOUT,
+            heartbeat_timeout=timedelta(seconds=payload.activity_timeouts.tool_heartbeat_s),
             retry_policy=_LOST_TOOL_RETRY,
         )
 
@@ -434,7 +439,7 @@ class AgentThreadWorkflow:
         an earlier execution of this thread started is found by its id."""
         if self._summary_job is not None or self._summary_ready is not None:
             return
-        job = SummaryJob(compact, compact_s=payload.activity_timeouts.compact_s)
+        job = SummaryJob(compact, payload.activity_timeouts)
         try:
             self._summary_job = await workflow.start_child_workflow(
                 ContextSummaryWorkflow.run,
@@ -531,7 +536,8 @@ class ContextSummaryWorkflow:
         summary = await workflow.execute_activity_method(
             CompactionActivities.summarize_context,
             job.compact,
-            start_to_close_timeout=timedelta(seconds=job.compact_s),
+            start_to_close_timeout=timedelta(seconds=job.timeouts.compact_s),
+            heartbeat_timeout=timedelta(seconds=job.timeouts.turn_heartbeat_s),
             retry_policy=RetryPolicy(maximum_attempts=1),
         )
         parent = workflow.info().parent

@@ -392,16 +392,16 @@ class RunActivities:
                 artifacts.extend(ref for ref in refs if isinstance(ref, dict))
 
         if self.context.run_completion_handler is not None:
-            await self.context.run_completion_handler(
-                RunCompletion(
-                    agent_id=payload.agent_id,
-                    thread_id=payload.thread_id,
-                    run_id=payload.run_id,
-                    outcome=payload.outcome,
-                    stop_reason=payload.stop_reason,
-                    artifacts=tuple(artifacts),
-                )
+            completion = RunCompletion(
+                agent_id=payload.agent_id,
+                thread_id=payload.thread_id,
+                run_id=payload.run_id,
+                outcome=payload.outcome,
+                stop_reason=payload.stop_reason,
+                artifacts=tuple(artifacts),
             )
+            async with heartbeating():
+                await self.context.run_completion_handler(completion)
         thread = await self.context.stores.threads.get_or_create(
             payload.agent_id, payload.thread_id
         )

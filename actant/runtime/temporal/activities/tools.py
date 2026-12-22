@@ -55,10 +55,11 @@ class ToolActivities:
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
         if record.status in TERMINAL:
             return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY)
-        try:
-            decision, prompt = await self._decide(record)
-        except Exception as exc:  # noqa: BLE001 -- the tool's own code
-            decision, prompt = ToolDecision.deny(f"admission_error: {exc}"), ""
+        async with heartbeating():
+            try:
+                decision, prompt = await self._decide(record)
+            except Exception as exc:  # noqa: BLE001 -- the tool's own code
+                decision, prompt = ToolDecision.deny(f"admission_error: {exc}"), ""
 
         if decision.kind == ToolDecisionKind.DENY:
             return await self._deny(record, decision.reason or "Tool call denied")

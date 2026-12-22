@@ -11,6 +11,7 @@ from temporalio.exceptions import ApplicationError
 
 from actant.agents import AgentDefinition
 from actant.infra.blocks import CompactionBlock
+from actant.infra.temporal import heartbeating
 from actant.llm.base import LLMClient
 from actant.llm.messages import Message
 from actant.runtime.compaction import (
@@ -90,6 +91,10 @@ class CompactionActivities:
         """One call with no tools, on the configured summarizer or the agent's own model,
         summarizing the view through the trigger's boundary (``through``, else before
         ``carried``)."""
+        async with heartbeating():
+            return await self._write(payload)
+
+    async def _write(self, payload: CompactContextInput) -> ContextSummary:
         config = payload.config
         agent = await self.context.agent(payload.agent_id, payload.thread_id)
         view = build_view(

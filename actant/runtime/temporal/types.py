@@ -23,9 +23,9 @@ class ActivityTimeouts:
 
     Each is the activity's ``start_to_close_timeout``: a tool that opens a sandbox
     needs at least the sandbox's own open budget here. A run completion handler has
-    ``tool_s`` too. A tool call that stops
+    ``tool_s`` too. A tool call (its admission and what follows a run, too) that stops
     heartbeating for ``tool_heartbeat_s`` is treated as lost (its worker died), and a
-    model turn for ``turn_heartbeat_s``; set each longer than the activity's own beat,
+    model turn or a compaction for ``turn_heartbeat_s``; set each longer than the activity's own beat,
     every ``actant.infra.temporal.HEARTBEAT_EVERY_S``.
     """
 
@@ -380,7 +380,7 @@ class SummaryJob:
     summarize, and how long the summary call may take."""
 
     compact: CompactContextInput
-    compact_s: float
+    timeouts: ActivityTimeouts
 
 
 @dataclass(frozen=True)
