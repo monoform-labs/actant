@@ -24,7 +24,14 @@ from actant.core import JSONObject
 import actant.infra.sandbox.host as host
 from actant.infra.sandbox.protocol import CallResponse
 from actant.infra.sandbox.service import LocalRunner, Runner
-from actant.tools.base import BaseToolInvocation, CallContext, MetadataKey, ToolResult, ToolSchema
+from actant.tools.base import (
+    BaseToolInvocation,
+    CallContext,
+    MetadataKey,
+    Tool,
+    ToolResult,
+    ToolSchema,
+)
 
 #: The most image bytes (decoded) one service response may carry.
 MAX_IMAGE_BYTES = 16 * 1024 * 1024
@@ -137,7 +144,7 @@ class ServiceInvocation(BaseToolInvocation[dict[str, object], ToolResult]):
         )
 
 
-class ServiceTool:
+class ServiceTool(Tool):
     """One service method as an actant :class:`~actant.tools.base.Tool`.
 
     A call's id is its thread and tool call, so a call whose worker was lost is sent again
@@ -147,25 +154,23 @@ class ServiceTool:
     def __init__(
         self, cls: type, method: str, runner: Runner, max_image_bytes: int = MAX_IMAGE_BYTES
     ) -> None:
-        self.name = method
         self.runner = runner
         self.max_image_bytes = max_image_bytes
         self.needs_sandbox = runner.needs_sandbox
         self.retry_safe = not isinstance(runner, LocalRunner)
         self._model = host.parameters_model(cls, method)
         description = inspect.getdoc(getattr(cls, method)) or f"Run {method}."
-        self._schema: ToolSchema = {
-            "type": "function",
-            "function": {
-                "name": method,
-                "description": description,
-                "parameters": self._model.model_json_schema(),
+        super().__init__(
+            method,
+            {
+                "type": "function",
+                "function": {
+                    "name": method,
+                    "description": description,
+                    "parameters": self._model.model_json_schema(),
+                },
             },
-        }
-
-    @property
-    def schema(self) -> ToolSchema:
-        return self._schema
+        )
 
     async def build(self, params: JSONObject, ctx: CallContext) -> ServiceInvocation:
         try:

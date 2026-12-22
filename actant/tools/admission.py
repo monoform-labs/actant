@@ -8,7 +8,6 @@ from typing import Protocol
 
 from actant.core import JSONObject
 from actant.llm.messages import Message
-from actant.tools.base import ToolInvocation, ToolResult
 
 
 class ToolDecisionKind(StrEnum):
@@ -134,20 +133,3 @@ class TurnContextView(Protocol):
 
     @property
     def turn_index(self) -> int: ...
-
-
-class ToolCanExecute(Protocol):
-    async def can_execute(
-        self,
-        call: ToolCallView,
-        invocation: ToolInvocation,
-        context: TurnContextView,
-    ) -> ToolDecision: ...
-
-
-class ToolResolve(Protocol):
-    async def on_resolve(
-        self,
-        call: ToolCallView,
-        resolution: ToolResolution,
-    ) -> ToolResult: ...

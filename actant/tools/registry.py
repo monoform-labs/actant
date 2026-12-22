@@ -14,6 +14,8 @@ class ToolRegistry:
             self.register(tool)
 
     def register(self, tool: Tool) -> None:
+        if not isinstance(tool, Tool):
+            raise TypeError(f"{type(tool).__name__} is not a tool: subclass actant.tools.Tool")
         if tool.name in self._tools:
             raise ValueError(f"Tool {tool.name!r} is already registered")
         self._tools[tool.name] = tool

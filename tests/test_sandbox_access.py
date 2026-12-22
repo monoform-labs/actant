@@ -15,6 +15,7 @@ from typing import Any, cast
 import pytest
 
 import actant.infra.sandbox.local as local_backend
+from actant.tools.base import Tool
 from actant.runtime.types.threads import ThreadLinks
 from actant.infra.sandbox import ExecResult, LocalSandbox, SandboxAccess
 from actant.infra.sandbox.access import enforceable, run_argv, setup_argv
@@ -330,7 +331,8 @@ async def _context_access(
     record = SimpleNamespace(
         agent_id="author", thread_id=thread_id, run_id="r", id="tc", turn_id="t"
     )
-    tool = SimpleNamespace(needs_sandbox=True)
+    tool = Tool("t", {})
+    tool.needs_sandbox = True
     ctx = await ToolActivities(context)._call_context(agent, tool, cast(ToolCallRecord, record))
     return ctx.sandbox_access
 

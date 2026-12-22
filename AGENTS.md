@@ -2,13 +2,19 @@
 
 An agent runtime on Temporal and Postgres. Start with `docs/architecture.md`.
 
-## Good code is not more code
+## Delete and consolidate before you add
 
-- Working code does not have to mean more code. Before adding any, ask what can be deleted, and
-  whether the part would be simpler rewritten from the ground up.
-- Fix the cause. When a fix needs another flag, table, retry or special case, stop and rethink the
-  data model, the data flow or the algorithm.
-- One way to do each thing. A replacement deletes what it replaces, its tests included, in the same PR.
+Work in this order. Good code is not more code.
+
+1. **Delete.** Find what the change makes unnecessary, and what was already unused, and remove it.
+2. **Consolidate.** Find the code that already does something close. Extend or merge it: one way to
+   do each thing, never a second one beside it.
+3. **Fix the data model.** When a fix needs another flag, table, retry or special case, or the same
+   fact lives in two places, the model is wrong. Rewrite it, from the ground up if needed, so the
+   case cannot come up.
+4. **Then add**, only what is still missing.
+
+- A replacement deletes what it replaces, its tests included, in the same PR. No shims.
 - Keep each function to one clear job, with plain conditions: no nested try/except, no silent
   retries, no probing for what an object supports.
-- A PR that grows the code says what it deleted and why the rest is needed.
+- A PR says what it deleted. One that grows the code says why the rest is needed.

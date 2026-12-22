@@ -47,9 +47,8 @@ from actant.tools.admission import (
     TurnContextView,
 )
 from actant.tools.base import (
-    BaseDeclarativeTool,
-    BaseToolInvocation,
     Tool,
+    BaseToolInvocation,
     ToolResult,
     make_tool_schema,
 )
@@ -134,7 +133,7 @@ class _BoomInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.ok({})
 
 
-class _CanExecuteRaisesTool(BaseDeclarativeTool):
+class _CanExecuteRaisesTool(Tool):
     """Tool whose ``can_execute`` raises — simulates the orphan-result bug
     where a constraint check threw out of the admission activity."""
 
@@ -220,7 +219,7 @@ class _ExecuteRaisesInvocation(BaseToolInvocation[JSONObject, object]):
         raise RuntimeError("simulated execute crash")
 
 
-class _ExecuteRaisesTool(BaseDeclarativeTool):
+class _ExecuteRaisesTool(Tool):
     """Tool whose ``execute`` raises — admission ALLOWs, then execution
     explodes inside the activity. Should still come back cleanly."""
 
@@ -286,7 +285,7 @@ class _OkInvocation(BaseToolInvocation[JSONObject, dict[str, object]]):
         return ToolResult.ok({"echoed": self.params})
 
 
-class _OkTool(BaseDeclarativeTool):
+class _OkTool(Tool):
     def __init__(self) -> None:
         super().__init__("ok_tool", make_tool_schema("ok_tool", "always works"))
 
