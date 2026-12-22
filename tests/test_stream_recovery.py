@@ -461,7 +461,7 @@ async def test_arguments_written_whole_before_the_stall_are_taken_as_the_call() 
         "type": "response.function_call_arguments.delta",
         "output_index": 0,
         "item_id": "fc_1",
-        "delta": '{"object_id": "chair-1", "yaw": 149.0}',
+        "delta": '{"object_id": "chair-1", "yaw": 149.0',  # no closing brace
     }
     spaces = {
         "type": "response.function_call_arguments.delta",
@@ -553,59 +553,3 @@ def test_final_tools_are_validated_at_definition() -> None:
         define(FakeLLM([]), ("edit",), {"other"})
     with pytest.raises(ValueError, match="cannot honour"):
         define(NoAllowedTools([]), ("edit",), set())
-
-
-@pytest.mark.parametrize(
-    "problem",
-    [
-        "bare",
-        "missing_brace",
-        "duplicate",
-        "trailing_comma",
-        "nonfinite",
-        "other_item",
-        "second_call",
-        "other_index",
-        "closed",
-    ],
-)
-async def test_stalled_argument_recovery_requires_one_unambiguous_object(problem: str) -> None:
-    def call(index: int) -> dict[str, object]:
-        return {
-            "type": "response.output_item.added",
-            "output_index": index,
-            "item": {
-                "type": "function_call",
-                "id": f"fc_{index}",
-                "call_id": f"call_{index}",
-                "name": "fit",
-                "arguments": "",
-            },
-        }
-
-    index = int(problem == "other_index")
-    body: list[Event] = [call(index)]
-    if problem == "second_call":
-        body.append(call(1))
-        index = 1
-    if problem == "closed":
-        body.append(
-            {"type": "response.output_item.done", "output_index": 0, "item": call(0)["item"]}
-        )
-    raw = {
-        "bare": "{",
-        "missing_brace": '{"object_id": "chair-1", "yaw": 149.0',
-        "duplicate": '{"yaw": 12, "yaw": 13}',
-        "trailing_comma": '{"yaw":12,',
-        "nonfinite": '{"yaw":1e999}',
-    }.get(problem, '{"yaw":12}')
-    chunk = {
-        "type": "response.function_call_arguments.delta",
-        "output_index": 0 if problem == "other_index" else index,
-        "item_id": "fc_9" if problem == "other_item" else f"fc_{index}",
-    }
-    provider, _ = _provider(
-        [_events(*body, dict(chunk, delta=raw), dict(chunk, delta=" " * 300))], attempts=1
-    )
-    with pytest.raises(StreamInterrupted, match="whitespace"):
-        await provider.complete("system", [], [])

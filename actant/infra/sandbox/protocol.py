@@ -8,8 +8,6 @@ message fails validation at the boundary instead of deep inside a handler.
 
 from __future__ import annotations
 
-import hashlib
-import json
 import uuid
 from enum import StrEnum
 from typing import Any
@@ -20,12 +18,8 @@ from pydantic import BaseModel, ConfigDict, Field, PositiveFloat
 class Route(StrEnum):
     #: ``POST`` a :class:`CallRequest`; the reply is a :class:`CallResponse`.
     CALL = "/v1/call"
-    #: Recheck the normalized arguments on the host before invoking a tool.
-    VERIFIED = "/v1/verified"
     #: ``POST`` a :class:`CancelRequest`: the caller gave up on that call; stop it.
     CANCEL = "/v1/cancel"
-    #: Observe a matching run. Never start one, even after a host restart.
-    RESUME = "/v1/resume"
     #: Close every instance, push storage once more, answer, and exit.
     SHUTDOWN = "/v1/shutdown"
 
@@ -42,48 +36,19 @@ class _Message(BaseModel):
 
 
 class CallRequest(_Message):
-    model_config = ConfigDict(extra="forbid")
-    expected_arguments: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     service: str
     key: str
     method: str
     init: dict[str, Any] = Field(default_factory=dict)
     args: dict[str, Any] = Field(default_factory=dict)
-    #: Names this call while retained on the host. Use ResumeRequest for
-    #: recovery. An ordinary request can start work after eviction or restart.
+    #: Names this call. The host runs a call id once: the same request sent again while it
+    #: runs, or before its result was delivered, waits for that run instead of starting
+    #: another; a different request under a known id is refused (409). A caller that may
+    #: send a call again (a retried tool call) gives it a stable id; the default is fresh.
     call_id: str = Field(default_factory=lambda: uuid.uuid4().hex, min_length=1)
-
-    def fingerprint(self) -> str:
-        """Match JSON types even where Python equality conflates them."""
-        return wire_digest(self.model_dump(exclude_none=True))
-
-
-def wire_digest(value: object) -> str:
-    encoded = json.dumps(value, sort_keys=True, allow_nan=False, separators=(",", ":"))
-    return hashlib.sha256(encoded.encode()).hexdigest()
-
-
-class VerifiedCall(_Message):
-    """A dedicated envelope. An older host must decline this request."""
-
-    model_config = ConfigDict(extra="forbid")
-    request: CallRequest
-
-
-class ResumeRequest(_Message):
-    """Cannot be interpreted as a call, even on a host without this route."""
-
-    model_config = ConfigDict(extra="forbid")
-    call_id: str = Field(min_length=1)
-    fingerprint: str = Field(pattern="^[a-f0-9]{64}$")
-
-    @classmethod
-    def for_call(cls, request: CallRequest) -> ResumeRequest:
-        return cls(call_id=request.call_id, fingerprint=request.fingerprint())
 
 
 class CancelRequest(_Message):
-    model_config = ConfigDict(extra="forbid")
     call_id: str = Field(min_length=1)
 
 
@@ -133,15 +98,8 @@ class CallResponse(_Message):
     #: Only from a host that pushes storage; absent on the wire otherwise.
     storage: StorageStatus | None = None
 
-    #: Names the exact call observed or verified on the host.
-    observed: str | None = None
-    #: The host or transport lost the outcome after the call could have started.
-    uncertain: bool = False
-
     def to_json(self) -> bytes:
-        exclude = {name for name in ("storage", "observed") if getattr(self, name) is None}
-        if not self.uncertain:
-            exclude.add("uncertain")
+        exclude = {"storage"} if self.storage is None else None
         return self.model_dump_json(exclude=exclude).encode()
 
 

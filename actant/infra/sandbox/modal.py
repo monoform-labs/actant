@@ -53,7 +53,6 @@ import logging
 import shlex
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
-from contextvars import ContextVar
 from functools import partial
 from http import HTTPStatus
 from itertools import takewhile
@@ -64,7 +63,6 @@ import actant.infra.sandbox.entry as entry
 import actant.infra.sandbox.host as host
 from actant.infra.sandbox.access import SETUP_TIMEOUT_S, AccessSetup, SandboxAccess, run_argv
 from actant.infra.temporal import heartbeating
-from actant.infra.json_values import decode_object
 from actant.infra.sandbox.base import (
     Endpoint,
     Entry,
@@ -78,7 +76,6 @@ from actant.infra.sandbox.base import (
     inside as _inside,
 )
 from actant.infra.sandbox.protocol import (
-    CallResponse,
     EntryConfig,
     Header,
     HostConfig,
@@ -93,7 +90,6 @@ from actant.infra.sandbox.protocol import (
 MOUNT_PATH = "/mnt/sandbox"
 DISK_PATH = "/root/sandbox"
 THREAD_TAG = "actant_thread"
-ALLOCATION_TAG = "actant_allocation"
 _log = logging.getLogger(__name__)
 #: A pull's s5cmd flags. A failed request (one part of an object: a ranged read) is
 #: retried on its own, keeping the parts already fetched; 16 MiB parts bound what a
@@ -119,24 +115,6 @@ _LS = (
     "        out.append([os.path.relpath(p, root), s.st_size, s.st_mtime])\n"
     "print(json.dumps(out))\n"
 )
-
-
-@dataclass
-class _Launch:
-    """Carry one lease through a product's existing override of open."""
-
-    provider: ModalSandboxProvider
-    sandbox_id: str
-    lease_id: str | None
-
-    def take(self, provider: ModalSandboxProvider, sandbox_id: str) -> str | None:
-        if self.provider is not provider or self.sandbox_id != sandbox_id:
-            return None
-        lease_id, self.lease_id = self.lease_id, None
-        return lease_id
-
-
-_launch: ContextVar[_Launch | None] = ContextVar("actant_modal_launch", default=None)
 
 
 @dataclass
@@ -171,27 +149,10 @@ class ModalSandboxProvider:
 
     async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
         # An open waits up to spec.restore_timeout_s on its restore: the caller's activity beats.
-        launch = _launch.get()
-        lease_id = launch.take(self, sandbox_id) if launch else None
         async with heartbeating():
-            return await self._open(spec, sandbox_id, lease_id=lease_id)
+            return await self._open(spec, sandbox_id)
 
-    async def open_for_lease(
-        self, spec: SandboxSpec, *, sandbox_id: str, lease_id: str
-    ) -> Sandbox:
-        """Tag the provider request so an operator can find a lost allocation reply."""
-        launch = _Launch(self, sandbox_id, lease_id)
-        token = _launch.set(launch)
-        try:
-            return await self.open(spec, sandbox_id=sandbox_id)
-        finally:
-            # A task created by an override can outlive this call with a copied context.
-            launch.lease_id = None
-            _launch.reset(token)
-
-    async def _open(
-        self, spec: SandboxSpec, sandbox_id: str, *, lease_id: str | None = None
-    ) -> Sandbox:
+    async def _open(self, spec: SandboxSpec, sandbox_id: str) -> Sandbox:
         # Before any Modal call: a missing public endpoint fails here, not in a container.
         config = self.entry_config(spec, sandbox_id)
         modal = importlib.import_module("modal")
@@ -253,7 +214,7 @@ class ModalSandboxProvider:
             secrets=secrets,
             env=dict(spec.env) or None,
             # ``attach`` gets no sandbox id; the tag carries it for ``sync``.
-            tags={THREAD_TAG: sandbox_id, **({ALLOCATION_TAG: lease_id} if lease_id else {})},
+            tags={THREAD_TAG: sandbox_id},
             volumes=volumes,
             workdir=root,
             readiness_probe=probe,
@@ -280,46 +241,23 @@ class ModalSandboxProvider:
                 raise
         return self._handle(sandbox, spec, sandbox_id)
 
-    async def attach_for_sandbox(
-        self, spec: SandboxSpec, provider_id: str, *, sandbox_id: str
-    ) -> Sandbox:
-        handle = await self.attach(spec, provider_id)
-        if not isinstance(handle, ModalSandbox) or handle.sandbox_id != sandbox_id:
-            raise RuntimeError("provider ID belongs to another workspace")
-        return handle
-
     async def attach(self, spec: SandboxSpec, provider_id: str) -> Sandbox:
-        try:
-            handle = await self._lookup(spec, provider_id)
-        except KeyError:
-            raise RuntimeError("sandbox lookup could not be confirmed") from None
-        if handle is None:
-            raise KeyError(provider_id)
-        return handle
-
-    async def _lookup(self, spec: SandboxSpec, provider_id: str) -> Sandbox | None:
         live = self._live.get(provider_id)
         if live is None:
             modal = importlib.import_module("modal")
             try:
                 sandbox = await modal.Sandbox.from_id.aio(provider_id, client=self.client)
-            except Exception as exc:
-                missing = getattr(getattr(modal, "exception", None), "NotFoundError", ())
-                if isinstance(exc, missing):
-                    return None
-                raise RuntimeError("sandbox lookup could not be confirmed") from exc
+            except Exception as exc:  # noqa: BLE001 -- any lookup failure means "gone"
+                raise KeyError(provider_id) from exc
             if await sandbox.poll.aio() is not None:
-                return None
+                raise KeyError(provider_id)
             # A live sandbox still has its disk: nothing to restore.
-            sandbox_id = (await sandbox.get_tags.aio()).get(THREAD_TAG)
-            if not sandbox_id:
-                raise RuntimeError("sandbox is missing its owner tag")
+            sandbox_id = (await sandbox.get_tags.aio())[THREAD_TAG]
             return self._handle(sandbox, spec, sandbox_id)
         sandbox, handle = live
         if await sandbox.poll.aio() is not None:
-            if self._live.get(provider_id) is live:
-                del self._live[provider_id]
-            return None
+            del self._live[provider_id]
+            raise KeyError(provider_id)
         return handle
 
     def _handle(self, sandbox: Any, spec: SandboxSpec, sandbox_id: str) -> ModalSandbox:
@@ -327,7 +265,6 @@ class ModalSandboxProvider:
         handle = ModalSandbox(
             sandbox,
             spec.env,
-            sandbox_id=sandbox_id,
             root=DISK_PATH if disk_sync else MOUNT_PATH,
             sync_argv=self.sync_argv(spec, sandbox_id) if disk_sync else None,
             push_argv=partial(self.push_argv, spec, sandbox_id) if disk_sync else None,
@@ -583,7 +520,6 @@ class ModalSandbox:
         env: Mapping[str, str],
         *,
         root: str = MOUNT_PATH,
-        sandbox_id: str | None = None,
         sync_argv: Sequence[str] | None = None,
         push_argv: Callable[[Sequence[str]], list[str]] | None = None,
         scrub_env: Sequence[str] = (),
@@ -591,7 +527,6 @@ class ModalSandbox:
         sync_timeout_s: float = 300.0,
     ) -> None:
         self._sandbox = sandbox
-        self.sandbox_id = sandbox_id
         self._sync_timeout = sync_timeout_s
         self._env = dict(env)
         self._scrub = tuple(scrub_env)
@@ -709,32 +644,23 @@ class ModalSandbox:
         Best effort, bounded, and never raises. Modal's ``terminate``, ``timeout`` and ``idle_timeout``
         kill the container outright, so this is the only path on which ``close`` runs.
         """
-        await self.close_checked()
-
-    async def close_checked(self) -> bool:
-        """Tell a registry whether the backend confirmed termination."""
         if not await self._stop_host() and self._sync_argv is not None:
             try:
                 pushed = await self._bounded_sync(self._sync_argv)
                 if pushed.returncode:
-                    _log.warning("%r: final push exited %d", self, pushed.returncode)
+                    tail = pushed.stderr[-500:]
+                    _log.warning("%r: final push exited %d: %s", self, pushed.returncode, tail)
             except Exception:  # noqa: BLE001 -- close never raises
-                _log.warning("%r: final push failed", self)
+                _log.warning("%r: final push failed", self, exc_info=True)
         # ``terminate`` only requests the stop; wait so ``attach`` sees it finished.
         # ``wait`` raises for a sandbox that ended by timeout; that is still closed.
         try:
             await asyncio.wait_for(self._sandbox.terminate.aio(), API_SLACK_S)
         except Exception:  # noqa: BLE001 -- close never raises
-            _log.warning("%r: terminate failed", self)
-            return False
-        try:
+            _log.warning("%r: terminate failed", self, exc_info=True)
+            return
+        with contextlib.suppress(Exception):
             await asyncio.wait_for(self._sandbox.wait.aio(raise_on_termination=False), API_SLACK_S)
-        except Exception:
-            # An exit due to timeout can raise. Require positive evidence of exit.
-            with contextlib.suppress(Exception):
-                return await asyncio.wait_for(self._sandbox.poll.aio(), API_SLACK_S) is not None
-            return False
-        return True
 
     async def _stop_host(self) -> bool:
         """``POST /v1/shutdown``; whether the host confirmed it closed and pushed."""
@@ -746,25 +672,11 @@ class ModalSandbox:
                 assert endpoint is not None
                 # The host's final push may wait for a running one: two timeouts.
                 timeout = 2 * self._sync_timeout + API_SLACK_S
-                status, data = await asyncio.to_thread(
+                status, _ = await asyncio.to_thread(
                     host.post, endpoint, Route.SHUTDOWN, b"{}", timeout
                 )
-                if status == HTTPStatus.UNAUTHORIZED:
-                    continue
-                if status != HTTPStatus.OK:
-                    return False
-                reply = CallResponse.model_validate(decode_object(data.decode()), strict=True)
-                storage = reply.storage
-                if reply != CallResponse(text="stopped", storage=storage):
-                    return False
-                return self._sync_argv is None or (
-                    storage is not None
-                    and storage.last_attempt_at is not None
-                    and storage.last_success_at == storage.last_attempt_at
-                    and not storage.pending
-                    and not storage.consecutive_failures
-                    and storage.last_error is None
-                )
+                if status != HTTPStatus.UNAUTHORIZED:
+                    return status == HTTPStatus.OK
         return False
 
     def __repr__(self) -> str:

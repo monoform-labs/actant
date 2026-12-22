@@ -8,7 +8,7 @@ from uuid import uuid4
 import pytest
 from temporalio import activity
 from temporalio.exceptions import ApplicationError
-from local_temporal import start_temporal
+from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
 from actant import AgentDefinition, tool
@@ -75,7 +75,7 @@ async def test_temporal_activity_failure_drains_siblings_and_repairs_transcript(
         return await activities.tools.execute_tool(payload)
 
     registered = [fn for fn in activities.all if fn.__name__ not in {"admit_tool", "execute_tool"}]
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         async with Worker(
             env.client,
@@ -106,7 +106,7 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
     """A timed-out worker can survive and finish after another worker repairs its run."""
     from actant.llm.messages import Message
     from actant.core import JSONObject
-    from actant.runtime.temporal.types import FinalizeRunInput, StartRunInput
+    from actant.runtime.temporal.types import FinalizeRunInput
     from actant.tools.calls import ToolCallRecord
 
     started, release = asyncio.Event(), asyncio.Event()
@@ -136,7 +136,8 @@ async def test_late_tool_completion_preserves_repaired_result() -> None:
             event_sink=Sink(),
         )
     )
-    await activities.runs.start_run(StartRunInput("a", "t", "r", 1))
+    await stores.threads.get_or_create("a", "t")
+    await stores.runs.create("a", "t", run_id="r", max_turns=1)
     record = ToolCallRecord(
         id="c",
         group_id="g",

@@ -119,33 +119,6 @@ def retained(message: Message) -> Message:
     return Message(role="user", content=[label, *body], tag=message.tag)
 
 
-def _complete_group(rows: Sequence[Message], position: int, end: int) -> bool:
-    calls = rows[position].tool_calls or []
-    expected = {c.id for c in calls}
-    following = rows[position + 1 : min(end, position + 1 + len(calls))]
-    return (
-        len(following) == len(calls) == len(expected)
-        and all(m.role == "tool" for m in following)
-        and {m.tool_call_id for m in following} == expected
-    )
-
-
-def _historical_request(message: Message) -> Message:
-    # The provider adapters would synthesize an interruption for the missing
-    # call, even if it actually succeeded. Preserve historical data as text.
-    calls = [
-        {"name": c.function.name, "arguments": c.function.arguments}
-        for c in message.tool_calls or []
-    ]
-    description = "Historical tool requests. Results omitted by compaction. " + json.dumps(calls)
-    if isinstance(message.content, list):
-        # A multimodal retained note needs the same block representation as a retained result.
-        return retained(replace(message, content=[*message.content, TextBlock(text=description)]))
-    return Message(
-        role="assistant", content=f"{message.content or ''}\n{description}", tag=message.tag
-    )
-
-
 def build_view(rows: Sequence[Message]) -> ModelView:
     """The model's view from ``list_for_model`` rows: the latest compaction rendered as
     its summary, kept rows (tool results whose call is not kept, as :func:`retained`),
@@ -162,17 +135,9 @@ def build_view(rows: Sequence[Message]) -> ModelView:
     for position, message in enumerate(rows):
         if message.kind == "compaction":
             continue
-        if position < at:
-            if message.role == "assistant" and message.tool_calls:
-                if not _complete_group(rows, position, at):
-                    message = _historical_request(message)
-                else:
-                    calls.update(c.id for c in message.tool_calls)
-            elif message.role == "tool":
-                if message.tool_call_id not in calls:
-                    message = retained(message)
-                elif message.tool_call_id is not None:
-                    calls.remove(message.tool_call_id)
+        if position < at and message.role == "tool" and message.tool_call_id not in calls:
+            message = retained(message)
+        calls.update(c.id for c in message.tool_calls or [])
         view.messages.append(message)
         view.ids.append(rows[position].id)
     # Usage reported before the compaction row measured the old context.

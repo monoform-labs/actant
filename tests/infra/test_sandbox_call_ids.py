@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from http import HTTPStatus
 
 import pytest
@@ -104,84 +103,3 @@ async def test_a_call_sent_again_after_its_result_was_delivered_does_not_run_aga
         for writer in list(serving.writers):
             writer.close()
         await server.wait_closed()
-
-
-@pytest.mark.parametrize("other", [True, 1.0])
-async def test_different_wire_types_under_one_id_conflict(other: object) -> None:
-    serving = host.Host({"s": Counter})
-    Counter.gate.set()
-    await serving.call(_request())
-    changed = _request().model_copy(update={"args": {"n": other}})
-    assert (await serving.call(changed))[0] is HTTPStatus.CONFLICT
-    assert Counter.runs == 1
-
-
-async def test_the_host_owns_the_request_and_retained_response() -> None:
-    serving = host.Host({"s": Counter})
-    request = _request()
-    first = asyncio.create_task(serving.call(request))
-    await asyncio.sleep(0)
-    request.args["n"] = 50
-    Counter.gate.set()
-    _, response = await first
-    assert response.text == "2"
-    response.images.append(
-        host.Image(name="extra", media_type="image/png", source=host.InlineSource(data_b64=""))
-    )
-    assert (await serving.call(_request()))[1].images == []
-    assert (await serving.call(request))[0] is HTTPStatus.CONFLICT
-    assert Counter.runs == 1
-
-
-async def test_non_finite_arguments_are_refused_before_dispatch() -> None:
-    serving = host.Host({"s": Counter})
-    Counter.gate.set()
-    request = _request().model_copy(update={"args": {"n": float("inf")}})
-    assert (await serving.call(request))[0] is HTTPStatus.BAD_REQUEST
-    assert serving.calls == {}
-
-
-async def _observe(
-    serving: host.Host, request: CallRequest
-) -> tuple[HTTPStatus, host.CallResponse]:
-    body = json.dumps({"call_id": request.call_id, "fingerprint": request.fingerprint()}).encode()
-    reader = asyncio.StreamReader()
-    reader.feed_data(body)
-    reader.feed_eof()
-    head = f"POST /v1/resume HTTP/1.1\r\nContent-Length: {len(body)}\r\n\r\n".encode()
-    status, response, _ = await serving.handle(head, reader)
-    return status, response
-
-
-async def test_resume_waits_for_the_exact_request_without_starting_it() -> None:
-    serving = host.Host({"s": Counter})
-    original = asyncio.create_task(serving.call(_request()))
-    await asyncio.sleep(0)
-    assert (await _observe(serving, _request(5)))[0] is HTTPStatus.CONFLICT
-    observer = asyncio.create_task(_observe(serving, _request()))
-    await asyncio.sleep(0)
-    assert not observer.done()
-    Counter.gate.set()
-    assert (await original)[1].text == "2"
-    status, result = await observer
-    assert status is HTTPStatus.OK and result.text == "2"
-    assert result.observed == _request().fingerprint()
-    assert await _observe(serving, _request()) == (status, result)
-    assert Counter.runs == 1
-
-
-async def test_a_missing_evicted_or_cancelled_before_start_call_cannot_be_resumed(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    serving = host.Host({"s": Counter})
-    Counter.gate.set()
-    assert (await _observe(serving, _request()))[0] is HTTPStatus.GONE
-    assert serving.calls == {}
-    await serving.call(_request())
-    monkeypatch.setattr(host, "KEEP_FINISHED_S", 0.0)
-    await serving.cancel("cancelled")
-    assert (await _observe(serving, _request()))[0] is HTTPStatus.GONE
-    never = _request(call_id="cancelled")
-    assert (await _observe(serving, never))[0] is HTTPStatus.GONE
-    assert list(serving.calls) == ["cancelled"]
-    assert Counter.runs == 1

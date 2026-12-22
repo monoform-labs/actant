@@ -23,11 +23,6 @@ class RunCompletion:
     artifacts: tuple[dict[str, object], ...] = field(default_factory=tuple)
 
     @property
-    def delivery_id(self) -> str:
-        """Deduplicate callbacks at the destination, including after an acknowledgement loss."""
-        return self.run_id
-
-    @property
     def succeeded(self) -> bool:
         return self.outcome == "completed"
 

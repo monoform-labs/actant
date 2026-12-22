@@ -12,7 +12,6 @@ from actant.llm.messages import Message
 from actant.runtime.events.publisher import EventSource
 from actant.runtime.events.types import ThreadEvent
 from actant.runtime.interfaces.stores import RuntimeStores
-from actant.runtime.stops import CancellationReceipt
 from actant.runtime.temporal.types import ThreadStateView
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -43,7 +42,7 @@ class ThreadRuntime(Protocol):
         payload: JSONObject | None = None,
     ) -> None: ...
 
-    async def cancel_thread(self, agent_id: str, thread_id: str) -> CancellationReceipt | None: ...
+    async def cancel_thread(self, agent_id: str, thread_id: str) -> None: ...
 
     async def get_state(self, agent_id: str, thread_id: str) -> ThreadStateView: ...
 
@@ -79,9 +78,9 @@ class ThreadHandle:
             payload=payload,
         )
 
-    async def cancel(self) -> CancellationReceipt | None:
-        """Return the stop receipt when the runtime supports it."""
-        return await self.runtime.cancel_thread(self.agent_id, self.thread_id)
+    async def cancel(self) -> None:
+        """Cancel the thread's Temporal workflow."""
+        await self.runtime.cancel_thread(self.agent_id, self.thread_id)
 
     async def state(self) -> ThreadStateView:
         return await self.runtime.get_state(self.agent_id, self.thread_id)

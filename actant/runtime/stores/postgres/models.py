@@ -9,11 +9,9 @@ from __future__ import annotations
 from datetime import datetime
 
 from sqlalchemy import (
-    BigInteger,
     Boolean,
     DateTime,
     Dialect,
-    Double,
     ForeignKey,
     Index,
     Integer,
@@ -23,7 +21,6 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
-from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import AsyncEngine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 from sqlalchemy.types import TypeDecorator
@@ -35,27 +32,6 @@ from actant.infra.sandbox.postgres import SANDBOX_METADATA
 
 class ActantRuntimeBase(DeclarativeBase):
     pass
-
-
-class ActantReceiptModel(ActantRuntimeBase):
-    """Thread-owned work and decisions that can outlive a run or workflow."""
-
-    __tablename__ = "actant_receipts"
-
-    agent_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    thread_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    kind: Mapped[str] = mapped_column(Text, primary_key=True)
-    key: Mapped[str] = mapped_column(Text, primary_key=True)
-    position: Mapped[int] = mapped_column(BigInteger)
-    state: Mapped[str] = mapped_column(Text)
-    data: Mapped[dict[str, object]] = mapped_column(JSONB)
-    scope: Mapped[str] = mapped_column(Text)
-    ready_at: Mapped[float | None] = mapped_column(Double)
-
-    __table_args__ = (
-        Index("ix_actant_receipts_order", "agent_id", "thread_id", "kind", "state", "position"),
-        Index("ix_actant_receipts_due", "kind", "scope", "ready_at"),
-    )
 
 
 class BlocksJSONB(TypeDecorator[list[Block]]):
@@ -77,31 +53,7 @@ class BlocksJSONB(TypeDecorator[list[Block]]):
 
 async def create_schema(engine: AsyncEngine) -> None:
     async with engine.begin() as connection:
-        if connection.dialect.name == "sqlite":
-            await connection.run_sync(_upgrade_sqlite)
         await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all)
-
-
-def _upgrade_sqlite(connection: Connection) -> None:
-    """Extend older local workspaces. Serialize inspection with concurrent initializers."""
-    driver = connection.connection.driver_connection
-    if not getattr(driver, "in_transaction", False):
-        connection.exec_driver_sql("BEGIN IMMEDIATE")
-    fields = {row[1] for row in connection.exec_driver_sql("PRAGMA table_info(actant_sandboxes)")}
-    if fields:
-        for name in ("owner_id", "lease_id", "transition"):
-            if name not in fields:
-                connection.exec_driver_sql(f"ALTER TABLE actant_sandboxes ADD COLUMN {name} TEXT")
-    for table in ("actant_messages", "actant_runs"):
-        columns = {row[1] for row in connection.exec_driver_sql(f"PRAGMA table_info({table})")}
-        if not columns:
-            continue
-        if "position" not in columns:
-            connection.exec_driver_sql(f"ALTER TABLE {table} ADD COLUMN position BIGINT")
-        connection.exec_driver_sql(
-            f"CREATE UNIQUE INDEX IF NOT EXISTS ux_{table}_position "
-            f"ON {table} (agent_id, thread_id, position)"
-        )
 
 
 class ActantThreadModel(ActantRuntimeBase):
@@ -130,11 +82,6 @@ class ActantThreadModel(ActantRuntimeBase):
 
 class ActantRunModel(ActantRuntimeBase):
     __tablename__ = "actant_runs"
-    __table_args__ = (
-        Index("ux_actant_runs_position", "agent_id", "thread_id", "position", unique=True),
-    )
-
-    position: Mapped[int | None] = mapped_column(BigInteger)
 
     run_id: Mapped[str] = mapped_column(Text, primary_key=True)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
@@ -157,8 +104,6 @@ class ActantMessageModel(ActantRuntimeBase):
     __tablename__ = "actant_messages"
 
     message_id: Mapped[str] = mapped_column(Text, primary_key=True)
-    # Legacy rows keep their original chronological order before the first positioned row.
-    position: Mapped[int | None] = mapped_column(BigInteger)
     agent_id: Mapped[str] = mapped_column(Text, nullable=False)
     thread_id: Mapped[str] = mapped_column(Text, nullable=False)
     turn_id: Mapped[str | None] = mapped_column(Text)
@@ -174,14 +119,8 @@ class ActantMessageModel(ActantRuntimeBase):
     # ``compaction`` rows mark where the model's view starts; see list_for_model.
     kind: Mapped[str] = mapped_column(Text, nullable=False, server_default=text("'message'"))
     tag: Mapped[str | None] = mapped_column(Text)
-    # A transaction may insert an answer and a reminder. PostgreSQL's now()
-    # would give both the same time and leave their order to random UUIDs.
-    # An adapter that supplies timestamps before insertion keeps its own order.
     created_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        nullable=False,
-        default=func.clock_timestamp(),
-        server_default=func.now(),
+        DateTime(timezone=True), nullable=False, server_default=func.now()
     )
     parts: Mapped[list["ActantMessagePartModel"]] = relationship(
         "ActantMessagePartModel",
@@ -191,7 +130,6 @@ class ActantMessageModel(ActantRuntimeBase):
     )
 
     __table_args__ = (
-        Index("ux_actant_messages_position", "agent_id", "thread_id", "position", unique=True),
         Index(
             "ix_actant_messages_thread_kind",
             "agent_id",
@@ -266,7 +204,6 @@ __all__ = [
     "ACTANT_RUNTIME_METADATA",
     "ActantMessageModel",
     "ActantMessagePartModel",
-    "ActantReceiptModel",
     "ActantRunModel",
     "ActantRuntimeBase",
     "ActantThreadModel",

@@ -20,7 +20,6 @@ class TemporalRuntimeActivities:
     def all(self) -> list[Callable[..., object]]:
         return [
             self.runs.start_run,
-            self.threads.claim_inbox,
             self.runs.run_turn,
             self.runs.compact_context,
             self.runs.summarize_context,

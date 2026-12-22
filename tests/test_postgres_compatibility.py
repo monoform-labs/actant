@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
@@ -15,10 +16,9 @@ from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from runtime_fixtures import postgres_stores
 from sqlalchemy import text
-from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from actant.infra.assets import AssetReference
 from actant.cli import invalid_block_rows
@@ -32,7 +32,7 @@ from actant.infra.blocks import (
 )
 from actant.tools.base import ToolResult
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
-from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores
+from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
 from actant.runtime.types.threads import RunStatus
 from actant.infra.sandbox import SandboxSpec
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
@@ -45,19 +45,23 @@ def postgres_schema() -> str:
 
 @pytest.fixture
 async def stores(postgres_schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]:
-    async with postgres_stores(postgres_schema) as backend:
-        yield backend
-
-
-async def test_failed_schema_creation_leaves_the_existing_store_intact(
-    stores: SQLAlchemyRuntimeStores, postgres_schema: str
-) -> None:
-    original = await stores.threads.get_or_create("a", "t")
-    with pytest.raises(DBAPIError) as collision:
-        async with postgres_stores(postgres_schema):
-            pytest.fail("a second test must never share an existing schema")
-    assert getattr(collision.value.orig, "sqlstate", None) == "42P06"  # duplicate_schema
-    assert await stores.threads.get_or_create("a", "t") == original
+    raw = os.environ.get("ACTANT_TEST_POSTGRES_URL")
+    if not raw:
+        pytest.skip("requires disposable ACTANT_TEST_POSTGRES_URL")
+    url = make_url(raw)
+    if url.host not in {"localhost", "127.0.0.1"} or url.database != "actant_core_test":
+        raise ValueError("test requires local actant_core_test database")
+    schema = postgres_schema
+    engine = create_async_engine(url, execution_options={"schema_translate_map": {None: schema}})
+    try:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'CREATE SCHEMA "{schema}"'))
+            await connection.run_sync(ACTANT_RUNTIME_METADATA.create_all)
+        yield SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
+    finally:
+        async with engine.begin() as connection:
+            await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
+        await engine.dispose()
 
 
 async def test_typed_blocks_usage_and_tool_results_round_trip(
@@ -155,36 +159,6 @@ async def test_validate_blocks_reports_only_the_rows_that_do_not_validate(
     assert "image.source.type" in errors
 
 
-async def test_sandbox_compare_handles_a_legacy_spec_without_discarding_unknown_fields(
-    stores: SQLAlchemyRuntimeStores,
-) -> None:
-    from dataclasses import replace
-    from actant.infra.sandbox.postgres import ActantSandboxModel
-
-    async with stores.messages.session_factory() as session, session.begin():
-        for key, spec in [
-            ("legacy", {"backend": "test"}),
-            ("future", {"backend": "test", "future": True}),
-        ]:
-            session.add(ActantSandboxModel(sandbox_id=key, provider_id="one", spec=spec))
-    from actant.infra.sandbox.store import SandboxRecord
-
-    with pytest.raises(ValueError, match="unsupported"):
-        await stores.sandboxes.get("future")
-    for key in ("legacy", "future"):
-        current = (
-            await stores.sandboxes.get(key)
-            if key == "legacy"
-            else SandboxRecord(key, "one", SandboxSpec(backend="test"))
-        )
-        assert current
-        held = replace(current, lease_id="lease")
-        assert await stores.sandboxes.exchange(current, held) == (key == "legacy")
-        assert await stores.sandboxes.forget_if(held if key == "legacy" else current) == (
-            key == "legacy"
-        )
-
-
 async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:
@@ -216,17 +190,16 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
 ) -> None:
     """Kill after the effect but before result persistence; a fresh process closes the
     call as interrupted without repeating the effect, and the run continues."""
-    from local_temporal import start_temporal
+    from temporalio.testing import WorkflowEnvironment
 
     from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
-    from actant.runtime import effects as claims
     from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 
     effects = tmp_path / "effects.txt"
     log_path = tmp_path / "worker.log"
     helper = Path(__file__).with_name("crash_worker.py")
     processes: list[asyncio.subprocess.Process] = []
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         # Only failure detection is shortened; the workflow, activities and retry
         # policy are production's.
         config = TemporalRuntimeConfig(
@@ -270,9 +243,6 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
                 results = [m for m in messages if m.role == "tool"]
                 assert len(results) == 1 and results[0].tool_call_id == "effect"
                 assert TOOL_INTERRUPTED in str(results[0].content)
-                async with stores.thread_transaction("a", "t") as tx:
-                    claim = await claims.lookup(tx, "effect")
-                    assert claim and claim.state == claims.EffectState.UNRESOLVED
                 assert messages[-1].content == "recovered"
                 assert effects.read_text().splitlines() == ["effect"]
             finally:

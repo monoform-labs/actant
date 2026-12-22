@@ -10,11 +10,10 @@ from actant.llm.base import LLMClient
 from actant.llm.messages import Message
 from actant.infra.sandbox.access import SandboxAccess
 from actant.infra.sandbox.base import SandboxSpec
-from actant.tools.registry import OfferObserver, ToolRegistry
+from actant.tools.registry import ToolRegistry
 
 if TYPE_CHECKING:
     from actant.runtime.events.streaming import StreamListener
-    from actant.tools.base import Tool
 
 
 @dataclass(frozen=True)
@@ -24,8 +23,6 @@ class AgentDefinition:
     persona: str
     llm: LLMClient
     tools: ToolRegistry
-    #: An empty set permits all registered tools. A nonempty set limits both
-    #: model schemas and work performed by each tool activity.
     tool_allowlist: set[str] = field(default_factory=set)
     max_turns_per_thread: int = 25
     #: Where this agent's sandboxed tools run. ``None`` means no tool may
@@ -58,22 +55,15 @@ class AgentDefinition:
         if not self.llm.supports_allowed_tools:
             raise ValueError(f"{type(self.llm).__name__} cannot honour final_tools")
 
-    def allowed_tool(self, name: str) -> Tool | None:
-        if self.tool_allowlist and name not in self.tool_allowlist:
-            return None
-        return self.tools.get(name)
-
     async def complete(
         self,
         messages: Sequence[Message],
         listener: "StreamListener | None" = None,
         *,
         final_turn: bool = False,
-        on_offer: OfferObserver | None = None,
     ) -> Message:
-        schemas = self.tools.schemas_for(self.tool_allowlist, on_offer=on_offer)
         if final_turn and self.final_tools:
-            answer = await self.llm.complete(
+            return await self.llm.complete(
                 self.persona,
                 [
                     *messages,
@@ -82,20 +72,13 @@ class AgentDefinition:
                         content=f"Last turn: use {', '.join(self.final_tools)} to finish your remaining changes.",
                     ),
                 ],
-                schemas,
+                self.tools.schemas_for(self.tool_allowlist),
                 listener,
                 allowed_tools=self.final_tools,
             )
-            # A client advertising support can still return an unconstrained
-            # answer. Never commit a partial tool group from such a response.
-            if not answer.tool_calls or any(
-                call.function.name not in self.final_tools for call in answer.tool_calls
-            ):
-                raise ValueError("the final answer must call only final_tools")
-            return answer
         return await self.llm.complete(
             self.persona,
             list(messages),
-            schemas,
+            self.tools.schemas_for(self.tool_allowlist),
             listener,
         )

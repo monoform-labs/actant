@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import uuid
 
-from local_temporal import start_temporal
+from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
 from actant.llm.providers.fake import FakeLLM, FakeResponse
@@ -42,7 +42,7 @@ async def test_a_keyed_message_sent_again_while_queued_is_taken_once() -> None:
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

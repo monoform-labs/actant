@@ -23,23 +23,18 @@ from typing import cast
 
 import pytest
 from temporalio.client import Client
-from local_temporal import start_temporal
-from temporalio.testing import ActivityEnvironment, WorkflowEnvironment
+from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
 from actant.core import JSONObject, new_id
-from actant.infra.blocks import TextBlock
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime import AgentRuntime
 from actant.runtime.temporal.types import (
-    CompactionConfig,
     DeferredToolResolution,
     InboundMessage,
-    RunTurnInput,
-    StartRunInput,
     TemporalRuntimeConfig,
     ThreadInput,
 )
@@ -137,7 +132,7 @@ async def _run(
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,
@@ -308,14 +303,7 @@ async def test_run_and_group_bookkeeping_runs_as_local_activities() -> None:
             if event.HasField("marker_recorded_event_attributes"):
                 markers.append(event.marker_recorded_event_attributes.marker_name)
         assert scheduled == ["run_turn", "admit_tool", "execute_tool", "run_turn"]
-        assert markers == [
-            "core_patch",
-            "core_local_activity",
-            "core_patch",
-            "core_patch",  # Decision heartbeats and scoped tool groups.
-            "core_local_activity",
-            "core_local_activity",
-        ]
+        assert markers == ["core_local_activity"] * 3
 
         messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
         assert [(m.role, m.content) for m in messages] == [
@@ -857,7 +845,7 @@ async def test_run_completion_handler_receives_persisted_boundary() -> None:
 
 
 async def _gated_run(
-    fake: FakeLLM, gate: TurnGate, compaction: CompactionConfig | None = None
+    fake: FakeLLM, gate: TurnGate
 ) -> tuple[RunCompletion, _RecordingEvents, _RunSetup]:
     """Run one message through a gated worker; return its completion."""
     completions: list[RunCompletion] = []
@@ -871,7 +859,7 @@ async def _gated_run(
         captured.append(s)
         handle_workflow = await client.start_workflow(
             AgentThreadWorkflow.run,
-            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5, context_compaction=compaction),
+            ThreadInput(_AGENT, _THREAD, max_turns_per_run=5),
             id=f"thread-{uuid.uuid4().hex}",
             task_queue=s.task_queue,
             start_signal="inbound",
@@ -891,10 +879,7 @@ async def _gated_run(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("compaction", [None, CompactionConfig()])
-async def test_turn_gate_refusal_ends_run_before_any_model_call(
-    compaction: CompactionConfig | None,
-) -> None:
+async def test_turn_gate_refusal_ends_run_before_any_model_call() -> None:
     seen: list[TurnStart] = []
 
     async def gate(turn: TurnStart) -> str | None:
@@ -902,7 +887,7 @@ async def test_turn_gate_refusal_ends_run_before_any_model_call(
         return "credit balance exhausted"
 
     fake = FakeLLM([FakeResponse(text="never")])
-    completion, hooks, s = await _gated_run(fake, gate, compaction)
+    completion, hooks, s = await _gated_run(fake, gate)
 
     assert fake.calls == []
     assert [(t.agent_id, t.thread_id, t.run_id, t.turn_index) for t in seen] == [
@@ -918,46 +903,7 @@ async def test_turn_gate_refusal_ends_run_before_any_model_call(
     assert not any(kind == "turn_start" for kind, _ in hooks.events)
     # The user's message is kept even though no turn ran.
     messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-    assert [(m.role, m.content) for m in messages] == [("user", "hi")]
-    assert [event for event in hooks.events if event[0] == "user"] == [("user", "hi")]
-
-
-async def test_turn_gate_refusal_resumes_a_partly_stored_batch() -> None:
-    """A worker died after writing the first of two messages on a refused turn."""
-
-    async def gate(turn: TurnStart) -> str:
-        return "budget reached"
-
-    fake = FakeLLM([FakeResponse(text="never")])
-    stores = InMemoryRuntimeStores()
-    activities = TemporalRuntimeActivities(
-        ActivityContext(
-            stores=stores, resolve_agent=static_agents({_AGENT: _agent(fake)}), turn_gate=gate
-        )
-    )
-    await activities.runs.start_run(StartRunInput(_AGENT, _THREAD, "run", 5))
-    await stores.messages.append_user(_AGENT, _THREAD, "one", turn_id="turn", tag="first")
-    block = TextBlock(text="two")
-    payload = RunTurnInput(
-        _AGENT,
-        _THREAD,
-        "run",
-        "turn",
-        1,
-        new_messages=[
-            InboundMessage("one", tag="first"),
-            InboundMessage([block.model_dump()], tag="second"),
-        ],
-        context_compaction=CompactionConfig(),
-    )
-    env = ActivityEnvironment()
-    for attempt in (2, 3):
-        env.info = replace(env.info, attempt=attempt)
-        result = await env.run(activities.runs.run_turn, payload)
-        assert result.stop_reason == "budget reached"
-    messages = await stores.messages.list_for_turn(_AGENT, _THREAD, "turn")
-    assert [(m.tag, m.content) for m in messages] == [("first", "one"), ("second", [block])]
-    assert fake.calls == []
+    assert [m.role for m in messages] == ["user"]
 
 
 @pytest.mark.asyncio
@@ -1030,7 +976,7 @@ async def test_a_message_racing_the_ending_is_not_lost() -> None:
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

@@ -242,8 +242,7 @@ class Worker:
         code = self.process.returncode
         return CallResponse(
             error=f"WorkerDied: the process serving this call exited (code {code}) before it "
-            "answered; the call may have run in part",
-            uncertain=True,
+            "answered; the call may have run in part"
         )
 
     async def _listen(self) -> None:

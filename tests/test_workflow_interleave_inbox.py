@@ -14,7 +14,7 @@ import asyncio
 import uuid
 
 from temporalio.client import Client, WorkflowHandle, WorkflowHistory
-from local_temporal import start_temporal
+from temporalio.testing import WorkflowEnvironment
 from temporalio.worker import Replayer, Worker
 
 from actant.llm.messages import Message
@@ -58,7 +58,7 @@ async def _message_while_a_tool_waits(
     )
     task_queue = f"test-actant-{uuid.uuid4().hex[:8]}"
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,

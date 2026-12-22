@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-from copy import deepcopy
 from collections.abc import Awaitable, Callable
 from string import Formatter
 from typing import TypeAlias, TypeVar, cast, get_type_hints, overload
@@ -12,7 +11,6 @@ from typing import TypeAlias, TypeVar, cast, get_type_hints, overload
 from pydantic import BaseModel, ConfigDict, ValidationError, create_model
 
 from actant.core import JSONObject
-from actant.tools.validated import argument_key
 from actant.tools.admission import (
     ToolCallView,
     ToolDecision,
@@ -39,14 +37,6 @@ ResolutionCallback: TypeAlias = Callable[
 AwaitedT = TypeVar("AwaitedT")
 
 
-def _matches(params: ToolArguments, ctx: CallContext | None) -> bool:
-    return (
-        ctx is None
-        or ctx.admitted_arguments is None
-        or ctx.admitted_arguments == argument_key(params)
-    )
-
-
 class FunctionToolInvocation(BaseToolInvocation[ToolArguments, object]):
     """One validated invocation of a :class:`FunctionTool`."""
 
@@ -60,15 +50,8 @@ class FunctionToolInvocation(BaseToolInvocation[ToolArguments, object]):
     def get_description(self) -> str:
         return f"Running {self._tool.name}"
 
-    def argument_key(self) -> str:
-        return argument_key(self.params)
-
     async def execute(self) -> ToolResult:
-        # A synchronous function can start in a thread after another await.
-        params = deepcopy(self.params)
-        if not _matches(params, self._ctx):
-            return ToolResult.fail("Validated arguments changed after admission")
-        return await self._tool._execute(params, self._ctx)
+        return await self._tool._execute(self.params, self._ctx)
 
 
 class FunctionTool:
@@ -161,17 +144,24 @@ class FunctionTool:
         resolution: ToolResolution,
         ctx: CallContext | None = None,
     ) -> ToolResult:
-        if self.approval is not None and resolution.approved is not True:
-            return ToolResult.fail("Tool call was not approved")
-        if self.approval is not None or self.resolve is not None:
-            params = self._validated_params(call.args)
-            if not _matches(params, ctx):
-                return ToolResult.fail("Validated arguments changed after admission")
-            if self.approval is not None:
-                return await self._execute(params, ctx)
-            if self.resolve is not None:
-                return _as_result(await _invoke_resolution(self.resolve, params, resolution))
-        return ToolResult.ok(resolution.default_output())
+        if self.approval is not None:
+            if resolution.approved is not True:
+                return ToolResult.fail("Tool call was not approved")
+            return await self._execute(self._validated_params(call.args), ctx)
+        if self.resolve is not None:
+            return _as_result(
+                await _invoke_resolution(
+                    self.resolve,
+                    self._validated_params(call.args),
+                    resolution,
+                )
+            )
+        output: dict[str, object] = {
+            "approved": resolution.approved,
+            "answer": resolution.answer,
+        }
+        output.update(resolution.payload)
+        return ToolResult.ok(output)
 
     async def _execute(self, params: ToolArguments, ctx: CallContext | None) -> ToolResult:
         arguments = dict(params)

@@ -10,7 +10,7 @@ from uuid import uuid4
 
 import pytest
 from temporalio.client import Client
-from local_temporal import start_temporal
+from temporalio.testing import WorkflowEnvironment
 
 from actant import AgentDefinition, tool
 from actant.infra.blocks import Base64Source, InlineImageBlock
@@ -50,7 +50,7 @@ async def test_same_runtime_submits_runs_and_uses_worker_resolved_limits() -> No
         calls.append((agent_id, thread_id))
         return agent
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -115,7 +115,7 @@ async def test_approval_resumes_with_a_new_runtime_and_resolver() -> None:
         second_resolutions.append(thread_id)
         return agent
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         api = AgentRuntime(client=env.client, stores=stores, config=config)
         first = AgentRuntime(
@@ -167,7 +167,7 @@ async def test_observer_failure_does_not_fail_or_repeat_model_work() -> None:
         if len(completions) == 1:
             raise RuntimeError("retry durable callback")
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -200,7 +200,7 @@ async def test_unknown_agent_finishes_failed_and_notifies_without_running_model(
     async def complete(completion: RunCompletion) -> None:
         completions.append(completion)
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -257,7 +257,7 @@ async def test_tool_asset_is_resolved_for_model_but_stored_as_reference() -> Non
         return agent
 
     stores = InMemoryRuntimeStores()
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -317,7 +317,7 @@ async def test_shutdown_waits_for_active_tool_and_returns_from_run_worker() -> N
     async def resolve(agent_id: str, thread_id: str) -> AgentDefinition:
         return agent
 
-    async with await start_temporal() as env:
+    async with await WorkflowEnvironment.start_local() as env:
         stores = InMemoryRuntimeStores()
         runtime = AgentRuntime(
             client=env.client,

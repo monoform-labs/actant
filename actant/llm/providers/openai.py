@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import asyncio
 import logging
 import random
@@ -22,7 +23,6 @@ from openai.types.shared_params.reasoning import Reasoning
 
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock
 from actant.core import JSONObject
-from actant.llm.arguments import parse_arguments
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -354,7 +354,9 @@ class OpenAIProvider:
             stream = await manager.__aenter__()
         try:
             events = stream.__aiter__()
-            stalled = _StalledCall()
+            whitespace = 0
+            arguments = ""
+            open_call: tuple[str | None, str | None] = (None, None)
             emitting = False
             # A gateway may fail a filtered request with ``response.failed`` (no error), then an
             # ``error`` event naming why: the failure is raised at that event or stream end.
@@ -379,10 +381,15 @@ class OpenAIProvider:
                 if event.type == "response.output_item.added":
                     emitting = event.item.type in ("message", "function_call")
                     if event.item.type == "function_call":
-                        stalled.open(event.item, event.output_index)
+                        # remembered here, not from the listener's state: a completion with
+                        # no listener still has to be able to salvage a stalled call below
+                        open_call = (
+                            getattr(event.item, "call_id", None),
+                            getattr(event.item, "name", None),
+                        )
+                        arguments = ""
                 elif event.type == "response.output_item.done":
                     emitting = False
-                    stalled.close(event.output_index)
                 elif event.type == "error":
                     if event.code == "content_policy_violation":
                         raise ContentBlocked(event.message)
@@ -395,9 +402,37 @@ class OpenAIProvider:
                 elif event.type == "response.failed" or event.type == "response.incomplete":
                     raise _unfinished(event.response)
                 elif event.type == "response.function_call_arguments.delta":
-                    call = stalled.feed(event.item_id, event.output_index, event.delta or "")
-                    if call is not None:
-                        return Message(role="assistant", tool_calls=[call]), 0
+                    delta = event.delta or ""
+                    arguments += delta
+                    whitespace = (
+                        whitespace + len(delta)
+                        if not delta.strip()
+                        else len(delta) - len(delta.rstrip())
+                    )
+                    if whitespace >= 300:
+                        # The model wrote every argument and then streamed whitespace instead
+                        # of stopping. When what it wrote is already one complete object, that
+                        # is the call: take it rather than spend a turn asking again. Arguments
+                        # cut mid-string (a file's content) are genuinely unfinished and retry.
+                        whole = _whole_arguments(arguments)
+                        call_id, name = open_call
+                        if whole is not None and call_id and name:
+                            return (
+                                Message(
+                                    role="assistant",
+                                    tool_calls=[
+                                        ToolCall(
+                                            id=call_id,
+                                            function=ToolCallFunction(name=name, arguments=whole),
+                                        )
+                                    ],
+                                ),
+                                0,
+                            )
+                        raise StreamInterrupted(
+                            "tool arguments contain 300 consecutive whitespace characters",
+                            retryable=True,
+                        )
                 if listener is None:
                     continue
                 await _forward_stream_event(event, listener, tool_stream_state)
@@ -725,48 +760,23 @@ def _usage_int(usage: object, field: str) -> int | None:
         return None
 
 
-class _StalledCall:
-    """Recover only one complete function call stalled on trailing whitespace."""
+def _whole_arguments(text: str) -> str | None:
+    """`text` as one compact JSON object when it already is one, else None.
 
-    def __init__(self) -> None:
-        self.calls = 0
-        self.index: int | None = None
-        self.item_id: str | None = None
-        self.call_id: str | None = None
-        self.name: str | None = None
-        self.arguments: list[str] = []
-        self.whitespace = 0
+    gpt-6-astra writes every argument of a call and then streams whitespace instead of
+    stopping, several times per authoring round. What it wrote is the call, so taking it
+    saves a turn. Only the closing brace may be missing: arguments cut inside a string (a
+    file's content in a write) are genuinely unfinished and must be asked for again.
+    """
 
-    def open(self, item: object, index: int) -> None:
-        self.calls += 1
-        self.index = index
-        self.item_id = getattr(item, "id", None)
-        self.call_id = getattr(item, "call_id", None)
-        self.name = getattr(item, "name", None)
-        self.whitespace = 0
-        self.arguments = [getattr(item, "arguments", "") or ""]
-
-    def close(self, index: int) -> None:
-        if self.index == index:
-            self.index = None
-
-    def feed(self, item_id: str, index: int, delta: str) -> ToolCall | None:
-        if index != self.index or not item_id or item_id != self.item_id:
-            self.index = None
-        self.arguments.append(delta)
-        self.whitespace = (
-            self.whitespace + len(delta) if not delta.strip() else len(delta) - len(delta.rstrip())
-        )
-        if self.whitespace < 300:
-            return None
-        if self.calls == 1 and self.index is not None and self.call_id and self.name:
-            body = "".join(self.arguments).rstrip(" \r\n\t")
-            try:
-                parse_arguments(body)
-            except ValueError:
-                pass
-            else:
-                return ToolCall(self.call_id, ToolCallFunction(self.name, body))
-        raise StreamInterrupted(
-            "tool arguments contain 300 consecutive whitespace characters", retryable=True
-        )
+    body = text.strip().rstrip(",")
+    if not body.startswith("{"):
+        return None
+    for candidate in (body, body + "}"):
+        try:
+            parsed = json.loads(candidate)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            return json.dumps(parsed, separators=(",", ":"))
+    return None
