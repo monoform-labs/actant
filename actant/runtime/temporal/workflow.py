@@ -84,10 +84,10 @@ from actant.runtime.temporal.types import (
 _ADMIT_TIMEOUT = timedelta(minutes=10)
 _FINALIZE_TIMEOUT = timedelta(seconds=60)
 _PROJECTION_TIMEOUT = timedelta(seconds=30)
-#: A tool call whose worker was lost (it stopped heartbeating, or outlived its timeout)
-#: is attempted again: ``execute_tool`` returns a stored result as is, runs a
-#: ``retry_safe`` tool again, and closes any other as interrupted. Every failure inside
-#: the activity is already a result, so only a lost attempt reaches this policy. The same
+#: A tool call whose worker was lost (it stopped heartbeating, or outlived its timeout),
+#: or whose result could not be stored, is attempted again: ``execute_tool`` returns a
+#: stored result as is, runs a ``retry_safe`` tool again, and closes any other as
+#: interrupted. What a tool raises is its result and never reaches this policy. The same
 #: holds for ``admit_tool``, which runs nothing the call would do.
 _LOST_TOOL_RETRY = RetryPolicy(maximum_attempts=3)
 #: A model turn whose worker was lost is attempted again: ``run_turn`` picks up from what

@@ -16,7 +16,10 @@ result. The new contract makes that impossible.
 from __future__ import annotations
 
 from actant.runtime.temporal.activities.context import ActivityContext
-from runtime_fixtures import static_agents
+from actant import tool
+from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
+from actant.runtime.types.threads import RunStatus
+from runtime_fixtures import Host, static_agents
 
 import asyncio
 import uuid
@@ -342,3 +345,35 @@ async def test_mixed_group_one_explodes_one_succeeds(stores: RuntimeStores) -> N
         await asyncio.wait_for(handle.result(), timeout=5.0)
 
     await _run(stores, body, agent=agent)
+
+
+async def test_a_call_whose_result_could_not_be_stored_is_not_reported_as_never_run(
+    host: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ran: list[str] = []
+
+    @tool
+    async def place() -> str:
+        """Place the order."""
+        ran.append("placed")
+        return "placed"
+
+    store = host.stores.tool_calls
+    update_status, failures = store.update_status, [ConnectionError("database restarted")]
+
+    async def once_down(tc_id: str, status: ToolCallStatus, **values: object) -> bool:
+        if status is ToolCallStatus.COMPLETED and failures:
+            raise failures.pop()
+        return await update_status(tc_id, status, **values)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(store, "update_status", once_down)
+    llm = FakeLLM([FakeResponse(tool_calls=[_tool_call("place")]), FakeResponse(text="done")])
+    agent = AgentDefinition(id=_AGENT, name="a", persona="p", llm=llm, tools=ToolRegistry([place]))
+    queue = await host.serve(
+        ActivityContext(stores=host.stores, resolve_agent=static_agents({_AGENT: agent}))
+    )
+    run = await host.run(queue, ThreadInput(_AGENT, _THREAD), "go")
+    messages = await host.stores.messages.list_for_thread(_AGENT, _THREAD)
+    assert run.status is RunStatus.IDLE and ran == ["placed"] and not failures
+    assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]
+    assert TOOL_INTERRUPTED in str(messages[2].content)

@@ -52,159 +52,124 @@ class ToolActivities:
     @activity.defn(name=ActivityName.ADMIT_TOOL)
     async def admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
         """Classify one tool as allowed, blocked, or waiting."""
-        try:
-            return await self._admit_tool(payload)
-        except Exception as exc:  # noqa: BLE001 -- activity boundary
-            return await self._admit_failed(payload.tool_call_id, f"admission_error: {exc}")
-
-    async def _admit_tool(self, payload: AdmitInput) -> AdmitOutcome:
-        agent = await self.context.agent(payload.agent_id, payload.thread_id)
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
-        events = self.context.events(
-            thread, run_id=record.run_id, turn_id=record.turn_id, turn_index=record.turn_index
-        )
-        tool = agent.tools.get(record.name)
-        if tool is None:
-            return await self._deny(record, events, f"Tool {record.name} not found")
-
         try:
-            # The same builder execution uses, so a tool that needs its call
-            # gets the same invocation in both places. Building one way here
-            # and another there is how can_execute ends up inspecting an
-            # object unlike the one that will actually run.
-            invocation = await tool.build(
-                record.args, await self._call_context(agent, tool, record)
-            )
-        except Exception as exc:  # noqa: BLE001
-            return await self._deny(record, events, f"Tool build error: {exc}")
+            decision, prompt = await self._decide(record)
+        except Exception as exc:  # noqa: BLE001 -- the tool's own code
+            decision, prompt = ToolDecision.deny(f"admission_error: {exc}"), ""
 
-        context = TurnContext(
-            agent=agent,
-            system_prompt=agent.persona,
-            messages=await self.context.stores.messages.list_for_thread(
-                payload.agent_id, payload.thread_id
-            ),
-            thread_id=payload.thread_id,
-            turn_id=record.turn_id,
-            turn_index=record.turn_index,
-        )
-        decision = await _tool_decision(tool, record, invocation, context)
         if decision.kind == ToolDecisionKind.DENY:
-            return await self._deny(record, events, decision.reason or "Tool call denied")
+            return await self._deny(record, decision.reason or "Tool call denied")
         if decision.kind == ToolDecisionKind.AWAIT_HUMAN:
-            request = decision.wait_request
-            request_data = request.to_dict() if request is not None else None
-            prompt = decision.reason or invocation.get_description()
-            if not await self.context.stores.tool_calls.update_status(
-                record.id,
-                ToolCallStatus.WAITING,
-                prompt=prompt,
-                wait_request=request_data,
-            ):
-                return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
-            await events.on_tool_waiting(
-                record.id, prompt, record.turn_id, wait_request=request_data
-            )
-            return AdmitOutcome(
-                tool_call_id=record.id,
-                decision=AdmitDecision.AWAIT_HUMAN.value,
-                reason=decision.reason,
-                wait_request=request_data,
-            )
-
+            return await self._wait(record, decision, prompt)
         if not await self.context.stores.tool_calls.update_status(
             record.id, ToolCallStatus.RUNNING
         ):
             return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
         return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.EXECUTE.value)
 
-    async def _deny(
-        self, record: ToolCallRecord, events: RuntimeEvents, reason: str
-    ) -> AdmitOutcome:
+    async def _decide(self, record: ToolCallRecord) -> tuple[ToolDecision, str]:
+        """What the tool says of this call, and how to describe it to a person."""
+        agent = await self.context.agent(record.agent_id, record.thread_id)
+        tool = agent.tools.get(record.name)
+        if tool is None:
+            return ToolDecision.deny(f"Tool {record.name} not found"), ""
+        # Built as execution builds it, so ``can_execute`` sees the invocation that will run.
+        invocation = await tool.build(record.args, await self._call_context(agent, tool, record))
+        context = TurnContext(
+            agent=agent,
+            system_prompt=agent.persona,
+            messages=await self.context.stores.messages.list_for_thread(
+                record.agent_id, record.thread_id
+            ),
+            thread_id=record.thread_id,
+            turn_id=record.turn_id,
+            turn_index=record.turn_index,
+        )
+        decision = await _tool_decision(tool, record, invocation, context)
+        return decision, decision.reason or invocation.get_description()
+
+    async def _deny(self, record: ToolCallRecord, reason: str) -> AdmitOutcome:
         result = ToolResult.fail(reason)
         result.tool_call_id = record.id
         if await self.context.stores.tool_calls.update_status(
             record.id, ToolCallStatus.BLOCKED, result=result.to_dict()
         ):
+            events = await self._events(record)
             await events.on_tool_result(record.id, result, record.turn_id)
         return AdmitOutcome(
-            tool_call_id=record.id,
-            decision=AdmitDecision.DENY.value,
-            reason=reason,
+            tool_call_id=record.id, decision=AdmitDecision.DENY.value, reason=reason
         )
 
-    async def _admit_failed(self, tool_call_id: str, reason: str) -> AdmitOutcome:
-        result = ToolResult.fail(reason)
-        result.tool_call_id = tool_call_id
-        try:
-            await self.context.stores.tool_calls.update_status(
-                tool_call_id, ToolCallStatus.BLOCKED, result=result.to_dict()
-            )
-        except Exception:  # noqa: BLE001 -- preserve structured boundary
-            pass
+    async def _wait(
+        self, record: ToolCallRecord, decision: ToolDecision, prompt: str
+    ) -> AdmitOutcome:
+        request = decision.wait_request.to_dict() if decision.wait_request is not None else None
+        if not await self.context.stores.tool_calls.update_status(
+            record.id, ToolCallStatus.WAITING, prompt=prompt, wait_request=request
+        ):
+            return AdmitOutcome(tool_call_id=record.id, decision=AdmitDecision.DENY.value)
+        events = await self._events(record)
+        await events.on_tool_waiting(record.id, prompt, record.turn_id, wait_request=request)
         return AdmitOutcome(
-            tool_call_id=tool_call_id,
-            decision=AdmitDecision.DENY.value,
-            reason=reason,
+            tool_call_id=record.id,
+            decision=AdmitDecision.AWAIT_HUMAN.value,
+            reason=decision.reason,
+            wait_request=request,
         )
 
     @activity.defn(name=ActivityName.EXECUTE_TOOL)
     async def execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
-        """Execute and persist one previously admitted tool call."""
-        try:
-            return await self._execute_tool(payload)
-        except Exception as exc:  # noqa: BLE001 -- activity boundary
-            return await self._execute_failed(payload.tool_call_id, f"execute_error: {exc}")
+        """Execute and persist one previously admitted tool call.
 
-    async def _execute_tool(self, payload: ExecuteInput) -> ExecuteOutcome:
-        agent = await self.context.agent(payload.agent_id, payload.thread_id)
+        Whatever the tool raises is its result. A result that could not be stored raises:
+        the next attempt knows the call may have run, and says so.
+        """
         record = await self.context.stores.tool_calls.get(payload.tool_call_id)
         if record.status in TERMINAL:
             return _outcome_from_record(record)
-        tool = agent.tools.get(record.name)
-        if tool is None:
-            return await self._execute_failed(record.id, f"Tool {record.name} not found")
-        if activity.in_activity() and activity.info().attempt > 1:
-            # An earlier attempt was lost with its worker before it stored a result.
-            # Run it again only when the tool says that is safe; otherwise close it
-            # so the run goes on and the model sees what happened.
-            if not getattr(tool, "retry_safe", False):
-                return await self._execute_failed(record.id, TOOL_INTERRUPTED)
-        # A tool that runs code can take minutes, and opening its sandbox can
-        # too (an image builds on first use). Heartbeats keep Temporal from
-        # mistaking a long healthy activity for a dead worker, and let a
-        # cancellation reach it; they start before anything slow.
+        # Heartbeats keep Temporal from mistaking a slow sandbox or tool for a dead
+        # worker, and let a cancellation reach it.
         async with heartbeating():
             try:
-                try:
-                    ctx = await self._call_context(agent, tool, record, payload.context)
-                    with calling(ctx):
-                        invocation = await tool.build(record.args, ctx)
-                except Exception as exc:  # noqa: BLE001
-                    return await self._execute_failed(record.id, f"Tool build error: {exc}")
-                with calling(ctx):
-                    result = await invocation.execute()
-            except Exception as exc:  # noqa: BLE001
+                result = await self._run_tool(record, payload.context)
+            except Exception as exc:  # noqa: BLE001 -- the tool's own code
                 result = ToolResult.fail(f"Tool execution error: {exc}")
-            else:
-                result = await self._materialise(agent, record, ctx, result)
+        return await self._save_result(record, result)
 
+    async def _run_tool(
+        self, record: ToolCallRecord, context: Mapping[str, Any] | None
+    ) -> ToolResult:
+        agent = await self.context.agent(record.agent_id, record.thread_id)
+        tool = agent.tools.get(record.name)
+        if tool is None:
+            return ToolResult.fail(f"Tool {record.name} not found")
+        attempted = activity.in_activity() and activity.info().attempt > 1
+        if attempted and not getattr(tool, "retry_safe", False):
+            return ToolResult.fail(TOOL_INTERRUPTED)
+        ctx = await self._call_context(agent, tool, record, context)
+        with calling(ctx):
+            invocation = await tool.build(record.args, ctx)
+            result = await invocation.execute()
+        return await self._materialise(agent, record, ctx, result)
+
+    async def _save_result(self, record: ToolCallRecord, result: ToolResult) -> ExecuteOutcome:
+        """Store a call's result and announce it; the first result a call is given stands."""
         result.tool_call_id = record.id
         status = ToolCallStatus.COMPLETED if result.error is None else ToolCallStatus.FAILED
         if not await self.context.stores.tool_calls.update_status(
             record.id, status, result=result.to_dict()
         ):
             return _outcome_from_record(await self.context.stores.tool_calls.get(record.id))
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
-        await self.context.events(
-            thread, run_id=record.run_id, turn_id=record.turn_id, turn_index=record.turn_index
-        ).on_tool_result(record.id, result, record.turn_id)
+        events = await self._events(record)
+        await events.on_tool_result(record.id, result, record.turn_id)
         return _outcome(record.id, result)
+
+    async def _events(self, record: ToolCallRecord) -> RuntimeEvents:
+        thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
+        return self.context.events(
+            thread, run_id=record.run_id, turn_id=record.turn_id, turn_index=record.turn_index
+        )
 
     async def _call_context(
         self,
@@ -254,13 +219,9 @@ class ToolActivities:
         if not paths:
             return result
         if self.context.artifact_sink is None:
-            failed = ToolResult.fail(
-                "deliverables were listed but the worker has no artifact sink"
+            return _not_terminal(
+                result, "deliverables were listed but the worker has no artifact sink"
             )
-            failed.metadata = {
-                k: v for k, v in result.metadata.items() if k != MetadataKey.TERMINAL
-            }
-            return failed
         sandbox = ctx.sandbox
         if sandbox is None:
             thread = await self.context.stores.threads.get(record.agent_id, record.thread_id)
@@ -270,29 +231,13 @@ class ToolActivities:
             try:
                 data = await sandbox.read(path)
             except Exception as exc:  # noqa: BLE001 -- the path is the model's claim
-                failed = ToolResult.fail(f"deliverable {path!r} could not be read: {exc}")
-                failed.metadata = {
-                    k: v for k, v in result.metadata.items() if k != MetadataKey.TERMINAL
-                }
-                return failed
+                return _not_terminal(result, f"deliverable {path!r} could not be read: {exc}")
             mime = mimetypes.guess_type(path)[0] or "application/octet-stream"
             name = path.rsplit("/", 1)[-1]
             ref = await self.context.artifact_sink.save(record.thread_id, name, data, mime)
             refs.append(ref.to_dict())
         result.metadata[MetadataKey.ARTIFACTS] = refs
         return result
-
-    async def _execute_failed(self, tool_call_id: str, reason: str) -> ExecuteOutcome:
-        result = ToolResult.fail(reason)
-        result.tool_call_id = tool_call_id
-        try:
-            if not await self.context.stores.tool_calls.update_status(
-                tool_call_id, ToolCallStatus.FAILED, result=result.to_dict()
-            ):
-                return _outcome_from_record(await self.context.stores.tool_calls.get(tool_call_id))
-        except Exception:  # noqa: BLE001 -- preserve structured boundary
-            pass
-        return ExecuteOutcome(tool_call_id=tool_call_id, status=ExecuteStatus.FAILED.value)
 
     @activity.defn(name=ActivityName.RESOLVE_TOOL)
     async def resolve_tool(self, payload: ResolveToolInput) -> ExecuteOutcome:
@@ -301,9 +246,8 @@ class ToolActivities:
         if record.status in TERMINAL:
             return _outcome_from_record(record)
         if record.status is not ToolCallStatus.WAITING:
-            return await self._execute_failed(
-                record.id, f"Tool call is {record.status.value}, not waiting"
-            )
+            reason = f"Tool call is {record.status.value}, not waiting"
+            return await self._save_result(record, ToolResult.fail(reason))
 
         if payload.resolution is None:
             result = ToolResult.fail("Deferred tool resolution timed out")
@@ -321,12 +265,8 @@ class ToolActivities:
             record.id, status, result=result.to_dict()
         ):
             return _outcome_from_record(await self.context.stores.tool_calls.get(record.id))
-        thread = await self.context.stores.threads.get_or_create(
-            payload.agent_id, payload.thread_id
-        )
-        await self.context.events(
-            thread, run_id=record.run_id, turn_id=record.turn_id, turn_index=record.turn_index
-        ).on_tool_resolved(record.id, result, record.turn_id)
+        events = await self._events(record)
+        await events.on_tool_resolved(record.id, result, record.turn_id)
         return _outcome(record.id, result)
 
     async def _apply_resolution(
@@ -380,6 +320,13 @@ async def _tool_decision(
             cast(ToolCallView, call), invocation, context
         )
     return ToolDecision.execute()
+
+
+def _not_terminal(result: ToolResult, reason: str) -> ToolResult:
+    """The failure that takes a terminal result's place, so the run goes on."""
+    failed = ToolResult.fail(reason)
+    failed.metadata = {k: v for k, v in result.metadata.items() if k != MetadataKey.TERMINAL}
+    return failed
 
 
 def _result_from_record(record: ToolCallRecord) -> ToolResult:
