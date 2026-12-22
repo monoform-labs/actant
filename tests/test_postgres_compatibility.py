@@ -12,11 +12,12 @@ import os
 import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import func, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
@@ -33,7 +34,8 @@ from actant.infra.blocks import (
 from actant.tools.base import ToolResult
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
-from actant.runtime.types.threads import RunStatus
+from actant.runtime.stores.postgres.models import ActantMessageModel, ActantRunModel
+from actant.runtime.types.threads import RunStatus, ThreadLinks
 from actant.infra.sandbox import SandboxSpec
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -62,6 +64,19 @@ async def stores(postgres_schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]
         async with engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
+
+
+async def test_a_long_outage_does_not_expire_work(stores: SQLAlchemyRuntimeStores) -> None:
+    for thread in ("unread", "unsettled"):
+        await stores.messages.enqueue("a", thread, "hi", links=ThreadLinks(task_queue="q"))
+    await stores.runs.create_for_queued("a", "unsettled", run_id="r", max_turns=3)
+    await stores.runs.finish("r", RunStatus.IDLE)
+    before_outage = func.now() - timedelta(days=2)
+    async with stores.messages.session_factory.begin() as session:
+        await session.execute(update(ActantMessageModel).values(created_at=before_outage))
+        await session.execute(update(ActantRunModel).values(updated_at=before_outage))
+    owed = await stores.threads.unattended("q", older_than_s=60)
+    assert {thread.id for thread in owed} == {"unread", "unsettled"}
 
 
 async def test_typed_blocks_usage_and_tool_results_round_trip(

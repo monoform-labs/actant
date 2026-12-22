@@ -308,14 +308,19 @@ open for the entire agent run.
 state = await thread.state()
 messages = await thread.messages()
 waiting = await thread.waiting_tools()
-await thread.cancel()
+if state.current_run_id is not None:
+    await thread.cancel(run_id=state.current_run_id)
 ```
 
 State reads persisted projections, including total turns, current run, and cancellation.
 
-`cancel` ends the thread's open run and every subagent's. The run is over when the call
-returns; a model request or tool already in progress is stopped at its next heartbeat, and
-its result is not used. Messages queued before the cancel join the transcript unanswered. A
+For a Stop button, capture the run ID once. Send the same ID on every retry, even
+if another run has started. This stops that run and the children it started.
+Messages waiting for a later run stay queued.
+
+`cancel()` stops **all current work** on each call, including subagents. In-flight
+model requests and tools stop at their next heartbeat and their results are ignored.
+Messages queued before a whole-thread cancel join the transcript unanswered. A
 message sent after it starts a new run. For a message no person sent, such as a finished
 subagent's result, pass `wake_cancelled=False`: a cancelled thread keeps it and stays stopped.
 

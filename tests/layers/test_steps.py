@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 from collections.abc import Awaitable, Callable
+from unittest.mock import AsyncMock
 
 import pytest
 from temporalio.testing import ActivityEnvironment
@@ -16,6 +17,7 @@ from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
+from actant.runtime.compaction import kept_ids
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.temporal.activities import RunActivities, ToolActivities, runs
 from actant.runtime.temporal.activities.context import ActivityContext
@@ -113,6 +115,28 @@ async def test_a_step_made_twice_leaves_what_it_leaves_once(
             before = await _rows(stores)
             await step()
             assert await _rows(stores) == before
+
+
+async def test_a_summary_recovers_hidden_tags_without_loading_the_full_transcript(
+    stores: RuntimeStores, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    messages = stores.messages
+    store = _Steps(stores).runs.compaction.store
+    trigger = CompactionTrigger(reason="tokens", tokens=1, images=0)
+    await messages.append_user(A, T, "outdated", tag="brief")
+    brief = await messages.append_user(A, T, "kept", tag="brief")
+    await store(A, T, R, ContextSummary("first", brief.id, None, trigger), [])
+    [base] = await messages.list_for_model(A, T)
+    cut = await messages.append_user(A, T, "boundary", tag="note")
+    tail = await messages.append_user(A, T, "after", tag="brief")
+
+    tags = ["note", "brief"]
+    history = await messages.list_for_thread(A, T)
+    expected = kept_ids(history, len(history) - 1, tags)
+    monkeypatch.setattr(messages, "list_for_thread", AsyncMock(side_effect=AssertionError))
+    await store(A, T, R, ContextSummary("second", cut.id, base.id, trigger), tags)
+    *kept, _ = await messages.list_for_model(A, T)
+    assert [m.id for m in kept] == [*expected, tail.id]
 
 
 async def test_a_summary_never_hides_a_message_stored_beside_it(

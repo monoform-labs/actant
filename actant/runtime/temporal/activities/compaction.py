@@ -21,7 +21,6 @@ from actant.runtime.compaction import (
     compaction_request,
     count_images,
     crossed_limits,
-    kept_ids,
     measure_request,
     pending_start,
 )
@@ -272,18 +271,16 @@ class CompactionActivities:
                 latest,
             )
             return
-        # The one full-history read: the latest message of each kept tag may be
-        # older than any compaction since.
-        history = await self.context.stores.messages.list_for_thread(agent_id, thread_id)
-        ids = [m.id for m in history]
-        before = ids.index(summary.through) + 1
-        visible = {m.id for m in rows if m.kind == "message"}
-        chosen = {*kept_ids(history, before, keep), *(i for i in ids[before:] if i in visible)}
-        kept = sorted(chosen, key=ids.index)
+        # A tag may reach behind an earlier summary. The suffix is already in the view.
+        kept = await self.context.stores.messages.latest_tagged(
+            agent_id, thread_id, summary.through, keep
+        )
+        after = [m.id for m in rows].index(summary.through) + 1
+        kept.extend(m for m in rows[after:] if m.kind == "message")
         trigger = summary.trigger
         block = CompactionBlock(
             summary=summary.summary,
-            kept=[i for i in kept if i is not None],
+            kept=[m.id for m in kept if m.id is not None],
             seen=rows[-1].id,
             reason=trigger.reason,
             tokens_before=trigger.tokens,
@@ -292,7 +289,7 @@ class CompactionActivities:
             images_after=0,
         )
         row = Message(role="user", content=[block], kind="compaction")
-        fresh = build_view([*(m for m in history if m.id in chosen), row])
+        fresh = build_view([*kept, row])
         prepared = await self.context.prepare(
             fresh.messages, agent_id, thread_id, run_id, turn_id or ""
         )

@@ -42,7 +42,9 @@ class ThreadRuntime(Protocol):
         payload: JSONObject | None = None,
     ) -> None: ...
 
-    async def cancel_thread(self, agent_id: str, thread_id: str) -> None: ...
+    async def cancel_thread(
+        self, agent_id: str, thread_id: str, *, run_id: str | None = None
+    ) -> None: ...
 
     async def get_state(self, agent_id: str, thread_id: str) -> ThreadStateView: ...
 
@@ -78,9 +80,9 @@ class ThreadHandle:
             payload=payload,
         )
 
-    async def cancel(self) -> None:
-        """Cancel the thread's Temporal workflow."""
-        await self.runtime.cancel_thread(self.agent_id, self.thread_id)
+    async def cancel(self, *, run_id: str | None = None) -> None:
+        """Stop one run, or all current work on the thread if no id is given."""
+        await self.runtime.cancel_thread(self.agent_id, self.thread_id, run_id=run_id)
 
     async def state(self) -> ThreadStateView:
         return await self.runtime.get_state(self.agent_id, self.thread_id)

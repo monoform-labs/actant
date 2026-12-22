@@ -34,7 +34,7 @@ async def test_thread_handle_scopes_runtime_commands() -> None:
 
     workflow_id = await handle.send("Hello")
     await handle.resolve("tool-id", approved=True)
-    await handle.cancel()
+    await handle.cancel(run_id="run")
 
     assert workflow_id == "workflow-id"
     runtime.send_message.assert_awaited_once_with("assistant", "thread-id", "Hello", tag=None)
@@ -46,7 +46,7 @@ async def test_thread_handle_scopes_runtime_commands() -> None:
         answer="",
         payload=None,
     )
-    runtime.cancel_thread.assert_awaited_once_with("assistant", "thread-id")
+    runtime.cancel_thread.assert_awaited_once_with("assistant", "thread-id", run_id="run")
 
 
 @pytest.mark.asyncio
