@@ -105,6 +105,16 @@ class AgentRun:
 
 
 @dataclass(frozen=True)
+class ThreadActivity:
+    """Latest run, tagged user messages in transcript order, then all queued messages."""
+
+    actor: AgentThread
+    run: AgentRun | None
+    messages: list[Message]
+    waiting: bool
+
+
+@dataclass(frozen=True)
 class MessageRecord:
     id: str
     agent_id: str

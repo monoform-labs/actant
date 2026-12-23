@@ -17,6 +17,7 @@ from actant.runtime.types.threads import (
     MessageRecord,
     RunStatus,
     StoredTurn,
+    ThreadActivity,
     ThreadLinks,
 )
 from actant.infra.sandbox.store import SandboxStore
@@ -44,6 +45,10 @@ class ThreadStore(Protocol):
         ...
 
     async def get(self, agent_id: str, thread_id: str) -> AgentThread: ...
+
+    async def activity(self, keys: Sequence[tuple[str, str]]) -> list[ThreadActivity]:
+        """Existing (agent, thread) pairs in input order, with each queue and run read together."""
+        ...
 
     async def list_children(self, thread_id: str, run_id: str | None = None) -> list[AgentThread]:
         """The thread's direct children, across agents; with ``run_id``, those that run
