@@ -19,7 +19,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
-from actant.tools import InMemorySubagentRegistry, TaskTool, ToolRegistry
+from actant.tools import Subagent, ToolRegistry, subagent_tools
 
 ROOT = Path(__file__).parents[1]
 DOCUMENTS = [
@@ -102,9 +102,8 @@ def test_readme_uuid_thread_id_round_trips() -> None:
     assert UUID(thread_id).hex == thread_id
 
 
-def test_readme_subagent_registry_constructs_task_tool() -> None:
-    registry = InMemorySubagentRegistry({})
-    tools = ToolRegistry([TaskTool(invoker=registry)])
+def test_the_subagent_guide_builds_its_tools() -> None:
+    tools = ToolRegistry(subagent_tools([Subagent("researcher", "Collects evidence.")]))
 
     schema = tools.schemas_for()[0]
     function = cast(dict[str, object], schema["function"])

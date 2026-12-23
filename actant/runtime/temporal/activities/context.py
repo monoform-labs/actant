@@ -18,6 +18,7 @@ from actant.llm.messages import Message
 from actant.runtime.completion import RunCompletionHandler
 from actant.runtime.gate import TurnGate
 from actant.runtime.interfaces.stores import RuntimeStores
+from actant.runtime.subagents import Threads
 from actant.runtime.types.threads import AgentThread
 from actant.infra.sandbox.base import ArtifactSink, Sandbox
 from actant.infra.sandbox.registry import SandboxRegistry
@@ -45,9 +46,10 @@ class ActivityContext:
         artifact_sink: ArtifactSink | None = None,
         compaction_instructions: str = "",
         summarizers: Mapping[str, LLMClient] | None = None,
-        cancel_children: Callable[[str, str], Awaitable[None]] | None = None,
+        runtime: Threads | None = None,
     ) -> None:
-        self.cancel_children = cancel_children
+        # Set when ``AgentRuntime`` runs the worker: what starts, stops and wakes other threads.
+        self.runtime = runtime
         self.stores = stores
         self.resolve_agent = resolve_agent
         self.assets = assets

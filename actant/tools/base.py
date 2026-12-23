@@ -97,6 +97,22 @@ class ToolInvocation(Protocol):
     async def execute(self) -> ToolResult: ...
 
 
+class SubagentThreads(Protocol):
+    """What a tool call may do with the subagents of its own thread; no others are found."""
+
+    def new_id(self) -> str: ...
+
+    async def start(
+        self, agent_id: str, thread_id: str, message: str, *, shares_sandbox: bool
+    ) -> None: ...
+
+    async def check(self, thread_id: str) -> JSONObject: ...
+
+    async def send(self, thread_id: str, message: str) -> None: ...
+
+    async def stop(self, thread_id: str) -> None: ...
+
+
 @dataclass(frozen=True)
 class CallContext:
     """The call a tool is being built for: who is calling, from which thread and run.
@@ -124,6 +140,8 @@ class CallContext:
     #: The worker's :class:`~actant.infra.assets.AssetStore` (``AgentRuntime(asset_store=...)``):
     #: where a tool stores media it returns, so results carry keys instead of bytes.
     asset_store: AssetStore | None = None
+    #: The thread's subagents (``subagent_tools``); set by a worker ``AgentRuntime`` runs.
+    subagents: SubagentThreads | None = None
 
 
 _CURRENT: ContextVar[CallContext | None] = ContextVar("actant_current_call", default=None)

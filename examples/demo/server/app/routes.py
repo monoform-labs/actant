@@ -25,9 +25,9 @@ from actant.runtime.exceptions import (
     ToolCallNotWaitingError,
 )
 
+from actant.runtime.subagents import REPORT_TAG
 from app.agents import AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID
 from app.coordinator import DemoCoordinator
-from app.llm import COMPLETION_TAG
 
 
 router = APIRouter(prefix="/api")
@@ -103,7 +103,7 @@ async def get_messages(thread_id: str, request: Request) -> list[dict[str, Any]]
         if messages:
             # The completion is an internal inbox item. Show the child's
             # transcript and the parent's reply, never an invented user turn.
-            return [m.to_dict() for m in messages if m.tag != COMPLETION_TAG]
+            return [m.to_dict() for m in messages if not (m.tag or "").startswith(REPORT_TAG)]
     return []
 
 

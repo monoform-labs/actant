@@ -1,29 +1,20 @@
-"""Application-owned agent construction, delegation, and durable completion.
-
-DemoEvents routes live events using persisted parent links. Completion is a
-separate retryable callback, independent of the process that spawned the child.
-"""
+"""Application-owned agent construction. The runtime delegates; DemoEvents routes live events
+by the stored parent links."""
 
 from __future__ import annotations
 
 import asyncio
 from temporalio.client import Client
-import json
 import os
-import uuid
 from typing import Any
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
-from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.completion import RunCompletion
 from actant.runtime.stores.postgres import SQLAlchemyRuntimeStores
 from actant.runtime.types.threads import AgentThread
-from actant.tools.base import Tool
-from actant.tools.supervise import supervision_tools
-from actant.tools.task import TaskTool
+from actant.tools.subagents import Subagent, subagent_tools
 
 from app.agents import (
     AGENT_ID,
@@ -33,18 +24,9 @@ from app.agents import (
     build_researcher_agent,
     build_summarizer_agent,
 )
-from app.llm import COMPLETION_TAG, build_llm
+from app.llm import build_llm
 from app.events import DemoEvents, EventBroker
 from app.database import migrate
-
-
-# Subagent names the demo recognizes, mapped to their agent IDs in the
-# runtime. The TaskTool's `subagent_choices` constrain which subset
-# each parent can actually call.
-_SUBAGENT_IDS = {
-    RESEARCHER_AGENT_ID: RESEARCHER_AGENT_ID,
-    SUMMARIZER_AGENT_ID: SUMMARIZER_AGENT_ID,
-}
 
 
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://actant:actant@localhost:55435/actant_demo"
@@ -80,74 +62,13 @@ class DemoCoordinator:
         self.engine = engine
         self.model_id = model_id
 
-    # ─── SubagentSpawner protocol (TaskTool.spawner) ────────────────
-
-    async def spawn(
-        self,
-        *,
-        name: str,
-        message: str,
-        context: JSONObject,
-        parent_thread_id: str,
-        parent_run_id: str | None,
-    ) -> str:
-        """Start a sub-thread and hand its id back to the parent.
-
-        The parent is NOT parked: the id it gets is the whole tool
-        result, and it is what `check_subagent` / `message_subagent` /
-        `stop_subagent` take. The parent hears about the ending when
-        `handle_run_completion` messages it.
-        """
-        sub_agent_id = _SUBAGENT_IDS.get(name)
-        if sub_agent_id is None:
-            raise ValueError(f"unknown subagent name: {name!r}")
-        sub_thread_id = f"sub_{uuid.uuid4().hex[:10]}"
-        composed = message
-        if context:
-            composed = (
-                f"{message}\n\nContext from caller:\n```json\n{json.dumps(context, indent=2)}\n```"
-            )
-        await self.runtime.send_message(
-            sub_agent_id,
-            sub_thread_id,
-            composed,
-            parent_thread_id=parent_thread_id,
-            parent_run_id=parent_run_id,
-        )
-        return sub_thread_id
-
-    # ─── SubagentSupervisor protocol (supervision_tools) ────────────
-
-    async def status(self, thread_id: str) -> JSONObject:
-        """What the demo knows about a sub-thread, read by the model."""
-        thread = await self._thread_row(thread_id)
-        if thread is None:
-            return {"thread_id": thread_id, "status": "unknown"}
-        return {
-            "thread_id": thread_id,
-            "subagent": thread.agent_id,
-            "status": str(thread.status),
-            "turn_count": thread.turn_count,
-        }
-
-    async def send(self, thread_id: str, message: str) -> None:
-        await self.runtime.send_message(await self.agent_id_for(thread_id), thread_id, message)
-
-    async def stop(self, thread_id: str) -> None:
-        # Must be safe on a sub-thread that already finished — the model
-        # has no way to know it did.
-        try:
-            await self.runtime.cancel_thread(await self.agent_id_for(thread_id), thread_id)
-        except Exception:  # noqa: BLE001 -- already gone is not an error here
-            pass
-
     async def _thread_row(self, thread_id: str) -> AgentThread | None:
         """The durable row for a thread, whichever demo agent owns it.
 
         The stores are keyed by (agent_id, thread_id) and the demo has
         three agents, so "which agent owns this thread" is three misses
         at worst."""
-        for agent_id in (AGENT_ID, *_SUBAGENT_IDS.values()):
+        for agent_id in (AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID):
             try:
                 return await self.stores.threads.get(agent_id, thread_id)
             except KeyError:
@@ -157,10 +78,7 @@ class DemoCoordinator:
     async def agent_id_for(self, thread_id: str) -> str:
         """Which agent owns a thread, read from the durable projection.
 
-        NOT from the registry: that is an in-memory event-routing index,
-        it is empty in a worker that did not spawn the thread, and a
-        finished sub-thread is dropped from it. Guessing the top-level
-        agent for a sub-thread starts a phantom workflow under the main
+        Guessing the top-level agent for a sub-thread starts a phantom workflow under the main
         agent bearing the sub-thread's id."""
         thread = await self._thread_row(thread_id)
         return thread.agent_id if thread is not None else AGENT_ID
@@ -195,56 +113,6 @@ class DemoCoordinator:
             payload=payload,
         )
 
-    async def handle_run_completion(self, completion: RunCompletion) -> None:
-        """Tell the parent its child finished, once the child's run is
-        persisted.
-
-        Nothing of the parent's is parked — its ``task()`` call completed the
-        moment the child was spawned. So completion is a MESSAGE on the
-        parent's inbox, the same one a person's message arrives on: it wakes
-        the parent whether it is parked or already closed.
-
-        This handler runs inside Temporal's retryable ``finalize_run``
-        activity, so it derives linkage and output from stores rather than
-        hooks or process memory. Harvest semantics are unchanged: the child's
-        last assistant message, tagged with which subagent produced it.
-        """
-        thread = await self.stores.threads.get(completion.agent_id, completion.thread_id)
-        if thread.parent_thread_id is None:
-            return
-        parent_agent_id = await self.agent_id_for(thread.parent_thread_id)
-        messages = await self.stores.messages.list_for_thread(
-            completion.agent_id, completion.thread_id
-        )
-        text = next(
-            (
-                message.content
-                for message in reversed(messages)
-                if message.role == "assistant"
-                and isinstance(message.content, str)
-                and message.content.strip()
-            ),
-            completion.outcome,
-        )
-        # The demo's subagent names and agent ids are the same strings, so the
-        # completing run identifies the subagent without a tool-call lookup.
-        envelope = {
-            "subagent": completion.agent_id,
-            "thread_id": completion.thread_id,
-            "run_id": completion.run_id,
-            "succeeded": completion.succeeded,
-            "text": text,
-        }
-        # A retry of finalize_run must not deliver the same child reply twice.
-        await self.runtime.send_message(
-            parent_agent_id,
-            thread.parent_thread_id,
-            f"Subagent finished:\n```json\n{json.dumps(envelope, indent=2)}\n```",
-            tag=COMPLETION_TAG,
-            key=f"child/{completion.thread_id}/{completion.run_id}",
-            wake_cancelled=False,
-        )
-
     # ─── Shutdown ───────────────────────────────────────────────────
 
     async def shutdown(self) -> None:
@@ -256,9 +124,6 @@ class DemoCoordinator:
         dispose = getattr(self.engine, "dispose", None)
         if dispose is not None:
             await dispose()
-
-
-# ─── Event routing ──────────────────────────────────────────────────
 
 
 async def build_coordinator() -> DemoCoordinator:
@@ -276,42 +141,18 @@ async def build_coordinator() -> DemoCoordinator:
 
     llm, model_id = build_llm()
 
-    # TaskTool's spawner needs a reference back to the coordinator.
-    # The coordinator instance doesn't exist yet, so we use a
-    # forward-reference and patch it after construction. Real apps
-    # could use a property-based pattern; this is the simplest.
-    coordinator_ref: list[DemoCoordinator] = []
-
-    class _CoordinatorProxy:
-        async def spawn(self, **kwargs) -> str:
-            return await coordinator_ref[0].spawn(**kwargs)
-
-        async def status(self, thread_id: str) -> JSONObject:
-            return await coordinator_ref[0].status(thread_id)
-
-        async def send(self, thread_id: str, message: str) -> None:
-            await coordinator_ref[0].send(thread_id, message)
-
-        async def stop(self, thread_id: str) -> None:
-            await coordinator_ref[0].stop(thread_id)
-
-    proxy = _CoordinatorProxy()
-    spawner = proxy
-    # The three supervision tools ride alongside task(): task() hands the
-    # parent a running sub-thread, these are what it does with one.
-    supervision: list[Tool] = supervision_tools(proxy)
-
-    # TaskTool permits one level of delegation. Both specialists report to the parent.
-    main_task_tool = TaskTool(
-        spawner=spawner,
-        subagent_choices=[RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID],
-        subagent_descriptions={
-            RESEARCHER_AGENT_ID: "Fetches URLs and asks clarifying questions.",
-            SUMMARIZER_AGENT_ID: "Condenses text or research notes into a compact summary.",
-        },
+    main_agent = build_main_agent(
+        llm,
+        subagent_tools(
+            [
+                Subagent(RESEARCHER_AGENT_ID, "Fetches URLs and asks clarifying questions."),
+                Subagent(
+                    SUMMARIZER_AGENT_ID,
+                    "Condenses text or research notes into a compact summary.",
+                ),
+            ]
+        ),
     )
-
-    main_agent = build_main_agent(llm, main_task_tool, supervision)
     researcher = build_researcher_agent(llm)
     summarizer = build_summarizer_agent(llm)
     agents = {
@@ -333,13 +174,10 @@ async def build_coordinator() -> DemoCoordinator:
         resolve_agent=resolve_agent,
         event_sink=DemoEvents(stores.threads, stores.publisher, list(agents)),
         event_source=stores.publisher,
-        run_completion_handler=lambda completion: coordinator_ref[0].handle_run_completion(
-            completion
-        ),
     )
     worker_task = asyncio.create_task(runtime.run_worker(), name="actant-demo-worker")
 
-    coordinator = DemoCoordinator(
+    return DemoCoordinator(
         stores=stores,
         runtime=runtime,
         main_agent=agents[AGENT_ID],
@@ -347,5 +185,3 @@ async def build_coordinator() -> DemoCoordinator:
         engine=engine,
         model_id=model_id,
     )
-    coordinator_ref.append(coordinator)
-    return coordinator

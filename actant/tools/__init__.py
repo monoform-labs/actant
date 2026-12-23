@@ -22,17 +22,10 @@ from actant.tools.finish import FinishTool
 from actant.tools.function import FunctionTool, FunctionToolInvocation, ToolArguments, tool
 from actant.tools.recall import RecallImageTool
 from actant.tools.registry import ToolRegistry
-from actant.tools.supervise import SubagentSupervisor, supervision_tools
 from actant.tools.service import to_tool_result, tool_schemas, tools
-from actant.tools.task import (
-    InMemorySubagentRegistry,
-    SubagentInvoker,
-    SubagentSpawner,
-    TaskTool,
-)
+from actant.tools.subagents import Subagent, TaskTool, subagent_tools
 
 __all__ = [
-    "InMemorySubagentRegistry",
     "RecallImageTool",
     "BaseToolInvocation",
     "CallContext",
@@ -41,9 +34,7 @@ __all__ = [
     "FunctionTool",
     "FunctionToolInvocation",
     "MetadataKey",
-    "SubagentInvoker",
-    "SubagentSpawner",
-    "SubagentSupervisor",
+    "Subagent",
     "TaskTool",
     "Tool",
     "ToolArguments",
@@ -58,7 +49,7 @@ __all__ = [
     "ToolSchema",
     "ToolWaitRequest",
     "make_tool_schema",
-    "supervision_tools",
+    "subagent_tools",
     "tool",
     "tools",
     "tool_schemas",

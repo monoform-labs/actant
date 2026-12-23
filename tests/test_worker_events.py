@@ -8,6 +8,7 @@ from temporalio.client import Client
 from examples.demo.server.app.events import EventBroker
 from actant.core import JSONObject
 from actant.runtime import AgentRuntime
+from actant.runtime.events.runtime import RuntimeEvents
 from actant.runtime.stores import RuntimeStores
 from actant.runtime.types.threads import AgentThread
 from actant.runtime.temporal.activities.context import ActivityContext
@@ -68,3 +69,37 @@ async def test_tool_event_retains_partial_output_with_error(stores: RuntimeStore
     data = broker.events["thread:t"][0]["data"]
     assert isinstance(data, dict)
     assert data["result"] == {"result": {"partial": True}, "error": "interrupted"}
+
+
+async def test_streamed_text_is_sent_together_and_before_what_follows_it() -> None:
+    broker = EventBroker()
+    events = RuntimeEvents("t", broker)
+    for part in ("a", "b"):
+        await events.on_text_delta(part)
+    await events.on_tool_call_args_delta("c1", "{")
+    await events.on_tool_call_args_delta("c2", "[")
+    await events.on_complete(True, "done", "")
+    sent = [(e["type"], e["data"]) for e in broker.events["thread:t"]]
+    assert sent[:3] == [
+        ("text_delta", {"delta": "ab"}),
+        ("tool_call_args_delta", {"tool_call_id": "c1", "delta": "{"}),
+        ("tool_call_args_delta", {"tool_call_id": "c2", "delta": "["}),
+    ]
+    assert sent[3][0] == "complete"
+
+
+async def test_streamed_text_is_sent_though_nothing_follows_it() -> None:
+    broker = EventBroker()
+    await RuntimeEvents("t", broker).on_text_delta("a")
+    async with asyncio.timeout(5):
+        while not broker.events:
+            await asyncio.sleep(0.01)
+    assert broker.events["thread:t"][0]["data"] == {"delta": "a"}
+
+
+async def test_a_reset_drops_the_text_not_sent_yet() -> None:
+    broker = EventBroker()
+    events = RuntimeEvents("t", broker)
+    await events.on_text_delta("a")
+    await events.on_stream_reset()
+    assert [e["type"] for e in broker.events["thread:t"]] == ["stream_reset"]
