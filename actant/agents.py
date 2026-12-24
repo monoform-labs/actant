@@ -45,8 +45,13 @@ class AgentDefinition(AgentSettings):
     #: sent. Each must be registered and allowed, and ``llm`` must support
     #: ``allowed_tools``; a definition that breaks either raises ``ValueError``.
     final_tools: tuple[str, ...] = ()
+    #: Streamed text, thinking and tool arguments are sent as one event per this many
+    #: seconds. The default is one frame of a screen; 0 sends each fragment as it comes.
+    stream_interval_s: float = 0.016
 
     def __post_init__(self) -> None:
+        if self.stream_interval_s < 0:
+            raise ValueError("stream_interval_s cannot be negative")
         if not self.final_tools:
             return
         unusable = [

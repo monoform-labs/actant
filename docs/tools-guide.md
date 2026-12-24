@@ -225,7 +225,7 @@ agent = AgentDefinition(
 thread's root. A class-based tool sets `needs_sandbox = True` and reads
 `ctx.sandbox` in `build`. A `CallContext` parameter alone gives a tool its
 agent, thread, run and call ids without a sandbox. `ctx.parent_thread_id` is
-set when the calling thread is a subagent; `TaskTool` refuses to spawn from
+set when the calling thread is a subagent; `task` refuses to spawn from
 one, so delegation is one level deep.
 
 ### Per-agent write access

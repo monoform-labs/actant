@@ -77,7 +77,7 @@ class ThreadLinks:
     parent_thread_id: str | None = None
     #: The parent's run this is sent for. Nothing is stored once that run has ended.
     parent_run_id: str | None = None
-    #: The parent's tool call that sent it, for an app to read back.
+    #: The parent's tool call that started it, whose thread is told when a run of it ends.
     parent_tool_call_id: str | None = None
     sandbox_id: str | None = None
     sandbox_access: SandboxAccess | None = None

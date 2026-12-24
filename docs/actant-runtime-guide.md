@@ -381,6 +381,9 @@ Each event carries immutable activity identity. Use its `run_id`, `turn_id` and
 structured `result` for image and artifact adapters. `StreamListener` remains the LLM
 provider callback contract; applications no longer construct hook/listener factories.
 
+An agent's `stream_interval_s` is how often its streamed text is sent: every 16 ms unless you
+set it. Raise it for an agent nobody watches word by word; 0 sends each fragment as it comes.
+
 Events are observational. After reconnect, reload persisted messages and waiting tools
 before resuming the stream. Do not duplicate transcript writes in an event adapter.
 

@@ -96,7 +96,7 @@ class AgentRuntime:
             message_preprocessor=message_preprocessor,
             compaction_instructions=compaction_instructions,
             summarizers=summarizers,
-            cancel_children=self._cancel_children,
+            runtime=self,
         )
         self._running = False
         self._worker: temporalio.worker.Worker | None = None
@@ -156,6 +156,7 @@ class AgentRuntime:
         *,
         parent_thread_id: str | None = None,
         parent_run_id: str | None = None,
+        parent_tool_call_id: str | None = None,
         tag: str | None = None,
         key: str | None = None,
         sandbox_id: str | None = None,
@@ -175,9 +176,10 @@ class AgentRuntime:
         starting a sub-thread so the runtime records the link and its tools
         see ``CallContext.parent_thread_id``. A tool passes its ``CallContext.run_id`` as
         ``parent_run_id``: once that run has ended the send raises ``RunClosedError``, so a
-        tool still stopping starts nothing its cancel would miss. ``sandbox_id`` names a sandbox the
-        caller opened (``SandboxRegistry.open``) for the thread to work in; it is
-        recorded on the thread and the thread never closes it.
+        tool still stopping starts nothing its cancel would miss. ``parent_tool_call_id`` is
+        the call that starts the thread, whose own thread is then told of each run's end.
+        ``sandbox_id`` names a sandbox the caller opened (``SandboxRegistry.open``) for the
+        thread to work in; it is recorded on the thread and the thread never closes it.
         ``sandbox_access`` is what this thread may write in it, in place of the agent
         definition's (``SandboxAccess``); recorded like ``sandbox_id``.
 
@@ -189,6 +191,7 @@ class AgentRuntime:
             self.config.task_queue,
             parent_thread_id,
             parent_run_id,
+            parent_tool_call_id,
             sandbox_id=sandbox_id,
             sandbox_access=sandbox_access,
         )
@@ -337,7 +340,7 @@ class AgentRuntime:
             raise ThreadNotFoundError(thread_id) from error
         if run_id is not None and cancelled is None:
             return
-        stopping = [self._cancel_children(thread_id, run_id)]
+        stopping = [self.cancel_children(thread_id, run_id)]
         if cancelled is not None:
             stopping.append(self._stop_workflow_run(agent_id, thread_id, cancelled))
         await _each(stopping)
@@ -351,7 +354,7 @@ class AgentRuntime:
             if error.status is not temporalio.service.RPCStatusCode.NOT_FOUND:
                 raise  # NOT_FOUND: the workflow has closed, and nothing is in flight
 
-    async def _cancel_children(self, thread_id: str, run_id: str | None = None) -> None:
+    async def cancel_children(self, thread_id: str, run_id: str | None = None) -> None:
         """All of a thread's children, or those ``run_id`` started. A finished child may
         itself have running delegated work."""
         children = await self.stores.threads.list_children(thread_id, run_id)
