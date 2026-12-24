@@ -44,12 +44,14 @@ _USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 #: step), "new" for a user this sandbox handle has not readied ("" otherwise), then the
 #: absolute writable paths. Restricting makes the workspace root's and read-only to others,
 #: once per workspace: ``mkdir`` of the marker is atomic, so of two handles one restricts.
+#: It stays off the mounts (``-xdev``): a bucket's may hold more files than can be walked.
 #: Then the agent's paths that exist are chowned (printed, one per line, so the caller
 #: knows which it owns now); one that does not exist yet is skipped.
 _SETUP = """set -e
 user=$1 scratch=$2 root=$3 marker=$4 new=$5; shift 5
 if [ -n "$marker" ] && mkdir "$marker" 2>/dev/null; then
-  { chown -R 0:0 "$root" && chmod -R go-w,a+rX "$root"; } || { rmdir "$marker"; exit 1; }
+  { find "$root" -xdev -exec chown -h 0:0 {} + &&
+    find "$root" -xdev ! -type l -exec chmod go-w,a+rX {} +; } || { rmdir "$marker"; exit 1; }
 fi
 if [ -n "$new" ]; then
   id -u "$user" >/dev/null 2>&1 || useradd -M -s /bin/bash "$user"
