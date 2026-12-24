@@ -20,8 +20,11 @@ from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.stores import RuntimeStores
+from actant.runtime.subagents import ThreadSubagents
 from actant.runtime.types.threads import AgentThread, RunStatus, ThreadStatus
 from actant.tools import CallContext, Subagent, Tool, ToolRegistry, subagent_tools, tool
+from actant.tools.base import SubagentState, SubagentThreads
+from actant.tools.subagents import check_subagent
 from runtime_fixtures import static_agents
 
 PARENT, CHILD = "parent", "helper"
@@ -113,6 +116,7 @@ async def test_a_finished_subagent_wakes_its_parent_once_with_what_it_said(
         await _until(answered)
     child = await _child(stores)
     [run] = await stores.runs.list_for_thread(CHILD, child.id)
+    run_of_parent = (await stores.runs.list_for_thread(PARENT, T))[-1].id
     [report] = [m for m in await _said(stores, PARENT, T) if m.tag == f"subagent_run:{run.id}"]
     assert isinstance(report.content, str)
     assert json.loads(report.content.split("```json\n")[1].removesuffix("\n```")) == {
@@ -122,6 +126,14 @@ async def test_a_finished_subagent_wakes_its_parent_once_with_what_it_said(
         "reason": None,
         "summary": "three",
         "files": [],
+    }
+    [call] = [c for c in await stores.tool_calls.get_by_run(run_of_parent) if c.name == "task"]
+    mine = ThreadSubagents(r, call, await stores.threads.get(PARENT, T), None)
+    assert await check_subagent(child.id, _ctx(subagents=mine)) == {
+        "thread_id": child.id,
+        "status": "idle",
+        "turn_count": 1,
+        "latest": "three",
     }
 
 
@@ -220,8 +232,12 @@ async def test_a_stopped_subagent_sends_no_report(client: Client, stores: Runtim
     assert not [m for m in said if (m.tag or "").startswith("subagent_run:")]
 
 
-def _ctx(**given: object) -> CallContext:
-    return CallContext(PARENT, T, "r", "c", "n", **given)  # type: ignore[arg-type]
+def _ctx(
+    parent_thread_id: str | None = None, subagents: SubagentThreads | None = None
+) -> CallContext:
+    return CallContext(
+        PARENT, T, "r", "c", "n", parent_thread_id=parent_thread_id, subagents=subagents
+    )
 
 
 @pytest.mark.parametrize(
@@ -245,8 +261,19 @@ async def test_the_app_records_a_subagent_before_it_starts() -> None:
         def new_id(self) -> str:
             return "new"
 
-        async def start(self, *args: object, **_: object) -> None:
-            order.append(("start", *args))
+        async def start(
+            self, agent_id: str, thread_id: str, message: str, *, shares_sandbox: bool
+        ) -> None:
+            order.append(("start", agent_id, thread_id, message))
+
+        async def check(self, thread_id: str) -> SubagentState:
+            raise NotImplementedError
+
+        async def send(self, thread_id: str, message: str) -> None:
+            raise NotImplementedError
+
+        async def stop(self, thread_id: str) -> None:
+            raise NotImplementedError
 
     async def register(name: str, thread_id: str, ctx: CallContext) -> str:
         order.append(("register", name, thread_id, ctx.thread_id))

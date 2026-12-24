@@ -7,7 +7,7 @@ Nothing here waits. A finished subagent messages the thread that started it, whi
 from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 
 from actant.core import JSONObject
 from actant.core import JSONValue as JSONValue  # noqa: F401 -- FunctionTool resolves JSONObject here
@@ -128,7 +128,7 @@ async def check_subagent(thread_id: str, ctx: CallContext) -> JSONObject:
     Args:
         thread_id: The id returned when the subagent was started.
     """
-    return await _threads(ctx).check(thread_id)
+    return asdict(await _threads(ctx).check(thread_id))
 
 
 async def message_subagent(thread_id: str, message: str, ctx: CallContext) -> JSONObject:

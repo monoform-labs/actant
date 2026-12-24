@@ -97,6 +97,16 @@ class ToolInvocation(Protocol):
     async def execute(self) -> ToolResult: ...
 
 
+@dataclass(frozen=True)
+class SubagentState:
+    """How a subagent is going; ``latest`` is the last thing it said."""
+
+    thread_id: str
+    status: str
+    turn_count: int
+    latest: str
+
+
 class SubagentThreads(Protocol):
     """What a tool call may do with the subagents of its own thread; no others are found."""
 
@@ -106,7 +116,7 @@ class SubagentThreads(Protocol):
         self, agent_id: str, thread_id: str, message: str, *, shares_sandbox: bool
     ) -> None: ...
 
-    async def check(self, thread_id: str) -> JSONObject: ...
+    async def check(self, thread_id: str) -> SubagentState: ...
 
     async def send(self, thread_id: str, message: str) -> None: ...
 
