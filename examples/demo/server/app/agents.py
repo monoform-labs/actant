@@ -9,7 +9,6 @@ from actant.agents import AgentDefinition
 from actant.llm.base import LLMClient
 from actant.tools import ToolRegistry
 from actant.tools.base import Tool
-from actant.tools.task import TaskTool
 
 from app.tools import (
     AskUserTool,
@@ -43,7 +42,7 @@ DEMO_PERSONA = (
     "- `request_approval(action)`: ask the user to approve a sensitive or "
     "destructive action before performing it. Returns whether they "
     "approved.\n"
-    "- `task(subagent, message, context?)`: delegate a focused, "
+    "- `task(subagent, message)`: delegate a focused, "
     "well-scoped task to a specialist. Use `researcher` to fetch URLs "
     "or ask clarifying questions and `summarizer` to condense text. "
     "The tool returns a `thread_id` STRAIGHT AWAY, not "
@@ -87,16 +86,14 @@ SUMMARIZER_PERSONA = (
 )
 
 
-def build_main_agent(
-    llm: LLMClient, task_tool: TaskTool, supervision: list[Tool]
-) -> AgentDefinition:
+def build_main_agent(llm: LLMClient, delegation: list[Tool]) -> AgentDefinition:
     """The user-facing agent can delegate to either specialist and supervise its tasks."""
     return AgentDefinition(
         id=AGENT_ID,
         name="Demo Assistant",
         persona=DEMO_PERSONA,
         llm=llm,
-        tools=ToolRegistry([*demo_tools(), task_tool, *supervision]),
+        tools=ToolRegistry([*demo_tools(), *delegation]),
     )
 
 

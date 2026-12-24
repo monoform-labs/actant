@@ -303,20 +303,9 @@ remain the canonical transcript and projection interface.
 
 ## Subagents
 
-A deferred `TaskTool` makes a parent tool call wait while another thread runs.
-The parent/child relationship includes:
-
-- parent thread ID;
-- parent tool-call ID;
-- child thread ID;
-- child agent identity.
-
-Child lifecycle and streaming events may be dual-published to the root thread
-for UI display. Event routing is not the same thing as durable parent
-resolution. A `RunCompletionHandler` runs inside the retryable run-finalization
-activity and derives parent linkage from projections. The in-memory registry
-can therefore be rebuilt after restart without deciding whether the parent may
-resume.
+`task` starts another thread and returns its id at once. When a run of it ends, the runtime
+messages the thread that asked. The parent's thread and tool call are stored on the child's
+row, so this needs nothing held in memory.
 
 See [subagents](subagents.md) for the public patterns and
 [coordinator guide](coordinator-guide.md) for application wiring.

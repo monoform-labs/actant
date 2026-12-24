@@ -12,6 +12,7 @@ from actant.core import JSONObject
 from actant.agents import AgentDefinition
 from actant.infra.temporal import heartbeating
 from actant.runtime.events.runtime import RuntimeEvents
+from actant.runtime.subagents import ThreadSubagents
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import (
     ActivityName,
@@ -199,6 +200,9 @@ class ToolActivities:
             parent_thread_id=thread.parent_thread_id,
             context=context or {},
             asset_store=self.context.asset_store,
+            subagents=None
+            if self.context.runtime is None
+            else ThreadSubagents(self.context.runtime, record, thread, sandbox),
         )
 
     async def _materialise(

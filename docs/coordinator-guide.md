@@ -10,8 +10,8 @@ Save the child's agent identity, definition inputs, and parent linkage before su
 its first message. A resolver must reconstruct that definition on a worker that did not
 spawn it. Process-local registries cannot be the source of truth.
 
-`TaskTool` returns a child thread ID immediately; the parent can continue. The supervision
-tools check, message, or stop that child. Durable completion notifies the parent separately.
+[Subagents](subagents.md) are built in: the runtime starts them, supervises them and tells the
+parent when one finishes. Save what your app keeps about one in `subagent_tools(register=...)`.
 
 ## One live event adapter
 
@@ -72,8 +72,8 @@ Keep those concerns separate from best-effort UI publication.
 
 ## Demo
 
-The [demo coordinator](../examples/demo/server/app/coordinator.py) constructs agents,
-spawns children, and notifies parents from durable completion. Its
+The [demo coordinator](../examples/demo/server/app/coordinator.py) constructs agents
+and gives the main one its subagents. Its
 [event adapter](../examples/demo/server/app/events.py) derives ancestor routing from
 persisted thread rows and caches immutable links. A fresh adapter can route a grandchild
 straight to the root without a startup registry reconstruction pass.

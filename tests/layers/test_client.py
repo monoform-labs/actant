@@ -237,6 +237,21 @@ async def test_a_late_clean_up_leaves_the_newer_runs_work_alone(stores: RuntimeS
     sandboxes.close.assert_awaited_once_with(T)
 
 
+async def test_a_cancel_leaves_a_sandbox_a_subagent_still_works_in(stores: RuntimeStores) -> None:
+    sandboxes = AsyncMock()
+    runtime = AgentRuntime(client=_Temporal().client, stores=stores, sandboxes=sandboxes)
+    await stores.runs.create(A, T, run_id="r1", max_turns=5)
+    links = ThreadLinks(parent_thread_id=T, parent_run_id="r1", sandbox_id=T)
+    await stores.threads.get_or_create(A, "child", links)
+    await stores.runs.finish("r1", RunStatus.IDLE)
+    await stores.runs.create(A, T, run_id="r2", max_turns=5)
+    await stores.runs.create(A, "child", run_id="c", max_turns=5)
+    await stores.runs.finish("r2", RunStatus.CANCELLED)
+    cancelled = FinalizeRunInput(A, T, "r2", RunOutcome.CANCELLED, 0)
+    await ThreadActivities(runtime._context).apply_thread_cancellation(cancelled)
+    sandboxes.close.assert_not_awaited()
+
+
 async def test_an_answer_whose_signal_was_lost_is_signalled_again(stores: RuntimeStores) -> None:
     await stores.runs.create(A, T, run_id="r", max_turns=5)
     record = ToolCallRecord("c", "g", "r", A, T, "n", 1, "x", {})

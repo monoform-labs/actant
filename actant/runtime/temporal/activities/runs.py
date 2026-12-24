@@ -25,6 +25,7 @@ from actant.runtime.compaction import (
 from actant.runtime.events.runtime import RuntimeEvents
 from actant.runtime.completion import RunCompletion
 from actant.runtime.gate import TurnStart
+from actant.runtime.subagents import report
 from actant.runtime.temporal.activities.compaction import (
     CompactionActivities,
     compaction_trigger,
@@ -192,7 +193,11 @@ class RunActivities:
         run = await self.context.stores.runs.get(payload.run_id)
         phases.end("load")
         events = self.context.events(
-            thread, run_id=payload.run_id, turn_id=payload.turn_id, turn_index=payload.turn_index
+            thread,
+            run_id=payload.run_id,
+            turn_id=payload.turn_id,
+            turn_index=payload.turn_index,
+            stream_interval_s=agent.stream_interval_s,
         )
         if payload.summary is not None:
             await self._store_ready_summary(payload, payload.summary)
@@ -372,24 +377,25 @@ class RunActivities:
 
     @activity.defn(name=ActivityName.FINALIZE_RUN)
     async def finalize_run(self, payload: FinalizeRunInput) -> FinalizedRun:
-        """End the run. With no completion handler to tell, observers are notified here."""
+        """End the run. With nobody to tell, observers are notified here."""
         run = await self.context.stores.runs.finish(
             payload.run_id,
             _RUN_STATUS[payload.outcome],
             stop_reason=payload.stop_reason,
         )
         outcome = payload.outcome if run is None else _OUTCOME[run.status]
-        if self.context.run_completion_handler is not None:
-            return FinalizedRun(outcome, notify=True)
         thread = await self.context.stores.threads.get_or_create(
             payload.agent_id, payload.thread_id
         )
+        if self.context.run_completion_handler is not None or thread.parent_tool_call_id:
+            return FinalizedRun(outcome, notify=True)
         await self._on_complete(thread, replace(payload, outcome=outcome))
         return FinalizedRun(outcome, notify=False)
 
     @activity.defn(name=ActivityName.NOTIFY_RUN_COMPLETED)
     async def notify_run_completed(self, payload: FinalizeRunInput) -> None:
-        """Tell the completion handler of a finalized run, then observers.
+        """Tell the completion handler of a finalized run, then the thread that delegated it,
+        then observers.
 
         A regular activity, not a local one: the handler may message this thread, and a
         message landing in the workflow task that stops the thread fails that task, which
@@ -405,20 +411,22 @@ class RunActivities:
             if isinstance(refs, list):
                 artifacts.extend(ref for ref in refs if isinstance(ref, dict))
 
-        if self.context.run_completion_handler is not None:
-            completion = RunCompletion(
-                agent_id=payload.agent_id,
-                thread_id=payload.thread_id,
-                run_id=payload.run_id,
-                outcome=payload.outcome,
-                stop_reason=payload.stop_reason,
-                artifacts=tuple(artifacts),
-            )
-            async with heartbeating():
-                await self.context.run_completion_handler(completion)
+        completion = RunCompletion(
+            agent_id=payload.agent_id,
+            thread_id=payload.thread_id,
+            run_id=payload.run_id,
+            outcome=payload.outcome,
+            stop_reason=payload.stop_reason,
+            artifacts=tuple(artifacts),
+        )
         thread = await self.context.stores.threads.get_or_create(
             payload.agent_id, payload.thread_id
         )
+        async with heartbeating():
+            if self.context.run_completion_handler is not None:
+                await self.context.run_completion_handler(completion)
+            if self.context.runtime is not None:
+                await report(self.context.runtime, completion, thread)
         await self._on_complete(thread, payload)
 
     @activity.defn(name=ActivityName.OPEN_THREAD)

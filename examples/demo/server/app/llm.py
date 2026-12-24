@@ -8,12 +8,10 @@ from typing import TYPE_CHECKING
 
 from actant.llm.base import LLMClient
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
+from actant.runtime.subagents import REPORT_TAG
 
 if TYPE_CHECKING:
     from actant.runtime.events.streaming import StreamListener
-
-
-COMPLETION_TAG = "demo:subagent-finished"
 
 
 class DemoLLM:
@@ -41,7 +39,7 @@ class DemoLLM:
 
         # A completion wakes the parent as a user message. Never treat it
         # as a new request to delegate, even if the child mentions a tool.
-        if latest.tag == COMPLETION_TAG:
+        if (latest.tag or "").startswith(REPORT_TAG):
             return await self._text("The delegated task has finished.", listener)
 
         if latest.role == "tool":
