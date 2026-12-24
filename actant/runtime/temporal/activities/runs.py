@@ -193,7 +193,11 @@ class RunActivities:
         run = await self.context.stores.runs.get(payload.run_id)
         phases.end("load")
         events = self.context.events(
-            thread, run_id=payload.run_id, turn_id=payload.turn_id, turn_index=payload.turn_index
+            thread,
+            run_id=payload.run_id,
+            turn_id=payload.turn_id,
+            turn_index=payload.turn_index,
+            stream_interval_s=agent.stream_interval_s,
         )
         if payload.summary is not None:
             await self._store_ready_summary(payload, payload.summary)

@@ -127,8 +127,10 @@ class ActivityContext:
         run_id: str | None = None,
         turn_id: str | None = None,
         turn_index: int | None = None,
+        stream_interval_s: float = 0,
     ) -> RuntimeEvents:
         return RuntimeEvents(
             thread.id,
             ScopedEventSink(self.event_sink, thread.agent_id, run_id, turn_id, turn_index),
+            stream_interval_s=stream_interval_s,
         )

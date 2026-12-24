@@ -7,7 +7,7 @@ affect users.
 ## Unreleased
 
 - Breaking: `subagent_tools([Subagent(...)])` is all an app writes to delegate. The runtime starts, checks, messages and stops the subagents of a thread and tells it when one finishes, where each app implemented that itself. A subagent can share its parent's sandbox. `TaskTool(spawner=...)`, its synchronous `invoker` mode, `InMemorySubagentRegistry`, `SubagentInvoker`, `SubagentSpawner`, `SubagentSupervisor`, `supervision_tools` and the `context` argument of `task` are gone.
-- Streamed text, thinking and tool arguments are sent as one event per 16 ms, where each fragment was its own.
+- Streamed text, thinking and tool arguments are sent as one event per `AgentDefinition.stream_interval_s` (16 ms; 0 sends each fragment as it comes), where each fragment was its own.
 - Cancelling a run no longer closes a sandbox that a subagent of an earlier run still works in.
 - `SandboxSpec.mounts` works with `storage="mount"`, where it was ignored: `SandboxSpec.durable` names the one folder that holds the sandbox's own prefix, the root is the container's own disk, and the read-only mounts sit beside it, with no bucket key in the container. Overlapping mounts are refused when the spec is made.
 - Cancelling a command in a Modal sandbox kills it and all it started, as the local backend does, where it ran on to its timeout.

@@ -11,8 +11,7 @@ from actant.runtime.events.publisher import EventSink
 from actant.runtime.events.streaming import StreamListener
 
 
-#: Streamed text is held this long, or until it is this many characters, and sent as one event.
-_HOLD_S = 0.016
+#: Held text this long is sent without waiting out the interval.
 _HOLD_CHARS = 8 * 1024
 
 
@@ -27,9 +26,10 @@ class _Held:
 
 
 class RuntimeEvents(StreamListener):
-    def __init__(self, thread_id: str, sink: EventSink) -> None:
+    def __init__(self, thread_id: str, sink: EventSink, *, stream_interval_s: float = 0) -> None:
         self.thread_id = thread_id
         self.sink = sink
+        self.stream_interval_s = stream_interval_s
         self._held: _Held | None = None
         self._sending = asyncio.Lock()
         self._timer: asyncio.Task[None] | None = None
@@ -40,6 +40,8 @@ class RuntimeEvents(StreamListener):
         await self._send(event_type, data)
 
     async def _hold(self, event_type: str, data: JSONObject, delta: str) -> None:
+        if self.stream_interval_s == 0:
+            return await self._send(event_type, {**data, "delta": delta})
         held = self._held
         if held is None or (held.event_type, held.data) != (event_type, data):
             await self._flush()
@@ -51,7 +53,7 @@ class RuntimeEvents(StreamListener):
             await self._flush()
 
     async def _flush_later(self, held: _Held) -> None:
-        await asyncio.sleep(_HOLD_S)
+        await asyncio.sleep(self.stream_interval_s)
         if self._held is held:
             await self._flush()
 
