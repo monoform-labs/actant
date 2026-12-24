@@ -5,13 +5,14 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import replace
 from datetime import timedelta
+from itertools import groupby
 from typing import Any, cast
 
-from sqlalchemy import ColumnElement, Select, exists, func, null, or_, select, update
+from sqlalchemy import ColumnElement, Select, exists, func, null, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
-from sqlalchemy.orm import InstrumentedAttribute, selectinload
+from sqlalchemy.orm import InstrumentedAttribute, aliased, selectinload
 
 from actant.infra.blocks import Block, CompactionBlock
 from actant.core import JSONObject, new_id
@@ -47,6 +48,7 @@ from actant.runtime.types.threads import (
     MessageRecord,
     RunStatus,
     StoredTurn,
+    ThreadActivity,
     ThreadLinks,
     ThreadStatus,
 )
@@ -131,6 +133,22 @@ class SQLAlchemyThreadStore:
             if thread is None:
                 raise KeyError(thread_id)
             return thread_from_row(thread)
+
+    async def activity(self, keys: Sequence[tuple[str, str]]) -> list[ThreadActivity]:
+        if not keys:
+            return []
+        by_thread: dict[tuple[str, str], ThreadActivity] = {}
+        async with self.session_factory() as session:
+            rows = await session.execute(_activity(keys))
+            for (actor, last), group in groupby(rows, key=lambda row: (row[0], row[1])):
+                messages = [m for _, _, m in group if m is not None]
+                by_thread[actor.agent_id, actor.thread_id] = ThreadActivity(
+                    thread_from_row(actor),
+                    run_from_row(last) if last else None,
+                    [message_from_header(m) for m in messages],
+                    any(m.position is None for m in messages),
+                )
+        return [by_thread[key] for key in keys if key in by_thread]
 
     async def list_children(self, thread_id: str, run_id: str | None = None) -> list[AgentThread]:
         T = ActantThreadModel
@@ -348,6 +366,15 @@ class SQLAlchemyMessageStore:
             M.thread_id == thread_id,
             M.position.is_(None),
             order=(M.created_at, M.message_id),
+        )
+
+    async def inbox(self, agent_id: str, thread_id: str) -> list[Message]:
+        M = ActantMessageModel
+        return await self._list(
+            M.agent_id == agent_id,
+            M.thread_id == thread_id,
+            _incoming(),
+            order=(M.position, M.created_at, M.message_id),
         )
 
     async def take(self, messages: Sequence[Message], *, run_id: str, turn_id: str) -> None:
@@ -582,6 +609,36 @@ class SQLAlchemyRuntimeStores:
         self.runs = SQLAlchemyRunStore(session_factory)
         self.messages = SQLAlchemyMessageStore(session_factory)
         self.tool_calls = SQLAlchemyToolCallStore(session_factory)
+
+
+def _incoming() -> ColumnElement[bool]:
+    M = ActantMessageModel
+    return ((M.role == "user") & M.tag.is_not(None)) | M.position.is_(None)
+
+
+def _activity(
+    keys: Sequence[tuple[str, str]],
+) -> Select[tuple[ActantThreadModel, ActantRunModel, ActantMessageModel]]:
+    T, R, M = ActantThreadModel, ActantRunModel, ActantMessageModel
+    latest = (
+        select(R)
+        .where(R.thread_id.in_([thread for _, thread in keys]))
+        .distinct(R.agent_id, R.thread_id)
+        .order_by(R.agent_id, R.thread_id, R.created_at.desc())
+    )
+    run = aliased(R, latest.subquery())
+    # One snapshot: a message moves from queue to transcript as the run takes it.
+    return (
+        select(T, run, M)
+        .where(tuple_(T.agent_id, T.thread_id).in_(keys))
+        .outerjoin_from(T, run, (run.agent_id == T.agent_id) & (run.thread_id == T.thread_id))
+        .outerjoin_from(
+            T,
+            M,
+            (M.agent_id == T.agent_id) & (M.thread_id == T.thread_id) & _incoming(),
+        )
+        .order_by(T.agent_id, T.thread_id, M.position.nulls_last(), M.created_at, M.message_id)
+    )
 
 
 async def _get_thread(
