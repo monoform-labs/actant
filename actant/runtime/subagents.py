@@ -104,7 +104,6 @@ class ThreadSubagents:
     async def _open(
         self, agent_id: str, thread_id: str, message: str, shared: SharedSandbox | None = None
     ) -> None:
-        """Send the first message, once however often the call runs."""
         await self.runtime.send_message(
             agent_id,
             thread_id,
@@ -112,7 +111,6 @@ class ThreadSubagents:
             parent_thread_id=self.parent.id,
             parent_run_id=self.call.run_id,
             parent_tool_call_id=self.call.id,
-            key=f"task:{self.call.id}",
             sandbox_id=shared.sandbox_id if shared else None,
             sandbox_access=shared.access if shared else None,
         )
@@ -144,7 +142,6 @@ class ThreadSubagents:
             message,
             parent_thread_id=self.parent.id,
             parent_run_id=self.call.run_id,
-            key=f"supervise:{self.call.id}",
         )
 
     async def stop(self, thread_id: str) -> None:
