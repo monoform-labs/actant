@@ -149,6 +149,10 @@ class MessageStore(Protocol):
         """The messages no turn has taken, in the order they were sent."""
         ...
 
+    async def inbox(self, agent_id: str, thread_id: str) -> list[Message]:
+        """Tagged user messages in transcript order, followed by all queued messages."""
+        ...
+
     async def take(self, messages: Sequence[Message], *, run_id: str, turn_id: str) -> None:
         """Put queued messages at the transcript's end, in this order. One already taken
         keeps its place. ``RunClosedError`` when the run has ended."""

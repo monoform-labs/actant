@@ -368,6 +368,15 @@ class SQLAlchemyMessageStore:
             order=(M.created_at, M.message_id),
         )
 
+    async def inbox(self, agent_id: str, thread_id: str) -> list[Message]:
+        M = ActantMessageModel
+        return await self._list(
+            M.agent_id == agent_id,
+            M.thread_id == thread_id,
+            _incoming(),
+            order=(M.position, M.created_at, M.message_id),
+        )
+
     async def take(self, messages: Sequence[Message], *, run_id: str, turn_id: str) -> None:
         async with self.session_factory() as session:
             async with session.begin():
@@ -602,6 +611,11 @@ class SQLAlchemyRuntimeStores:
         self.tool_calls = SQLAlchemyToolCallStore(session_factory)
 
 
+def _incoming() -> ColumnElement[bool]:
+    M = ActantMessageModel
+    return ((M.role == "user") & M.tag.is_not(None)) | M.position.is_(None)
+
+
 def _activity(
     keys: Sequence[tuple[str, str]],
 ) -> Select[tuple[ActantThreadModel, ActantRunModel, ActantMessageModel]]:
@@ -614,7 +628,6 @@ def _activity(
     )
     run = aliased(R, latest.subquery())
     # One snapshot: a message moves from queue to transcript as the run takes it.
-    incoming = (M.role == "user") & M.tag.is_not(None)
     return (
         select(T, run, M)
         .where(tuple_(T.agent_id, T.thread_id).in_(keys))
@@ -622,9 +635,7 @@ def _activity(
         .outerjoin_from(
             T,
             M,
-            (M.agent_id == T.agent_id)
-            & (M.thread_id == T.thread_id)
-            & (incoming | M.position.is_(None)),
+            (M.agent_id == T.agent_id) & (M.thread_id == T.thread_id) & _incoming(),
         )
         .order_by(T.agent_id, T.thread_id, M.position.nulls_last(), M.created_at, M.message_id)
     )
