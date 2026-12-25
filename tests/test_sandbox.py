@@ -53,6 +53,26 @@ async def test_local_sandbox_rejects_paths_that_escape(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_a_folders_snapshot_is_restored_in_another_sandbox_as_its_own_copy(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "one").mkdir()
+    (tmp_path / "two").mkdir()
+    one, two = LocalSandbox(tmp_path / "one"), LocalSandbox(tmp_path / "two")
+    await one.write("twin/a", b"kept")
+    kept = await one.snapshot("twin")
+    await one.write("twin/a", b"later")
+    await two.write("twin/stale", b"")
+    await two.restore("twin", kept)
+    assert [e.path for e in await two.ls("twin/*")] == ["twin/a"]
+    assert await two.read("twin/a") == b"kept"
+    await two.write("twin/a", b"edited")
+    await one.restore("twin", kept)
+    assert await one.read("twin/a") == b"kept"
+    with pytest.raises(KeyError):
+        await two.restore("twin", "gone")
+
+
 async def test_local_provider_keys_one_directory_per_thread(tmp_path: Path) -> None:
     provider = LocalSandboxProvider(tmp_path)
     sb = await provider.open(SandboxSpec(), sandbox_id="t1")

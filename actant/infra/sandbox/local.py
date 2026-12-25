@@ -11,10 +11,12 @@ import asyncio
 import logging
 import os
 import secrets
+import shutil
 import signal
 import socket
 import sys
 import tempfile
+import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -33,6 +35,8 @@ from actant.infra.sandbox.protocol import Header, HostConfig
 
 #: How long a host may take to import its services and bind.
 HOST_START_TIMEOUT_S = 60
+#: Where folders' snapshots are kept, beside the sandboxes.
+SNAPSHOTS = ".snapshots"
 #: :mod:`actant.infra.sandbox.entry`, named not imported: running a module this package imports
 #: with ``-m`` would load it twice.
 ENTRY_MODULE = "actant.infra.sandbox.entry"
@@ -144,6 +148,23 @@ class LocalSandbox:
         """The host's fixed loopback URL and token; nothing to refresh."""
         del refresh
         return self._host.endpoint if self._host is not None else None
+
+    async def snapshot(self, path: str) -> str:
+        """A copy beside the sandboxes' directories."""
+        kept = self.root.parent / SNAPSHOTS / uuid.uuid4().hex
+        await asyncio.to_thread(shutil.copytree, self._path(path), kept, symlinks=True)
+        return kept.name
+
+    async def restore(self, path: str, snapshot: str) -> None:
+        kept, target = self.root.parent / SNAPSHOTS / snapshot, self._path(path)
+        if not kept.is_dir():
+            raise KeyError(snapshot)
+
+        def put() -> None:
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(kept, target, symlinks=True)
+
+        await asyncio.to_thread(put)
 
     async def close(self) -> None:
         """Stop the service host, if any. The directory is the durable root."""

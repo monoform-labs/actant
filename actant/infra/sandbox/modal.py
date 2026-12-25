@@ -53,6 +53,8 @@ from actant.infra.sandbox.protocol import (
 )
 
 DISK_PATH = "/root/sandbox"
+#: The longest a folder may take to snapshot: 1.8 GB in 4,400 files took 10 s.
+SNAPSHOT_S = 600
 THREAD_TAG = "actant_thread"
 _log = logging.getLogger(__name__)
 #: Slack over a command's own timeout for Modal's API round trips.
@@ -333,6 +335,23 @@ class ModalSandbox:
                 await killing.wait.aio()
         except Exception:  # noqa: BLE001 -- the caller is told of its cancellation, not of this
             _log.warning("%r: a cancelled command was not killed", self, exc_info=True)
+
+    async def snapshot(self, path: str) -> str:
+        """Kept for 30 days. A second one of a folder holds what changed since the first."""
+        async with heartbeating():
+            image = await self._sandbox.snapshot_directory.aio(
+                _disk(self._check(path)), timeout=SNAPSHOT_S
+            )
+        return str(image.object_id)
+
+    async def restore(self, path: str, snapshot: str) -> None:
+        """Mounted, so files are fetched when they are read."""
+        modal = importlib.import_module("modal")
+        image = modal.Image.from_id(snapshot, client=self._sandbox.client)
+        try:
+            await self._sandbox.mount_image.aio(_disk(self._check(path)), image)
+        except modal.exception.NotFoundError as exc:
+            raise KeyError(snapshot) from exc
 
     async def close(self) -> None:
         """Stop the service host gracefully (its instances close), then terminate. Bounded; a

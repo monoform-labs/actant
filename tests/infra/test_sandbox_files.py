@@ -5,7 +5,9 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
+import shutil
 from collections.abc import AsyncIterator, Callable, Iterator
+from io import BufferedReader
 from pathlib import Path
 
 import pytest
@@ -115,6 +117,41 @@ def test_a_file_written_again_at_the_same_size_and_time_is_read_again(tmp_path: 
         _sha(b"two"),
         _sha(b"six"),
     ]
+
+
+def test_a_restored_folder_is_read_again_only_where_it_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    twin = tmp_path / "old" / "twin"
+    twin.mkdir(parents=True)
+    for name in ("same", "edited", "deleted"):
+        (twin / name).write_text(name)
+    disk = Files(str(tmp_path / "old"))
+    before = disk.listing([])
+    disk.remember("twin")
+    assert disk.listing([]) == before  # what it left there is not a file of the folder
+    shutil.copytree(tmp_path / "old", tmp_path / "new")
+    same = tmp_path / "new/twin/same"
+    second = int(same.stat().st_mtime)
+    os.utime(same, (second, second))  # as Modal's snapshots do
+    (tmp_path / "new/twin/edited").write_text("another")
+    (tmp_path / "new/twin/deleted").unlink()
+
+    restored = Files(str(tmp_path / "new"))
+    restored.recall("twin")
+    read: list[str] = []
+    digest = hashlib.file_digest
+
+    def reading(file: BufferedReader, name: str) -> object:
+        read.append(Path(file.name).name)
+        return digest(file, name)
+
+    monkeypatch.setattr(files.hashlib, "file_digest", reading)
+    assert {f.path: f.sha256 for f in restored.listing([]).files} == {
+        "twin/same": _sha(b"same"),
+        "twin/edited": _sha(b"another"),
+    }
+    assert read == ["edited"]
 
 
 async def test_files_go_out_and_come_back(tmp_path: Path, bucket: Bucket) -> None:

@@ -89,6 +89,16 @@ class Sandbox(Protocol):
         """
         ...
 
+    async def snapshot(self, path: str) -> str:
+        """The folder ``path`` as it is now, kept by the backend: its id, for ``restore`` in
+        any sandbox. A backend may drop it after a while, so it is never the only copy."""
+        ...
+
+    async def restore(self, path: str, snapshot: str) -> None:
+        """The snapshot's files at ``path``, in place of what was there, as this sandbox's own
+        copy. Raises ``KeyError`` when the backend no longer has it."""
+        ...
+
     async def close(self) -> None: ...
 
 
