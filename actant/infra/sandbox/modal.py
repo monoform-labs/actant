@@ -1,15 +1,14 @@
-"""The Modal backend: a ``modal.Sandbox`` whose files are backed by a bucket prefix.
+"""The Modal backend: a ``modal.Sandbox`` on its container's own disk, :data:`DISK_PATH`.
 
-Files live in the product's object storage (S3, R2, or MinIO in development)
-under a per-sandbox prefix, in one of three ways (``SandboxSpec.storage``):
+What becomes of its files is ``SandboxSpec.storage``:
 
-``"mount"``
-    The prefix is mounted with ``CloudBucketMount``. Whole-file writes only (no
-    append, rename or seek), unless ``SandboxSpec.durable`` keeps the mount to one folder of
-    the container's own disk. The bucket keys go to the mount, never the process.
+``"disk"``
+    They are gone with the sandbox. No bucket key is inside, and the app moves what it keeps
+    with :mod:`actant.infra.sandbox.files`.
 ``"disk_sync"``
-    Files live on the container's own disk under :data:`DISK_PATH`, with normal
-    POSIX semantics. ``open`` restores the prefix onto the disk with s5cmd (an empty
+    They are backed by a per-sandbox prefix in the product's object storage (S3, R2, or
+    MinIO in development), so a dead sandbox reopens with them. ``open`` restores the
+    prefix onto the disk with s5cmd (an empty
     prefix restores ``SandboxSpec.seed`` instead, copied into the prefix at the same
     time and then marked done) and :meth:`ModalSandbox.sync` pushes it back, deleting
     remote files removed locally; a service host also pushes after its calls and every
@@ -19,12 +18,9 @@ under a per-sandbox prefix, in one of three ways (``SandboxSpec.storage``):
     runs in the container, so the bucket keys are in the sandbox's environment;
     list them in ``scrub_env`` so agent-run code does not see them. The image
     needs s5cmd (:func:`with_s5cmd`).
-``"disk"``
-    The container's own disk and nothing else: no bucket is attached, no key is inside, and
-    the app moves files with :mod:`actant.infra.sandbox.files`.
 
-With the first two a dead sandbox reopens on the same prefix. With any, a read-only input too large to
-copy can be mounted beside it (``SandboxSpec.mounts``). ``secret_name`` names a
+With either, a read-only input too large to copy can be mounted on the disk
+(``SandboxSpec.mounts``); its bucket keys go to the mount, never the process. ``secret_name`` names a
 Modal secret holding ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY`` (plus
 ``AWS_REGION``: ``auto`` for R2, ``us-east-1`` for MinIO), or pass them inline as
 ``bucket_env``. The endpoint comes from ``endpoint_url`` (any https URL, a
@@ -92,7 +88,6 @@ from actant.infra.sandbox.protocol import (
     StampConfig,
 )
 
-MOUNT_PATH = "/mnt/sandbox"
 DISK_PATH = "/root/sandbox"
 THREAD_TAG = "actant_thread"
 _log = logging.getLogger(__name__)
@@ -132,9 +127,8 @@ done; true"""
 class ModalSandboxProvider:
     """``app_name`` groups the sandboxes on Modal; the bucket settings describe storage.
 
-    ``secret_name`` is a Modal secret holding the bucket's access keys. With
-    ``storage="mount"`` the mount consumes it and the process never sees it;
-    with ``"disk_sync"`` it is in the sandbox environment for s5cmd.
+    ``secret_name`` is a Modal secret holding the bucket's access keys: for a
+    spec's ``mounts``, and with ``storage="disk_sync"`` in the sandbox environment for s5cmd.
     """
 
     app_name: str
@@ -178,21 +172,18 @@ class ModalSandboxProvider:
         if self.env:
             secrets.append(modal.Secret.from_dict(dict(self.env)))
         disk_sync = spec.storage == Storage.DISK_SYNC
-        root = _root(spec)
 
-        def mounted(source: Location, **options: bool) -> Any:
+        def mounted(source: Location) -> Any:
             return modal.CloudBucketMount(
                 source.bucket,
                 key_prefix=source.prefix or None,
                 bucket_endpoint_url=self.endpoint_url,
                 secret=bucket_secret,
-                **options,
+                read_only=True,
             )
 
-        volumes = {f"{root}/{m.path}": mounted(m.source, read_only=True) for m in spec.mounts}
-        if spec.storage == Storage.MOUNT:
-            volumes[_at(root, spec.durable)] = mounted(self.own_location(sandbox_id))
-        elif disk_sync and bucket_secret is not None:
+        volumes = {_disk(m.path): mounted(m.source) for m in spec.mounts}
+        if disk_sync and bucket_secret is not None:
             secrets.append(bucket_secret)
         command: list[str] = []
         probe = None
@@ -219,7 +210,7 @@ class ModalSandboxProvider:
             # ``attach`` gets no sandbox id; the tag carries it for ``sync``.
             tags={THREAD_TAG: sandbox_id},
             volumes=volumes,
-            workdir=root,
+            workdir=DISK_PATH,
             readiness_probe=probe,
             client=self.client,
         )
@@ -270,7 +261,6 @@ class ModalSandboxProvider:
         handle = ModalSandbox(
             sandbox,
             spec.env,
-            root=_root(spec),
             sync_argv=self.sync_argv(spec, sandbox_id) if disk_sync else None,
             push_argv=partial(self.push_argv, spec, sandbox_id) if disk_sync else None,
             sync_timeout_s=spec.sync_timeout_s,
@@ -506,16 +496,8 @@ def _literal_dir(glob: str) -> str:
     return "".join(f"{f}/" for f in literal)
 
 
-def _root(spec: SandboxSpec) -> str:
-    return MOUNT_PATH if spec.storage == Storage.MOUNT else DISK_PATH
-
-
-def _at(root: str, path: str) -> str:
-    return f"{root}/{path}" if path else root
-
-
 def _disk(path: str) -> str:
-    return _at(DISK_PATH, path)
+    return f"{DISK_PATH}/{path}" if path else DISK_PATH
 
 
 def with_s5cmd(image: Any) -> Any:
@@ -531,7 +513,6 @@ class ModalSandbox:
         sandbox: Any,
         env: Mapping[str, str],
         *,
-        root: str = MOUNT_PATH,
         sync_argv: Sequence[str] | None = None,
         push_argv: Callable[[Sequence[str]], list[str]] | None = None,
         scrub_env: Sequence[str] = (),
@@ -542,13 +523,12 @@ class ModalSandbox:
         self._sync_timeout = sync_timeout_s
         self._env = dict(env)
         self._scrub = tuple(scrub_env)
-        self._root = root
         self._sync_argv = list(sync_argv) if sync_argv else None
         self._push_argv = push_argv
         self.id = str(sandbox.object_id)
         self._service_port = service_port
         self._endpoint: Endpoint | None = None
-        self._access = AccessSetup(root, self._as_root)
+        self._access = AccessSetup(DISK_PATH, self._as_root)
 
     async def endpoint(self, *, refresh: bool = False) -> Endpoint | None:
         """A connect token for the service port, minted once and again on ``refresh``.
@@ -569,16 +549,16 @@ class ModalSandbox:
         return path
 
     async def read(self, path: str) -> bytes:
-        return await self._sandbox.filesystem.read_bytes.aio(f"{self._root}/{self._check(path)}")
+        return await self._sandbox.filesystem.read_bytes.aio(_disk(self._check(path)))
 
     async def write(self, path: str, data: bytes) -> None:
-        target = f"{self._root}/{self._check(path)}"
+        target = _disk(self._check(path))
         await self._sandbox.filesystem.make_directory.aio(target.rpartition("/")[0])
         await self._sandbox.filesystem.write_bytes.aio(data, target)
 
     async def ls(self, pattern: str) -> list[Entry]:
         pattern = self._check(pattern)
-        result = await self.exec(["python", "-c", _LS, self._root, pattern], timeout=60)
+        result = await self.exec(["python", "-c", _LS, DISK_PATH, pattern], timeout=60)
         if result.returncode != 0:
             raise RuntimeError(f"ls failed: {result.stderr}")
         return [Entry(p, s, m) for p, s, m in json.loads(result.stdout or "[]")]
@@ -613,7 +593,7 @@ class ModalSandbox:
         timeout: float,
         env: Mapping[str, str] | None = None,
     ) -> ExecResult:
-        workdir = f"{self._root}/{self._check(cwd)}" if cwd else self._root
+        workdir = _disk(self._check(cwd)) if cwd else DISK_PATH
         mark = uuid.uuid4().hex
         # ``timeout`` runs inside the container, so the process group dies
         # there; 124 is its exit code, the same one the local backend uses.
@@ -648,7 +628,7 @@ class ModalSandbox:
 
     async def sync(self, paths: Sequence[str] | None = None) -> ExecResult:
         """Push the disk to the bucket prefix (``disk_sync``), or just ``paths`` in their
-        order (:meth:`ModalSandboxProvider.push_argv`). A no-op for a mount."""
+        order (:meth:`ModalSandboxProvider.push_argv`). A no-op for ``disk``."""
         if self._sync_argv is None or paths == []:
             return ExecResult(0, "", "")
         if paths is None:

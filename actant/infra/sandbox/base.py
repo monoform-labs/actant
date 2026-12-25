@@ -8,7 +8,8 @@ Tools that do not need one never see one.
 
 The filesystem a sandbox exposes is its working directory. Every backend keys
 it by the sandbox's key under the spec's ``mount``: a directory for the local
-backend, a bucket prefix mounted into the container for cloud backends.
+backend, a bucket prefix kept in step with the container's disk for cloud backends that
+sync one.
 The worker holds no files; it reads results back through the same handle.
 
 This module is a leaf: it imports nothing from the runtime, so agent
@@ -83,8 +84,8 @@ class Sandbox(Protocol):
     ) -> ExecResult: ...
 
     async def sync(self, paths: Sequence[str] | None = None) -> ExecResult:
-        """Push the sandbox's files to durable storage. A no-op where storage already is
-        the filesystem (``mount``, ``local``). ``close`` also pushes, best effort, so
+        """Push the sandbox's files to durable storage. A no-op for
+        ``disk`` storage and ``local``. ``close`` also pushes, best effort, so
         calling this is only needed for a checkpoint mid-run.
 
         ``paths`` pushes just those files, one after another in the given order, and stops
@@ -121,14 +122,12 @@ class Backend(StrEnum):
 
 
 class Storage(StrEnum):
-    #: The bucket prefix is the filesystem (whole-file writes only).
-    MOUNT = "mount"
-    #: A local disk, restored from the prefix on open and pushed back with
-    #: :meth:`Sandbox.sync` -- ordinary file semantics, a few seconds behind the bucket.
-    DISK_SYNC = "disk_sync"
     #: A local disk, gone with the sandbox. No bucket and no key: the app moves its files with
     #: the :class:`~actant.infra.sandbox.files.Files` service.
     DISK = "disk"
+    #: A local disk, restored from the prefix on open and pushed back with
+    #: :meth:`Sandbox.sync` -- ordinary file semantics, a few seconds behind the bucket.
+    DISK_SYNC = "disk_sync"
 
 
 @dataclass(frozen=True)
@@ -220,11 +219,7 @@ class SandboxSpec:
     #: script never sees the service keys that ``secrets`` put in the sandbox.
     scrub_env: tuple[str, ...] = ()
     #: How a cloud backend keeps files; see :class:`Storage`.
-    storage: Storage = Storage.MOUNT
-    #: ``mount``: the folder, relative to the root, where the key's own prefix is mounted.
-    #: Empty: it is the root. Named: the root is the container's own disk, with ordinary file
-    #: semantics and gone with the sandbox, and only this folder is kept.
-    durable: str = ""
+    storage: Storage = Storage.DISK
     #: Name to ``"pkg.mod:Class"``, served by one service host inside the sandbox (see
     #: :mod:`actant.infra.sandbox.service`). Fixed here, at launch; requests name a service
     #: and a method, never a module. A :class:`~actant.infra.sandbox.protocol.ServiceConfig` serves
@@ -257,7 +252,7 @@ class SandboxSpec:
     #: key's own prefix under the provider's ``key_prefix``, at the root.
     restore: tuple[Restore, ...] = ()
     #: Read-only prefixes mounted under the root, for inputs too large to copy. No two overlap,
-    #: nor does one overlap ``durable`` (so ``mount`` storage names it) or hold a restore entry.
+    #: nor does one hold a restore entry.
     #: The ``local`` backend mounts nothing.
     mounts: tuple[Mount, ...] = ()
 
@@ -289,16 +284,11 @@ class SandboxSpec:
             raise ValueError("seed is a key prefix ending in '/', for disk_sync storage")
 
     def _check_mounts(self) -> None:
-        _check_path(self.durable, "durable")
-        if self.durable and self.storage != Storage.MOUNT:
-            raise ValueError("durable is for mount storage")
         held = [m.path for m in self.mounts]
-        if self.storage == Storage.MOUNT:
-            held.append(self.durable)
         for i, path in enumerate(held):
             for other in held[:i]:
                 if inside(path, other) or inside(other, path):
-                    raise ValueError(f"mount {other!r} overlaps {path or 'the root'!r}")
+                    raise ValueError(f"mount {other!r} overlaps {path!r}")
 
 
 class SandboxProvider(Protocol):

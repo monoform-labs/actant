@@ -45,21 +45,15 @@ class Listing(BaseModel):
     skipped: list[str]
 
 
-class Upload(BaseModel):
-    """``path`` sent as it was listed. More than one of ``urls`` is a multipart upload's parts,
+class Upload(DiskFile):
+    """A file sent as it was listed. More than one of ``urls`` is a multipart upload's parts,
     in order, each ``part_size`` bytes but the last."""
 
-    path: str
-    size: int
-    sha256: str
     urls: list[str]
     part_size: int
 
 
-class Download(BaseModel):
-    path: str
-    size: int
-    sha256: str
+class Download(DiskFile):
     url: str
 
 

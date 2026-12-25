@@ -276,14 +276,13 @@ open, and `scratch=True` (the default) gives it a private `/tmp/actant-<user>` a
 and `TMPDIR`. `exec` without `access` is unchanged.
 
 Enforcing needs root, `useradd` and `runuser` where commands run, and a disk that keeps
-owners: Modal with `storage="disk_sync"`, not a `mount` bucket. The `local` backend runs as
+owners. The `local` backend runs as
 the developer, so there it logs a warning once and runs the command unenforced, as it
 ignores `image` and `gpu`; run as root (a container) it enforces like Modal.
 
 Backends: `local` (a directory under `mount`, subprocesses; explicitly
-registered) and `modal` (`actant[modal]`: a `modal.Sandbox` whose files live in
-your object storage, either mounted or restored to local disk and pushed back
-with `storage="disk_sync"`). Register providers on the worker:
+registered) and `modal` (`actant[modal]`: a `modal.Sandbox` on the container's own
+disk, which `storage="disk_sync"` restores from your object storage and pushes back). Register providers on the worker:
 
 ```python
 from actant.infra.sandbox.registry import SandboxRegistry
@@ -417,7 +416,7 @@ the same). Modal's `terminate`, `timeout` and `idle_timeout` kill the container
 outright, so `close` does not run on those paths. The image needs actant and
 the services' package installed.
 
-With `storage="disk"` a sandbox has no bucket and no key: the app moves its files over
+By default (`storage="disk"`) a sandbox has no bucket and no key: the app moves its files over
 links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host in
 `SandboxSpec.hosts` (the only one it can then reach), and call:
 
@@ -483,9 +482,7 @@ every open (thousands of frames) can be mounted instead: set the spec's
 root), with the provider's endpoint and bucket secret; files are fetched as they
 are read. No pull, push or mtime stamp touches a mount's path, so a thread prefix
 that still holds an old copy of the input restores without it. A restore entry
-may not sit at or under a mount, and mounts may not overlap. With `storage="mount"`
-the bucket keys stay out of the sandbox altogether: `durable="saved"` keeps the thread's
-prefix to that folder of an ordinary local disk, and the mounts sit beside it:
+may not sit at or under a mount, and mounts may not overlap:
 
 ```python
 from actant.infra.sandbox.base import Location, Mount

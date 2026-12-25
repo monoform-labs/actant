@@ -7,8 +7,7 @@ workspace. A write anywhere else fails with ``Permission denied`` in the command
 stderr, the same as any other failed write, so the model sees it and adapts.
 
 Enforcing needs root and ``runuser`` where the command runs (a container backend runs
-as root). The workspace must be a real disk that keeps owners and modes: ``disk_sync``
-storage or ``local``, not a ``mount`` bucket.
+as root). The workspace must be a disk that keeps owners and modes.
 
 This module only builds argv; the backends run it (:meth:`Sandbox.exec`). The ``local``
 backend, which isolates nothing, runs the command unenforced (with a warning) where it is
