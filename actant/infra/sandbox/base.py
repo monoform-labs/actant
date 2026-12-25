@@ -314,6 +314,19 @@ class SandboxProvider(Protocol):
         ...
 
 
+class SandboxKeeper(Protocol):
+    """The app's own keeping of a backend's files, for ``disk`` storage. The registry calls it,
+    so however a sandbox comes and goes its files are there first and kept last."""
+
+    async def fill(self, sandbox_id: str, sandbox: Sandbox) -> None:
+        """Put back what was kept, before anyone is handed ``sandbox``. A failure closes it."""
+        ...
+
+    async def keep(self, sandbox_id: str, sandbox: Sandbox) -> None:
+        """Keep what is on the disk, before its owner's close. A failure leaves it open."""
+        ...
+
+
 @dataclass(frozen=True)
 class ArtifactRef:
     """Where a deliverable ended up, as the product's artifact store names it."""

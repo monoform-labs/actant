@@ -427,6 +427,10 @@ links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host 
 | `upload(files)` | Sends files to their links, large ones in parts, and returns the ETags |
 | `download(files)` | Puts files in place, each checked against its digest first |
 
+A `SandboxKeeper` given to `SandboxRegistry(keepers={backend: ...})` puts the files back when a
+sandbox opens and keeps them before it closes. `SandboxRegistry.live` is one that is running, for
+keeping them in between.
+
 A file written between `listing` and the end of `upload` raises `Changed`: list again.
 
 Storage pushes never fail or stall a run. The host pushes after calls and every
