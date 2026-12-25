@@ -1,6 +1,6 @@
 """Files between a sandbox's disk and object storage, over links the app signed.
 
-A service (``SandboxSpec.services``) for ``disk`` storage: the app keeps the bucket's keys and
+A service (``SandboxSpec.services``): the app keeps the bucket's keys and
 decides what is kept where, and the sandbox is given only links to single objects. It may be
 let out to that one host (``SandboxSpec.hosts``) and no other.
 """
@@ -13,7 +13,8 @@ import hashlib
 import os
 import stat
 import tempfile
-from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator
+from collections.abc import AsyncIterator, Callable, Coroutine, Iterable, Iterator
+from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import TypeVar
 
@@ -69,12 +70,18 @@ class Files:
         #: Each file's digest, with what changes when it is written: it is read again only then.
         self._digests: dict[Path, tuple[tuple[int, int, int], str]] = {}
 
-    def listing(self, exclude: list[str]) -> Listing:
-        """Every file but those in the ``exclude`` folders, by path."""
+    def listing(self, exclude: list[str], paths: list[str] | None = None) -> Listing:
+        """Every file, or those at ``paths`` and in the folders there. A pattern of ``exclude``
+        leaves out what it matches and all inside it; its ``*`` spans folders."""
         files: list[DiskFile] = []
         skipped: list[str] = []
-        left_out = {self._root / folder for folder in exclude}
-        for path in _walk(self._root, left_out):
+        starts = [self._root] if paths is None else [self._inside(path) for path in paths]
+
+        def kept(path: Path) -> bool:
+            name = path.relative_to(self._root).as_posix()
+            return not any(fnmatchcase(name, pattern) for pattern in exclude)
+
+        for path in dict.fromkeys(found for start in starts for found in _walk(start, kept)):
             name = path.relative_to(self._root).as_posix()
             found = path.lstat()
             if stat.S_ISREG(found.st_mode):
@@ -169,15 +176,15 @@ async def _transfers() -> AsyncIterator[_Transfers]:
         yield _Transfers(client)
 
 
-def _walk(folder: Path, exclude: set[Path]) -> Iterator[Path]:
-    """What is not a folder, under ``folder``. A symlink is never followed."""
-    for entry in sorted(folder.iterdir()):
-        if entry in exclude:
-            continue
-        if entry.is_dir() and not entry.is_symlink():
-            yield from _walk(entry, exclude)
-        else:
-            yield entry
+def _walk(path: Path, kept: Callable[[Path], bool]) -> Iterator[Path]:
+    """``path``, or what is under it when it is a folder. A symlink is never followed."""
+    if not kept(path):
+        return
+    if path.is_dir() and not path.is_symlink():
+        for entry in sorted(path.iterdir()):
+            yield from _walk(entry, kept)
+    else:
+        yield path
 
 
 async def _read(path: Path, start: int, size: int) -> AsyncIterator[bytes]:

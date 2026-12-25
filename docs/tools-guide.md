@@ -421,7 +421,7 @@ links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host 
 
 | Method | Does |
 | --- | --- |
-| `listing(exclude)` | Each file's path, size and SHA-256; a file is read again only once written |
+| `listing(exclude, paths)` | The path, size and SHA-256 of every file, or of those at `paths`, less what the `exclude` patterns match; a file is read again only once written |
 | `upload(files)` | Sends files to their links, large ones in parts, and returns the ETags |
 | `download(files)` | Puts files in place, each checked against its digest first |
 

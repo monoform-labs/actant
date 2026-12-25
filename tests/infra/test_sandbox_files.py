@@ -77,6 +77,26 @@ def test_a_listing_leaves_out_folders_and_names_what_is_not_a_file(tmp_path: Pat
     assert listed.skipped == ["etc"]
 
 
+def test_a_listing_is_of_the_paths_asked_for_less_the_patterns_left_out(tmp_path: Path) -> None:
+    for name in ("room/a/model.glb", "room/a/.cache/x", "room/b.py", "room/c.blend", "other"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(name)
+    disk = Files(str(tmp_path))
+    unkept = ["*/.cache", "*.blend"]
+    assert [f.path for f in disk.listing(unkept).files] == [
+        "other",
+        "room/a/model.glb",
+        "room/b.py",
+    ]
+    # one inside another is listed once
+    listed = disk.listing(unkept, paths=["room/a", "room/a/model.glb", "room/b.py"])
+    assert [f.path for f in listed.files] == ["room/a/model.glb", "room/b.py"]
+    with pytest.raises(FileNotFoundError):
+        disk.listing([], paths=["gone"])
+    with pytest.raises(ValueError):
+        disk.listing([], paths=["../outside"])
+
+
 def test_a_file_written_again_at_the_same_size_and_time_is_read_again(tmp_path: Path) -> None:
     file, disk = tmp_path / "a", Files(str(tmp_path))
     file.write_bytes(b"one")
