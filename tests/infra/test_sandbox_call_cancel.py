@@ -6,8 +6,11 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 
-import httpx  # noqa: F401 -- loaded here: a first call's loading is not what is timed
+# Loaded here: a first call's loading is not what is timed.
+import httpx  # noqa: F401
 import pytest
+
+import actant.infra.temporal  # noqa: F401
 
 from actant.infra.sandbox import Endpoint, host, service
 from actant.infra.sandbox.protocol import CallRequest
