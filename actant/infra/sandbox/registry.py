@@ -15,14 +15,13 @@ id of the sandbox it runs in, and this module knows nothing of threads.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from actant.infra.sandbox.base import Sandbox, SandboxProvider, SandboxSpec
+from actant.infra.sandbox.base import Sandbox, SandboxKeeper, SandboxProvider, SandboxSpec
 from actant.infra.sandbox.store import SandboxRecord, SandboxStore, spec_to_json
 
 logger = logging.getLogger(__name__)
@@ -43,8 +42,16 @@ class _Verified:
 
 
 class SandboxRegistry:
-    def __init__(self, providers: Mapping[str, SandboxProvider], store: SandboxStore) -> None:
+    def __init__(
+        self,
+        providers: Mapping[str, SandboxProvider],
+        store: SandboxStore,
+        *,
+        keepers: Mapping[str, SandboxKeeper] | None = None,
+    ) -> None:
+        """``keepers`` are by backend, as ``providers`` are; most have none."""
         self._providers = dict(providers)
+        self._keepers = dict(keepers or {})
         self._store = store
         self._live: dict[str, _Verified] = {}
         # The spec this process last saw recorded per sandbox, as JSON: an owner's open with
@@ -86,6 +93,11 @@ class SandboxRegistry:
         if (live := self._verified(sandbox_id)) is not None:
             return live
         return await self._shared(sandbox_id, None, None)
+
+    async def live(self, sandbox_id: str) -> Sandbox | None:
+        """The sandbox if it is running now, never opening one."""
+        record = await self._store.get(sandbox_id)
+        return None if record is None else await self._running(record)
 
     async def spec(self, sandbox_id: str) -> SandboxSpec:
         """The spec recorded with the sandbox (without its ``image``)."""
@@ -142,7 +154,10 @@ class SandboxRegistry:
         if (live := await self._adopt(record, spec)) is not None:
             return live
         opened = await self.provider(use.backend).open(use, sandbox_id=sandbox_id)
+        keeper = self._keepers.get(use.backend)
         try:
+            if keeper is not None:
+                await keeper.fill(sandbox_id, opened)
             held = await self._store.claim(
                 sandbox_id,
                 expected=record.provider_id,
@@ -213,13 +228,19 @@ class SandboxRegistry:
             record = await self._store.get(sandbox_id)
         if record is None or record.provider_id is None:
             return
-        provider = self.provider(record.spec.backend)
-        sandbox = None
-        with contextlib.suppress(KeyError):  # its backend already reclaimed it
-            sandbox = await provider.attach(record.spec, record.provider_id)
-        if sandbox is not None:
+        if (sandbox := await self._running(record)) is not None:
+            if (keeper := self._keepers.get(record.spec.backend)) is not None:
+                await keeper.keep(sandbox_id, sandbox)
             await sandbox.close()
         await self._store.forget(sandbox_id, provider_id=record.provider_id)
+
+    async def _running(self, record: SandboxRecord) -> Sandbox | None:
+        if record.provider_id is None:
+            return None
+        try:
+            return await self.provider(record.spec.backend).attach(record.spec, record.provider_id)
+        except KeyError:  # its backend already reclaimed it
+            return None
 
 
 async def _discard(sandbox: Sandbox) -> None:

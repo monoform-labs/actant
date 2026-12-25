@@ -174,6 +174,58 @@ async def test_a_reclaimed_sandbox_is_reopened_from_its_recorded_spec(
     assert record is not None and record.provider_id == fresh.id
 
 
+class _Shelf:
+    """Keeps one file of each sandbox, and refuses when told to."""
+
+    def __init__(self) -> None:
+        self.kept: dict[str, bytes] = {}
+        self.refuse = False
+
+    async def fill(self, sandbox_id: str, sandbox: Sandbox) -> None:
+        if self.refuse:
+            raise RuntimeError("storage is away")
+        await sandbox.write("a", self.kept.get(sandbox_id, b""))
+
+    async def keep(self, sandbox_id: str, sandbox: Sandbox) -> None:
+        if self.refuse:
+            raise RuntimeError("storage is away")
+        self.kept[sandbox_id] = await sandbox.read("a")
+
+
+async def test_what_a_keeper_kept_is_there_when_the_sandbox_is_opened_again(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    provider, shelf, spec = _Recording(tmp_path), _Shelf(), SandboxSpec(backend="fake")
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes, keepers={"fake": shelf})
+    assert await registry.live("k") is None and provider.opened == 0
+    first = await registry.open("k", spec)
+    await first.write("a", b"work")
+    running = await registry.live("k")
+    assert running is not None and running.id == first.id
+
+    shelf.refuse = True
+    with pytest.raises(RuntimeError, match="away"):  # nothing is thrown away unkept
+        await registry.close("k")
+    assert first.id not in _Closable.closed
+
+    shelf.refuse = False
+    await registry.close("k")
+    assert first.id in _Closable.closed and await registry.live("k") is None
+    again = await registry.open("k", spec)
+    assert again.id != first.id and await again.read("a") == b"work"
+
+
+async def test_a_sandbox_that_cannot_be_filled_is_closed_and_handed_to_nobody(
+    stores: RuntimeStores, tmp_path: Path
+) -> None:
+    provider, shelf = _Recording(tmp_path), _Shelf()
+    registry = SandboxRegistry({"fake": provider}, stores.sandboxes, keepers={"fake": shelf})
+    shelf.refuse = True
+    with pytest.raises(RuntimeError, match="away"):
+        await registry.open("k", SandboxSpec(backend="fake"))
+    assert str(tmp_path / "k-1") in _Closable.closed and await registry.live("k") is None
+
+
 async def test_a_worker_that_loses_the_race_uses_the_winners_sandbox(
     stores: RuntimeStores, tmp_path: Path
 ) -> None:

@@ -30,7 +30,6 @@ from actant.infra.sandbox.protocol import (
 )
 from actant.infra.sandbox.modal import (
     DISK_PATH,
-    MOUNT_PATH,
     PULL_FLAGS,
     S5CMD_URL,
     Location,
@@ -140,7 +139,7 @@ S5 = ("s5cmd", "--endpoint-url", "https://r2.example")
 PULL = (*S5, *PULL_FLAGS)
 
 
-async def test_mount_without_service_has_no_entrypoint(
+async def test_by_default_a_sandbox_is_its_disk_alone(
     monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
 ) -> None:
     fake = _FakeModal()
@@ -151,59 +150,34 @@ async def test_mount_without_service_has_no_entrypoint(
     assert args == () and kw["readiness_probe"] is None
     assert kw["outbound_cidr_allowlist"] == [] and kw["gpu"] is None and kw["secrets"] == []
     assert kw["region"] is None  # anywhere, unless the spec says
-    assert kw["workdir"] == MOUNT_PATH and kw["env"] is None
-    assert kw["volumes"][MOUNT_PATH] == (
-        "mount",
-        "b",
-        {
-            "key_prefix": "sandboxes/t1/",
-            "bucket_endpoint_url": "https://r2.example",
-            "secret": "secret:r2",
-        },
-    )
+    assert kw["workdir"] == DISK_PATH and kw["env"] is None and kw["volumes"] == {}
     assert fake.tokens == []
     assert (await sandbox.sync()).returncode == 0 and fake.execs == []
+    await sandbox.exec(["ls"], timeout=5)
+    assert fake.execs[0][1]["workdir"] == DISK_PATH
 
 
-async def test_mount_storage_keeps_one_folder_of_a_local_disk_beside_read_only_mounts(
+async def test_a_disk_reaches_only_the_named_hosts_and_its_mounts_take_the_keys(
     monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
 ) -> None:
     fake = _FakeModal()
     _use(monkeypatch, fake)
-    spec = SandboxSpec(
-        backend="modal", durable="saved", mounts=(Mount(Location("b", "up/o1/"), "up/o1"),)
-    )
-    sandbox = await provider.open(spec, sandbox_id="t1")
+    mounts = (Mount(Location("b", "up/o1/"), "up/o1"),)
+    spec = SandboxSpec(backend="modal", hosts=("store.example",), mounts=mounts)
+    await provider.open(spec, sandbox_id="t1")
     _, kw = fake.created
+    assert kw["outbound_domain_allowlist"] == ["store.example"]
     bucket = {"bucket_endpoint_url": "https://r2.example", "secret": "secret:r2"}
-    assert kw["volumes"] == {
-        f"{MOUNT_PATH}/saved": ("mount", "b", {"key_prefix": "sandboxes/t1/", **bucket}),
-        f"{MOUNT_PATH}/up/o1": (
-            "mount",
-            "b",
-            {"key_prefix": "up/o1/", "read_only": True, **bucket},
-        ),
-    }
-    # The bucket's keys go to the mounts alone, and commands start on the disk.
-    assert kw["secrets"] == [] and kw["env"] is None and kw["workdir"] == MOUNT_PATH
-    await sandbox.exec(["ls"], timeout=5)
-    assert fake.execs[0][1]["workdir"] == MOUNT_PATH
+    options = {"key_prefix": "up/o1/", "read_only": True, **bucket}
+    assert kw["volumes"] == {f"{DISK_PATH}/up/o1": ("mount", "b", options)}
+    assert kw["secrets"] == [] and kw["env"] is None
 
 
-@pytest.mark.parametrize(
-    ("spec", "match"),
-    [
-        ({"mounts": ("up",)}, "overlaps"),  # the root is the key's own prefix
-        ({"durable": "saved", "mounts": ("saved/up",)}, "overlaps"),
-        ({"durable": "a/b", "mounts": ("a",)}, "overlaps"),
-        ({"durable": "../x"}, "normalized"),
-        ({"durable": "saved", "storage": "disk_sync"}, "mount storage"),
-    ],
-)
-def test_a_mount_never_lands_in_another(spec: dict[str, Any], match: str) -> None:
-    mounts = tuple(Mount(Location("b", "p/"), path) for path in spec.get("mounts", ()))
-    with pytest.raises(ValueError, match=match):
-        SandboxSpec(backend="modal", **{**spec, "mounts": mounts})
+@pytest.mark.parametrize("paths", [("a", "a/b"), ("a/b", "a"), ("a", "a")])
+def test_a_mount_never_lands_in_another(paths: tuple[str, ...]) -> None:
+    mounts = tuple(Mount(Location("b", "p/"), path) for path in paths)
+    with pytest.raises(ValueError, match="overlaps"):
+        SandboxSpec(backend="modal", mounts=mounts)
 
 
 async def test_a_cancelled_command_is_killed_in_the_container(
@@ -417,9 +391,10 @@ async def test_inline_bucket_env(monkeypatch: pytest.MonkeyPatch) -> None:
     creds = {"AWS_REGION": "us-east-1", "AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s"}
     assert fake.created[1]["secrets"] == [("dict", creds)]
 
-    await provider.open(SandboxSpec(backend="modal"), sandbox_id="t")
+    mounts = (Mount(Location("b", "up/"), "up"),)
+    await provider.open(SandboxSpec(backend="modal", mounts=mounts), sandbox_id="t")
     assert fake.created[1]["secrets"] == []
-    assert fake.created[1]["volumes"][MOUNT_PATH][2]["secret"] == ("dict", creds)
+    assert fake.created[1]["volumes"][f"{DISK_PATH}/up"][2]["secret"] == ("dict", creds)
 
 
 def test_with_s5cmd_installs_the_pinned_binary() -> None:
@@ -431,7 +406,7 @@ def test_with_s5cmd_installs_the_pinned_binary() -> None:
 
 def test_storage_accepts_the_enum_or_its_string_and_rejects_others() -> None:
     assert SandboxSpec(storage="disk_sync").storage is Storage.DISK_SYNC  # pyright: ignore[reportArgumentType]
-    assert SandboxSpec().storage is Storage.MOUNT
+    assert SandboxSpec().storage is Storage.DISK
     with pytest.raises(ValueError):
         SandboxSpec(storage="nfs")  # pyright: ignore[reportArgumentType]
     with pytest.raises(ValueError, match="positive"):
@@ -503,7 +478,7 @@ async def test_a_seed_restores_and_copies_only_into_an_empty_thread_prefix(
 
 def test_seed_is_a_disk_sync_key_prefix() -> None:
     with pytest.raises(ValueError, match="seed"):
-        SandboxSpec(backend="modal", storage=Storage.MOUNT, seed="templates/base/")
+        SandboxSpec(backend="modal", storage=Storage.DISK, seed="templates/base/")
     with pytest.raises(ValueError, match="seed"):
         SandboxSpec(backend="modal", storage=Storage.DISK_SYNC, seed="templates/room")
 
