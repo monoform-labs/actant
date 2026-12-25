@@ -44,7 +44,7 @@ affect users.
 - A command killed at its timeout returns what it had written, and one whose child left its process group no longer outlasts the timeout.
 - A cancel no longer stops a background context summary, and a compaction whose worker was lost is not made twice.
 - A rate limiter admits a request larger than its per-minute budget once the window is empty, where it waited forever and held up every other request. `fit_image` raises when no picture fits `max_bytes`, where it never returned.
-- `AssetBlock` takes `note`: the product's words on the file for the model, sent in place of the default `[Attached file: ...]` note of a file that is no image, and after an image. Without `note`, nothing changes.
+- `AssetBlock` takes the file's `name` and `size_bytes`. The model is told of a file by its name, size, mime type and `asset_public_id`, and of a named image after the image; the storage key is told only for a file with no `asset_public_id`.
 
 ## 0.43.3
 

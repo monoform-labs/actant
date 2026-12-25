@@ -70,12 +70,12 @@ async def test_typed_blocks_resolve_in_order_and_text_passes_through() -> None:
 async def test_a_non_image_asset_becomes_a_note_without_a_resolver() -> None:
     pdf = AssetBlock(storage_key="uploads/spec.pdf", mime="application/pdf", asset_public_id="p1")
     [prepared] = await prepare_messages([Message(role="user", content=[pdf])], None, CONTEXT)
+    assert prepared.content == [TextBlock(text="[Attached file: mime=application/pdf, id=p1]")]
+    named = pdf.model_copy(update={"name": "spec.pdf", "size_bytes": 7})
+    [prepared] = await prepare_messages([Message(role="user", content=[named])], None, CONTEXT)
     assert prepared.content == [
-        TextBlock(text="[Attached file: mime=application/pdf, asset_storage_key=uploads/spec.pdf]")
+        TextBlock(text="[Attached file: name=spec.pdf, mime=application/pdf, size_bytes=7, id=p1]")
     ]
-    noted = pdf.model_copy(update={"note": "[Attached file: name=spec.pdf, asset_id=p1]"})
-    [prepared] = await prepare_messages([Message(role="user", content=[noted])], None, CONTEXT)
-    assert prepared.content == [TextBlock(text="[Attached file: name=spec.pdf, asset_id=p1]")]
 
 
 async def test_a_requests_references_resolve_concurrently_within_the_bound() -> None:
