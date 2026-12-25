@@ -8,7 +8,7 @@ image bytes cross the boundary.
 ::
 
     python -m actant.infra.sandbox.entry \
-        '{"host": {"services": {"tools": "pkg.mod:Tools", "stages": "pkg.mod:Stages"}}}'
+        '{"services": {"tools": "pkg.mod:Tools", "stages": "pkg.mod:Stages"}}'
 
 (:mod:`actant.infra.sandbox.entry` is the command line; this module is imported, never
 run as ``__main__``, so :func:`script_env` sees the configuration ``main`` set.)
@@ -21,7 +21,7 @@ Protocol (JSON bodies, typed in :mod:`actant.infra.sandbox.protocol`)::
 
     POST /v1/call CallRequest -> CallResponse
     POST /v1/cancel CancelRequest -> stop that call (its method sees CancelledError)
-    POST /v1/shutdown         -> close instances, push, exit
+    POST /v1/shutdown         -> close instances, exit
 
 Connections are kept alive (HTTP/1.1); :func:`post` is the pooled client.
 
@@ -39,12 +39,6 @@ a request under a cancelled id answers cancelled without running; a different re
 under a known id is refused with 409. When ``ACTANT_HOST_TOKEN`` is set at launch, every call
 needs ``Authorization: Bearer <token>`` (checked before the body is read); the
 variable is removed from the process environment once read.
-
-Storage pushes (``HostConfig.push``) never fail or stall a call. A push runs after
-calls and every ``interval_s`` while calls have completed since the last successful
-one; never two at once. Each is killed (its process group) after ``timeout_s``. A
-host that pushes adds a :class:`~actant.infra.sandbox.protocol.StorageStatus` to every
-call response (``CallResponse.storage``).
 
 Returned images go back as bytes (``InlineSource``); the worker stores them in its own
 storage. The host never writes them to a bucket.
@@ -66,7 +60,6 @@ import os
 import select
 import signal
 import socket
-import sys
 import threading
 import time
 import traceback
@@ -90,12 +83,9 @@ from actant.infra.sandbox.protocol import (
     HostConfig,
     Image,
     InlineSource,
-    PushConfig,
     Route,
     ServiceConfig,
-    StorageStatus,
 )
-from actant.infra.sandbox.command import run_command
 from actant.infra.sandbox.processes import Workers
 
 TOKEN_ENV = "ACTANT_HOST_TOKEN"
@@ -219,7 +209,7 @@ def encode_output(output: object) -> CallResponse:
     """
     if isinstance(output, CallResponse):  # another host's answer, passed on
         terminal = output.terminal and output.error is None
-        return output.model_copy(update={"terminal": terminal, "storage": None})
+        return output.model_copy(update={"terminal": terminal})
     if isinstance(output, str):
         return CallResponse(text=output)
     if hasattr(output, "text") and hasattr(output, "images"):
@@ -314,24 +304,6 @@ async def _maybe_await(value: object) -> object:
 async def open_instance(cls: type, init: Mapping[str, object]) -> object:
     opener = getattr(cls, "open", None)
     return await _maybe_await(opener(**init)) if opener is not None else cls(**init)
-
-
-async def run_bounded(
-    argv: list[str], timeout: float, *, stdin: bytes | None = None, capture: bool = False
-) -> tuple[str | None, bytes]:
-    """Run ``argv`` (its process group killed after ``timeout``); its short failure reason
-    (``None`` when it exited 0) and, with ``capture``, its stdout."""
-    try:
-        # A push lists every file it uploads: not worth holding.
-        done = await run_command(argv, timeout=timeout, stdin=stdin, capture=capture)
-    except OSError as error:
-        return f"could not start: {error}"[:500], b""
-    if done.returncode is None:
-        return f"timed out after {timeout:g}s", b""
-    if done.returncode:
-        tail = done.stderr.decode(errors="replace").strip()[-500:]
-        return f"exited {done.returncode}: {tail}", done.stdout
-    return None, done.stdout
 
 
 _idle: dict[tuple[str, str], list[tuple[HTTPConnection, float]]] = {}
@@ -437,7 +409,6 @@ class Host:
         *,
         placed: Mapping[str, ServiceConfig] | None = None,
         token: str | None = None,
-        push: PushConfig | None = None,
     ) -> None:
         self.services = dict(services)
         self.methods = {name: frozenset(service_methods(cls)) for name, cls in services.items()}
@@ -447,16 +418,8 @@ class Host:
             if config.processes
         }
         self.token = token
-        self.push = push
         # Futures, not instances: two parallel first calls share one ``open``.
         self.instances: dict[tuple[str, str], asyncio.Future[object]] = {}
-        self._push_due = asyncio.Event()
-        self._push_lock = asyncio.Lock()
-        self._pending = False
-        self._last_attempt: float | None = None
-        self._last_success: float | None = None
-        self._last_error: str | None = None
-        self._failures = 0
         self._shutdown: asyncio.Future[None] | None = None
         self.stop = asyncio.Event()
         self.writers: set[asyncio.StreamWriter] = set()
@@ -552,54 +515,7 @@ class Host:
             payload = failure(error)
         finally:
             _CALL_SERVICE.reset(token)
-            if self.push:  # a cancelled call may have written files too
-                self._pending = True
-                self._push_due.set()
-        if self.push:
-            payload = payload.model_copy(update={"storage": self.storage_status()})
         return payload
-
-    def storage_status(self) -> StorageStatus:
-        """The push status added to call responses."""
-        return StorageStatus(
-            last_attempt_at=self._last_attempt,
-            last_success_at=self._last_success,
-            last_error=self._last_error,
-            consecutive_failures=self._failures,
-            pending=self._pending,
-        )
-
-    async def pusher(self) -> None:
-        """Push after calls (one running, at most one pending) and every
-        ``push.interval_s`` while a completed call is not yet pushed."""
-        assert self.push
-        while True:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._push_due.wait(), self.push.interval_s)
-            if self._push_due.is_set() or self._pending:
-                self._push_due.clear()
-                await self.push_now()
-
-    async def push_now(self) -> None:
-        """Run the push command once, bounded by ``push.timeout_s``. Never raises."""
-        if not self.push:
-            return
-        async with self._push_lock:
-            self._pending = False
-            self._last_attempt = started = time.time()
-            error = await self._run_push(self.push)
-            if error is None:
-                self._last_success, self._last_error, self._failures = started, None, 0
-            else:
-                # A call during the push set ``_pending`` again; a failure keeps it set.
-                self._pending = True
-                self._last_error, self._failures = error, self._failures + 1
-                print(f"storage push failed: {error}", file=sys.stderr, flush=True)
-
-    @staticmethod
-    async def _run_push(push: PushConfig) -> str | None:
-        """The push's short failure reason, or ``None`` when it exited 0."""
-        return (await run_bounded(push.argv, push.timeout_s))[0]
 
     def reject(
         self, verb: str, path: str, headers: Mapping[str, str]
@@ -682,13 +598,12 @@ class Host:
             return HTTPStatus.OK, await self.cancel(call_id), close
         if path == Route.SHUTDOWN:
             await self.shutdown()
-            storage = self.storage_status() if self.push else None
-            return HTTPStatus.OK, CallResponse(text="stopped", storage=storage), True
+            return HTTPStatus.OK, CallResponse(text="stopped"), True
         return *(await self.route(body)), close
 
     async def close_instances(self) -> None:
         """Stop the calls and opens still running, then close the instances. What has not
-        ended after :data:`CANCEL_GRACE_S` (a thread) is closed under: the push must run."""
+        ended after :data:`CANCEL_GRACE_S` (a thread) is closed under."""
         running = [entry for entry in self.calls.values() if not entry.task.done()]
         for entry in running:
             entry.stop()
@@ -706,16 +621,10 @@ class Host:
                         await _maybe_await(closer())
 
     def shutdown(self) -> asyncio.Future[None]:
-        """Close instances and push storage once more. Runs once; :func:`serve` then exits.
-
-        The push waits for one already running, so it ends within twice ``push.timeout_s``."""
+        """Close the instances. Runs once; :func:`serve` then exits."""
         if self._shutdown is None:
-            self._shutdown = asyncio.ensure_future(self._close_and_push())
+            self._shutdown = asyncio.ensure_future(self.close_instances())
         return self._shutdown
-
-    async def _close_and_push(self) -> None:
-        await self.close_instances()
-        await self.push_now()
 
 
 async def _read_head(reader: asyncio.StreamReader) -> tuple[bytes | None, str | None]:
@@ -763,13 +672,12 @@ async def settle_tasks() -> None:
 
 async def serve(host: Host, config: HostConfig) -> None:
     """Serve until SIGTERM, SIGINT, SIGHUP or ``POST /v1/shutdown``; on any exit, close
-    the instances and push storage once more. Modal's ``terminate`` and timeouts send
+    the instances. Modal's ``terminate`` and timeouts send
     SIGKILL, which nothing can handle: close the sandbox through its handle instead."""
     server = await asyncio.start_server(host.connection, config.bind, config.port)
     if config.ready_fd is not None:
         with socket.socket(fileno=config.ready_fd) as ready:
             ready.sendall(str(server.sockets[0].getsockname()[1]).encode())
-    pusher = asyncio.create_task(host.pusher()) if host.push else None
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         loop.add_signal_handler(signum, host.stop.set)
@@ -778,29 +686,22 @@ async def serve(host: Host, config: HostConfig) -> None:
     finally:
         server.close()
         await host.shutdown()
-        if pusher is not None:
-            pusher.cancel()
         for writer in list(host.writers):
             writer.close()
         await settle_tasks()
 
 
-def load_services(config: HostConfig) -> dict[str, type]:
-    """``config``'s service classes, imported."""
-    return {
-        name: load(path if isinstance(path, str) else path.path)
-        for name, path in config.services.items()
-    }
-
-
-def main(config: HostConfig, services: Mapping[str, type] | None = None) -> int:
-    """Serve ``config`` (its ``services`` when already loaded) until stopped
+def main(config: HostConfig) -> int:
+    """Serve ``config`` until stopped
     (:mod:`actant.infra.sandbox.entry` is the command line)."""
     log_to_stderr()
     scrub(config.scrub)
-    services = load_services(config) if services is None else services
+    services = {
+        name: load(path if isinstance(path, str) else path.path)
+        for name, path in config.services.items()
+    }
     token = os.environ.pop(TOKEN_ENV, None)
     placed = {n: s for n, s in config.services.items() if isinstance(s, ServiceConfig)}
-    host = Host(services, placed=placed, token=token, push=config.push)
+    host = Host(services, placed=placed, token=token)
     asyncio.run(serve(host, config))
     return 0

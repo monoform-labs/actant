@@ -47,7 +47,7 @@ def test_an_interval_or_limit_of_nothing_is_refused() -> None:
     for refused in (
         lambda: TemporalRuntimeConfig(attend_every_s=0),
         lambda: RateLimitConfig(tokens_per_minute=0, requests_per_minute=1),
-        lambda: SandboxSpec(sync_interval_s=0),
+        lambda: SandboxSpec(ready_timeout_s=0),
     ):
         with pytest.raises(ValueError):
             refused()

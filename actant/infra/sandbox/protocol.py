@@ -1,7 +1,7 @@
 """The typed messages between a worker, a sandbox's entrypoint and its service host.
 
 HTTP bodies (:class:`CallRequest`, :class:`CallResponse`) are JSON on the wire;
-the launch configuration (:class:`EntryConfig`) is one JSON document on the
+the launch configuration (:class:`HostConfig`) is one JSON document on the
 entrypoint's command line. Both sides parse into these models, so a malformed
 message fails validation at the boundary instead of deep inside a handler.
 """
@@ -12,7 +12,7 @@ import uuid
 from enum import StrEnum
 from typing import Any
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveFloat
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class Route(StrEnum):
@@ -20,7 +20,7 @@ class Route(StrEnum):
     CALL = "/v1/call"
     #: ``POST`` a :class:`CancelRequest`: the caller gave up on that call; stop it.
     CANCEL = "/v1/cancel"
-    #: Close every instance, push storage once more, answer, and exit.
+    #: Close every instance, answer, and exit.
     SHUTDOWN = "/v1/shutdown"
 
 
@@ -71,23 +71,6 @@ class Image(_Message):
     caption: str | None = None
 
 
-class StorageStatus(_Message):
-    """A pushing host's storage status, on every call response and on
-    ``ToolResult.metadata[MetadataKey.STORAGE]`` (as JSON: read it back with
-    ``StorageStatus.model_validate``)."""
-
-    #: Unix time the latest push started.
-    last_attempt_at: float | None = None
-    #: Unix time the latest successful push started.
-    last_success_at: float | None = None
-    #: Short reason the latest push failed; ``None`` once one succeeds.
-    last_error: str | None = None
-    #: Failed pushes since the last success.
-    consecutive_failures: int = 0
-    #: Calls completed that no successful push has covered.
-    pending: bool = False
-
-
 class CallResponse(_Message):
     text: str = ""
     images: list[Image] = Field(default_factory=list)
@@ -95,21 +78,9 @@ class CallResponse(_Message):
     #: The method's result ends the agent's run, as a terminal tool result does
     #: (``MetadataKey.TERMINAL``). Never set on an error.
     terminal: bool = False
-    #: Only from a host that pushes storage; absent on the wire otherwise.
-    storage: StorageStatus | None = None
 
     def to_json(self) -> bytes:
-        exclude = {"storage"} if self.storage is None else None
-        return self.model_dump_json(exclude=exclude).encode()
-
-
-class PushConfig(_Message):
-    """The host's storage push: run ``argv`` after calls and every ``interval_s`` while
-    calls are unpushed; kill it after ``timeout_s``."""
-
-    argv: list[str] = Field(min_length=1)
-    interval_s: PositiveFloat = 60.0
-    timeout_s: PositiveFloat = 300.0
+        return self.model_dump_json().encode()
 
 
 class ServiceConfig(_Message):
@@ -143,56 +114,3 @@ class HostConfig(_Message):
     ready_fd: int | None = None
     #: Names :func:`actant.infra.sandbox.host.script_env` removes.
     scrub: list[str] = Field(default_factory=list)
-    push: PushConfig | None = None
-
-
-class StampConfig(_Message):
-    """Alongside a pull, list ``prefix`` with ``argv`` (``s5cmd --json ls``) and give each
-    restored file under ``root`` its object's mtime, except under the ``skip`` prefixes
-    (read-only mounts)."""
-
-    argv: list[str] = Field(min_length=1)
-    prefix: str
-    root: str
-    skip: list[str] = Field(default_factory=list)
-
-
-class SeedConfig(_Message):
-    """A new run's files: when the run's prefix is empty, pull ``argv`` (the seed) onto the
-    disk while ``copy_argv`` copies the seed into the run's prefix, then write the marker.
-    Startup waits for all of it."""
-
-    argv: list[str] = Field(min_length=1)
-    copy_argv: list[str] = Field(min_length=1)
-    #: Writes the marker (from empty stdin) once the copy finished.
-    write_marker_argv: list[str] = Field(min_length=1)
-    #: Lists the marker: a run's prefix with files and no marker is incompletely seeded.
-    check_marker_argv: list[str] = Field(min_length=1)
-    stamp: StampConfig | None = None
-
-
-class PullConfig(_Message):
-    """One more pull onto the disk: ``argv``, with ``stamp`` alongside it."""
-
-    argv: list[str] = Field(min_length=1)
-    stamp: StampConfig | None = None
-
-
-class RestoreConfig(_Message):
-    #: Pulls the run's prefix onto the disk; each command failing or exceeding
-    #: ``timeout_s`` fails startup.
-    argv: list[str] = Field(min_length=1)
-    timeout_s: PositiveFloat = 1800.0
-    stamp: StampConfig | None = None
-    #: Used only when the run's prefix is empty.
-    seed: SeedConfig | None = None
-    #: Other inputs (read-only, never pushed), pulled alongside with the same retries;
-    #: an empty one is not a failure.
-    also: list[PullConfig] = []
-
-
-class EntryConfig(_Message):
-    """``python -m actant.infra.sandbox.entry '<EntryConfig JSON>'``: restore, then serve (or idle)."""
-
-    restore: RestoreConfig | None = None
-    host: HostConfig | None = None

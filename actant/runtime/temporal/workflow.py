@@ -268,7 +268,7 @@ class AgentThreadWorkflow:
                 await workflow.execute_activity_method(
                     ThreadActivities.apply_thread_cancellation,
                     finalized,
-                    start_to_close_timeout=timeout,  # closing a sandbox pushes its disk first
+                    start_to_close_timeout=timeout,  # a sandbox's files are kept before it closes
                     heartbeat_timeout=heartbeat,
                     retry_policy=_AFTER_RUN_RETRY,
                 )

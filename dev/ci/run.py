@@ -18,9 +18,7 @@ from sqlalchemy.engine import make_url
 # A missing capability may become available. A new skip needs explicit review.
 ALLOWED_SKIPS = {
     "tests/infra/test_s3_presign_live.py": "needs ACTANT_TEST_S3_ENDPOINT, ACTANT_TEST_S3_BUCKET and AWS credentials",
-    "tests/infra/test_sandbox_seed_s3.py": "needs s5cmd",
     "tests/test_sandbox_access.py::test_as_root_the_os_refuses_another_agents_files": "needs root, useradd and runuser (a sandbox)",
-    "tests/test_service.py::test_s5cmd_retries_a_failed_part_without_refetching_the_others": "needs the s5cmd binary",
 }
 
 

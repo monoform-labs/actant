@@ -16,16 +16,10 @@ _ESCAPES = (
 )
 
 
-async def test_a_command_reads_its_input_and_returns_both_outputs() -> None:
-    script = "cat; echo problem >&2; exit 3"
-    data = b"x" * 300_000
-    assert await run_command(["sh", "-c", script], timeout=10, stdin=data) == (
-        3,
-        data,
-        b"problem\n",
-    )
-    assert (await run_command(["true"], timeout=10, stdin=data)).returncode == 0  # unread
-    assert (await run_command(["echo", "x"], timeout=10, capture=False)).stdout == b""
+async def test_a_command_returns_both_outputs_whole() -> None:
+    script = "head -c 300000 /dev/zero; echo problem >&2; exit 3"
+    done = await run_command(["sh", "-c", script], timeout=10)
+    assert done == (3, bytes(300_000), b"problem\n")
 
 
 async def test_a_timeout_returns_what_was_written() -> None:

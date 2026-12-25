@@ -53,8 +53,6 @@ class MetadataKey(StrEnum):
     DELIVERABLES = "deliverables"
     #: The stored refs of ``deliverables``; written by the runtime, never by a tool.
     ARTIFACTS = "artifacts"
-    #: A service host's :class:`~actant.infra.sandbox.protocol.StorageStatus`, as JSON.
-    STORAGE = "storage"
 
 
 @dataclass

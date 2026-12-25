@@ -5,8 +5,8 @@ from __future__ import annotations
 import pytest
 
 from actant.runtime.stores import RuntimeStores
-from actant.infra.sandbox import SandboxSpec, Storage
-from actant.infra.sandbox.base import Location, Mount, Restore
+from actant.infra.sandbox import SandboxSpec
+from actant.infra.sandbox.base import Location, Mount
 from actant.infra.sandbox.protocol import ServiceConfig
 from actant.infra.sandbox.store import spec_from_json, spec_to_json
 
@@ -18,26 +18,20 @@ def test_a_spec_round_trips_through_json_without_its_image() -> None:
         env={"A": "1"},
         region=("us-east", "us-west"),
         secrets=("bucket",),
-        storage=Storage.DISK_SYNC,
         services={
             "room": "pkg.mod:Room",
             "author": ServiceConfig(path="pkg.mod:Author", processes=2, env={"N": "4"}),
         },
-        push_exclude=("renders",),
         gpu="L4",
-        restore=(
-            Restore(Location("b", "work/s1/"), "room", push=True),
-            Restore(Location("b", "captures/c1/"), "room/capture", push=False),
-        ),
         mounts=(Mount(Location("b", "frames/"), "frames"),),
     )
     data = spec_to_json(spec)
-    assert "image" not in data and data["storage"] == "disk_sync"
+    assert "image" not in data
     back = spec_from_json(data)
     assert back.image is None
     assert back == SandboxSpec(**{**spec.__dict__, "image": None})
-    # A field a newer actant wrote is dropped, not refused.
-    assert spec_from_json({**data, "later": 1}) == back
+    # A field another actant wrote is dropped, not refused.
+    assert spec_from_json({**data, "storage": "disk_sync"}) == back
 
 
 @pytest.mark.asyncio

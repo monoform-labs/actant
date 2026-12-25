@@ -56,7 +56,9 @@ def test_dropped_repeated_and_unexpected_skipped_tests_fail() -> None:
 
 def test_collection_level_skip_must_match_discovery() -> None:
     expected = report("one")
-    expected["skips"]["tests/infra/test_sandbox_seed_s3.py"] = "needs s5cmd"
+    expected["skips"]["tests/infra/test_s3_presign_live.py"] = (
+        "needs ACTANT_TEST_S3_ENDPOINT, ACTANT_TEST_S3_BUCKET and AWS credentials"
+    )
     with pytest.raises(ValueError, match="Module skips"):
         verify(expected, [report("one")])
     verify(expected, [expected])
