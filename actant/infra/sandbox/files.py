@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 import logging
 import os
 import stat
@@ -29,6 +30,8 @@ PART = 64 << 20
 CHUNK = 1 << 20
 #: Between two bytes of a transfer, not for the whole of one.
 STALLED_S = 60.0
+#: The file a folder's digests are left in for its snapshot; never listed.
+INDEX = ".digests.json"
 
 T = TypeVar("T")
 
@@ -85,7 +88,9 @@ class Files:
 
         def kept(path: Path) -> bool:
             name = path.relative_to(self._root).as_posix()
-            return not any(fnmatchcase(name, pattern) for pattern in exclude)
+            return path.name != INDEX and not any(
+                fnmatchcase(name, pattern) for pattern in exclude
+            )
 
         for path in dict.fromkeys(found for start in starts for found in _walk(start, kept)):
             name = path.relative_to(self._root).as_posix()
@@ -110,8 +115,31 @@ class Files:
         async with _transfers() as transfers:
             await _all(self._fetch(transfers, file) for file in files)
 
+    def remember(self, folder: str) -> None:
+        """Leave the digests known of the folder's files in it (``INDEX``), for a snapshot of
+        it to carry. Nothing may be writing there until that is taken."""
+        root = self._inside(folder)
+        known: dict[str, tuple[int, int, str]] = {}
+        for path, (written, digest) in self._digests.items():
+            if path.is_relative_to(root) and os.path.lexists(path):
+                found = path.lstat()
+                if _written(found) == written:
+                    known[path.relative_to(root).as_posix()] = (*_kept(found), digest)
+        (root / INDEX).write_text(json.dumps(known))
+
+    def recall(self, folder: str) -> None:
+        """Take the digests a restored folder carries, before anything is written there:
+        reading it whole only to learn what is in it would undo what a snapshot saves."""
+        root = self._inside(folder)
+        for name, (size, modified, digest) in json.loads((root / INDEX).read_text()).items():
+            path = self._inside(f"{folder}/{name}")
+            if os.path.lexists(path):
+                found = path.lstat()
+                if _kept(found) == (size, modified):
+                    self._digests[path] = _written(found), digest
+
     def _digest(self, path: Path, found: os.stat_result) -> str:
-        written = (found.st_size, found.st_mtime_ns, found.st_ctime_ns)
+        written = _written(found)
         known = self._digests.get(path)
         if known is None or known[0] != written:
             with path.open("rb") as file:
@@ -187,6 +215,15 @@ class _Transfers:
                 out.seek(start)
                 async for chunk in reply.aiter_raw(CHUNK):
                     await asyncio.to_thread(out.write, chunk)
+
+
+def _written(found: os.stat_result) -> tuple[int, int, int]:
+    return found.st_size, found.st_mtime_ns, found.st_ctime_ns
+
+
+def _kept(found: os.stat_result) -> tuple[int, int]:
+    """What a snapshot keeps of that: Modal's times are whole seconds."""
+    return found.st_size, int(found.st_mtime)
 
 
 @contextlib.asynccontextmanager

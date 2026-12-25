@@ -6,6 +6,7 @@ affect users.
 
 ## Unreleased
 
+- `Sandbox.snapshot(path)` keeps a folder with the backend and `Sandbox.restore(path, id)` puts it in another sandbox as its own copy, on Modal without moving its files. The `Files` service's `remember` and `recall` carry the files' digests along, so a restored folder is not read again to be listed.
 - Readying an agent's `SandboxAccess` stays off the workspace's mounts, where it walked every file of a mounted bucket and timed out on a large one.
 - Breaking: `subagent_tools([Subagent(...)])` is all an app writes to delegate. The runtime starts, checks, messages and stops the subagents of a thread and tells it when one finishes, where each app implemented that itself. A subagent can share its parent's sandbox. `TaskTool(spawner=...)`, its synchronous `invoker` mode, `InMemorySubagentRegistry`, `SubagentInvoker`, `SubagentSpawner`, `SubagentSupervisor`, `supervision_tools` and the `context` argument of `task` are gone.
 - Streamed text, thinking and tool arguments are sent as one event per `AgentDefinition.stream_interval_s` (16 ms; 0 sends each fragment as it comes), where each fragment was its own.

@@ -424,6 +424,12 @@ links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host 
 | `listing(exclude, paths)` | The path, size and SHA-256 of every file, or of those at `paths`, less what the `exclude` patterns match; a file is read again only once written |
 | `upload(files)` | Sends files to their links, large ones in parts, and returns the ETags |
 | `download(files)` | Puts files in place, each checked against its digest first |
+| `remember(folder)`, `recall(folder)` | Leaves a folder's digests in it before a snapshot, and takes them after a restore, so nothing is read again |
+
+`Sandbox.snapshot(path)` keeps a folder with the backend and returns an id; `Sandbox.restore(path,
+id)` puts it in any sandbox as that one's own copy. On Modal it is mounted, so a large folder opens
+at once. Modal drops a snapshot after 30 days and `restore` then raises `KeyError`: keep the files
+in storage too.
 
 A `SandboxKeeper` given to `SandboxRegistry(keepers={backend: ...})` puts the files back when a
 sandbox opens and keeps them before it closes. `SandboxRegistry.live` is one that is running, for
