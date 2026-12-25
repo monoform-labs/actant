@@ -7,8 +7,7 @@ workspace. A write anywhere else fails with ``Permission denied`` in the command
 stderr, the same as any other failed write, so the model sees it and adapts.
 
 Enforcing needs root and ``runuser`` where the command runs (a container backend runs
-as root). The workspace must be a real disk that keeps owners and modes: ``disk_sync``
-storage or ``local``, not a ``mount`` bucket.
+as root). The workspace must be a disk that keeps owners and modes.
 
 This module only builds argv; the backends run it (:meth:`Sandbox.exec`). The ``local``
 backend, which isolates nothing, runs the command unenforced (with a warning) where it is
@@ -44,12 +43,14 @@ _USER = re.compile(r"[a-z_][a-z0-9_-]{0,31}")
 #: step), "new" for a user this sandbox handle has not readied ("" otherwise), then the
 #: absolute writable paths. Restricting makes the workspace root's and read-only to others,
 #: once per workspace: ``mkdir`` of the marker is atomic, so of two handles one restricts.
+#: It stays off the mounts (``-xdev``): a bucket's may hold more files than can be walked.
 #: Then the agent's paths that exist are chowned (printed, one per line, so the caller
 #: knows which it owns now); one that does not exist yet is skipped.
 _SETUP = """set -e
 user=$1 scratch=$2 root=$3 marker=$4 new=$5; shift 5
 if [ -n "$marker" ] && mkdir "$marker" 2>/dev/null; then
-  { chown -R 0:0 "$root" && chmod -R go-w,a+rX "$root"; } || { rmdir "$marker"; exit 1; }
+  { find "$root" -xdev -exec chown -h 0:0 {} + &&
+    find "$root" -xdev ! -type l -exec chmod go-w,a+rX {} +; } || { rmdir "$marker"; exit 1; }
 fi
 if [ -n "$new" ]; then
   id -u "$user" >/dev/null 2>&1 || useradd -M -s /bin/bash "$user"

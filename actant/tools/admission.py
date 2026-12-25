@@ -8,7 +8,6 @@ from typing import Protocol
 
 from actant.core import JSONObject
 from actant.llm.messages import Message
-from actant.tools.base import ToolInvocation, ToolResult
 
 
 class ToolDecisionKind(StrEnum):
@@ -64,6 +63,11 @@ class ToolResolution:
             "answer": self.answer,
             "payload": self.payload,
         }
+
+    def output(self) -> JSONObject:
+        """The result of a tool with nothing of its own to do. ``payload`` cannot speak for
+        the person: ``approved`` and ``answer`` stand."""
+        return {**self.payload, "approved": self.approved, "answer": self.answer}
 
 
 @dataclass(frozen=True)
@@ -129,20 +133,3 @@ class TurnContextView(Protocol):
 
     @property
     def turn_index(self) -> int: ...
-
-
-class ToolCanExecute(Protocol):
-    async def can_execute(
-        self,
-        call: ToolCallView,
-        invocation: ToolInvocation,
-        context: TurnContextView,
-    ) -> ToolDecision: ...
-
-
-class ToolResolve(Protocol):
-    async def on_resolve(
-        self,
-        call: ToolCallView,
-        resolution: ToolResolution,
-    ) -> ToolResult: ...

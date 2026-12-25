@@ -3,7 +3,18 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
+
+
+def test_sandbox_import_leaves_temporal_worker_unloaded() -> None:
+    code = (
+        "import sys\n"
+        "from actant.infra.sandbox import SandboxAccess\n"
+        "assert 'temporalio.worker' not in sys.modules"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, cwd=Path(__file__).parents[1])
 
 
 def test_actant_module_imports_are_acyclic() -> None:

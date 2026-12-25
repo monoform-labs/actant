@@ -15,7 +15,7 @@ from __future__ import annotations
 import pytest
 
 from actant.llm.messages import Message
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.stores.postgres import ActantMessageModel
 from actant.runtime.stores.postgres.conversion import message_from_header
 
@@ -59,8 +59,7 @@ def test_a_message_without_usage_stays_clean_on_the_wire() -> None:
 
 
 @pytest.mark.asyncio
-async def test_usage_survives_the_message_log() -> None:
-    stores = InMemoryRuntimeStores()
+async def test_usage_survives_the_message_log(stores: RuntimeStores) -> None:
     await stores.messages.append_assistant(
         _AGENT,
         _THREAD,

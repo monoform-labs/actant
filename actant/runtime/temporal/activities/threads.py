@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from temporalio import activity
 
-from actant.runtime.cancellation import record_cancelled
+from actant.infra.temporal import heartbeating
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.types import ActivityName, ApplyThreadCancellationInput
+from actant.runtime.temporal.types import ActivityName, FinalizeRunInput
+from actant.runtime.types.threads import ThreadStatus
 
 
 class ThreadActivities:
@@ -16,15 +17,23 @@ class ThreadActivities:
         self.context = context
 
     @activity.defn(name=ActivityName.APPLY_THREAD_CANCELLATION)
-    async def apply_thread_cancellation(self, payload: ApplyThreadCancellationInput) -> None:
-        """Idempotently repair projections and transcripts after cancellation."""
-        await record_cancelled(self.context.stores, payload.agent_id, payload.thread_id)
-        if self.context.cancel_children is not None:
-            await self.context.cancel_children(payload.thread_id)
-        if self.context.sandboxes is not None:
-            # Only the thread's own sandbox: one it names belongs to whoever opened it.
-            thread = await self.context.stores.threads.get_or_create(
-                payload.agent_id, payload.thread_id
+    async def apply_thread_cancellation(self, payload: FinalizeRunInput) -> None:
+        """After a cancelled run: stop the children it started and close the thread's sandbox.
+        Done late, it leaves alone what a newer run has started or works in, and a sandbox
+        a subagent of an earlier run still works in."""
+        async with heartbeating():
+            if self.context.runtime is not None:
+                await self.context.runtime.cancel_children(payload.thread_id, payload.run_id)
+            if self.context.sandboxes is None:
+                return
+            stores = self.context.stores
+            thread = await stores.threads.get(payload.agent_id, payload.thread_id)
+            newest = (await stores.runs.list_for_thread(payload.agent_id, payload.thread_id))[0]
+            children = await stores.threads.list_children(payload.thread_id)
+            shared = any(
+                child.sandbox_id == payload.thread_id and child.status is ThreadStatus.ACTIVE
+                for child in children
             )
-            if thread.sandbox_id is None:
+            # A sandbox the thread names belongs to whoever opened it.
+            if thread.sandbox_id is None and newest.id == payload.run_id and not shared:
                 await self.context.sandboxes.close(payload.thread_id)

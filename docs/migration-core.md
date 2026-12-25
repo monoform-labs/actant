@@ -56,8 +56,7 @@ resolution. Resolution must work from persisted context rather than a process-lo
 previously started threads. Returning a different agent ID is an error.
 
 `AgentDefinition.max_turns_per_thread` determines a new run's budget at execution time.
-`TemporalRuntimeConfig.max_turns_per_run`, when supplied, is an additional ceiling;
-its default is `None`. A gateway needs no definitions. Existing thread command methods,
+A gateway needs no definitions. Existing thread command methods,
 `ThreadHandle`, DB models, and public DB exports remain available.
 
 Injected dependencies are caller-owned. Runtime worker shutdown does not close shared

@@ -9,15 +9,23 @@ from __future__ import annotations
 
 import asyncio
 import json
+from actant.tools.calls import ToolCallStatus
 from collections.abc import AsyncIterator
 from typing import Any
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sse_starlette.sse import EventSourceResponse
 
-from actant.runtime.exceptions import ToolCallNotFoundError, ToolCallNotWaitingError
+from temporalio.service import RPCError
 
+from actant.runtime.exceptions import (
+    MessageConflict,
+    ToolCallNotFoundError,
+    ToolCallNotWaitingError,
+)
+
+from actant.runtime.subagents import REPORT_TAG
 from app.agents import AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID
 from app.coordinator import DemoCoordinator
 
@@ -27,6 +35,7 @@ router = APIRouter(prefix="/api")
 
 class SendMessageBody(BaseModel):
     content: str
+    request_id: str | None = Field(default=None, min_length=1, max_length=128)
 
 
 class ResolveToolBody(BaseModel):
@@ -74,7 +83,7 @@ async def list_threads(request: Request) -> list[dict[str, Any]]:
             {
                 "id": t.id,
                 "agent_id": t.agent_id,
-                "status": t.status.value if hasattr(t.status, "value") else str(t.status),
+                "status": t.status,
                 "turn_count": t.turn_count,
                 "message_count": len(messages),
                 "preview": preview,
@@ -92,7 +101,9 @@ async def get_messages(thread_id: str, request: Request) -> list[dict[str, Any]]
     for agent_id in (AGENT_ID, RESEARCHER_AGENT_ID, SUMMARIZER_AGENT_ID):
         messages = await coord.stores.messages.list_for_thread(agent_id, thread_id)
         if messages:
-            return [m.to_dict() for m in messages]
+            # The completion is an internal inbox item. Show the child's
+            # transcript and the parent's reply, never an invented user turn.
+            return [m.to_dict() for m in messages if not (m.tag or "").startswith(REPORT_TAG)]
     return []
 
 
@@ -114,7 +125,7 @@ async def get_waiting_tool_calls(thread_id: str, request: Request) -> list[dict[
             "wait_request": r.wait_request,
         }
         for r in records
-        if r.status.value == "waiting"
+        if r.status is ToolCallStatus.WAITING
     ]
 
 
@@ -144,7 +155,20 @@ async def list_sub_threads(thread_id: str, request: Request) -> list[dict[str, A
 @router.post("/threads/{thread_id}/messages", status_code=202)
 async def send_message(thread_id: str, body: SendMessageBody, request: Request) -> dict[str, str]:
     coord = get_coordinator(request)
-    run_id = await coord.runtime.send_message(AGENT_ID, thread_id, body.content)
+    key = f"demo/{body.request_id}" if body.request_id else None
+    try:
+        run_id = await coord.runtime.send_message(AGENT_ID, thread_id, body.content, key=key)
+    except RPCError:
+        # The input is committed. The worker recovers the wake without a second user turn.
+        return {
+            "run_id": coord.runtime.workflow_id(AGENT_ID, thread_id),
+            "thread_id": thread_id,
+            "delivery": "pending",
+        }
+    except MessageConflict as conflict:
+        raise HTTPException(
+            status_code=409, detail="Request ID already used for another message"
+        ) from conflict
     return {"run_id": run_id, "thread_id": thread_id}
 
 

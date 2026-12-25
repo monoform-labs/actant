@@ -8,13 +8,16 @@ services are served by a host subprocess on 127.0.0.1 with a random token.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import logging
 import os
 import secrets
+import shutil
 import signal
+import socket
 import sys
 import tempfile
+import uuid
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
@@ -27,10 +30,13 @@ from actant.infra.sandbox.access import (
     run_argv,
 )
 from actant.infra.sandbox.base import Endpoint, Entry, ExecResult, Sandbox, SandboxSpec
-from actant.infra.sandbox.protocol import EntryConfig, Header, HostConfig
+from actant.infra.sandbox.command import run_command, signal_group
+from actant.infra.sandbox.protocol import Header, HostConfig
 
 #: How long a host may take to import its services and bind.
 HOST_START_TIMEOUT_S = 60
+#: Where folders' snapshots are kept, beside the sandboxes.
+SNAPSHOTS = ".snapshots"
 #: :mod:`actant.infra.sandbox.entry`, named not imported: running a module this package imports
 #: with ``-m`` would load it twice.
 ENTRY_MODULE = "actant.infra.sandbox.entry"
@@ -55,13 +61,11 @@ class LocalSandbox:
         env: Mapping[str, str] | None = None,
         scrub_env: Sequence[str] = (),
         *,
-        endpoint: Endpoint | None = None,
-        host_process: asyncio.subprocess.Process | None = None,
+        service_host: ServiceHost | None = None,
     ) -> None:
         self.root = root.resolve()
         self.id = str(self.root)
-        self._endpoint = endpoint
-        self.host_process = host_process
+        self._host = service_host
         self._env = dict(env or {})
         self._scrub = tuple(scrub_env)
         self._access = AccessSetup(str(self.root), self._as_root)
@@ -134,110 +138,112 @@ class LocalSandbox:
     async def _run(
         self, argv: Sequence[str], *, cwd: Path, timeout: float, env: Mapping[str, str]
     ) -> ExecResult:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=cwd,
-            env=env,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,
-        )
-        try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
-        except (TimeoutError, asyncio.CancelledError):
-            try:
-                os.killpg(process.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            stdout, stderr = await process.communicate()
-            return ExecResult(
-                124,
-                stdout.decode(errors="replace"),
-                stderr.decode(errors="replace") + "\nTimed out.\n",
-                timed_out=True,
-            )
-        return ExecResult(
-            process.returncode or 0,
-            stdout.decode(errors="replace"),
-            stderr.decode(errors="replace"),
-        )
-
-    async def sync(self, paths: Sequence[str] | None = None) -> ExecResult:
-        """The directory is already durable; nothing to push. ``paths`` are checked."""
-        for path in paths or ():
-            self._path(path)
-        return ExecResult(0, "", "")
+        done = await run_command(argv, timeout=timeout, cwd=cwd, env=env)
+        stdout, stderr = done.stdout.decode(errors="replace"), done.stderr.decode(errors="replace")
+        if done.returncode is None:
+            return ExecResult(124, stdout, stderr + "\nTimed out.\n", timed_out=True)
+        return ExecResult(done.returncode, stdout, stderr)
 
     async def endpoint(self, *, refresh: bool = False) -> Endpoint | None:
         """The host's fixed loopback URL and token; nothing to refresh."""
         del refresh
-        return self._endpoint
+        return self._host.endpoint if self._host is not None else None
+
+    async def snapshot(self, path: str) -> str:
+        """A copy beside the sandboxes' directories."""
+        kept = self.root.parent / SNAPSHOTS / uuid.uuid4().hex
+        await asyncio.to_thread(shutil.copytree, self._path(path), kept, symlinks=True)
+        return kept.name
+
+    async def restore(self, path: str, snapshot: str) -> None:
+        kept, target = self.root.parent / SNAPSHOTS / snapshot, self._path(path)
+        if not kept.is_dir():
+            raise KeyError(snapshot)
+
+        def put() -> None:
+            shutil.rmtree(target, ignore_errors=True)
+            shutil.copytree(kept, target, symlinks=True)
+
+        await asyncio.to_thread(put)
 
     async def close(self) -> None:
-        """Stop the service host and every process it started, if any. The directory is the
-        durable root."""
-        process = self.host_process
-        if process is None:
-            return
-        # the whole group: a child left holding the host's stdout keeps `wait` from returning
-        _signal_group(process, signal.SIGTERM)
-        try:
-            await asyncio.wait_for(process.wait(), 10)
-        except TimeoutError:
-            _signal_group(process, signal.SIGKILL)
-            await process.wait()
+        """Stop the service host, if any. The directory is the durable root."""
+        if self._host is not None:
+            await self._host.stop()
 
 
-def _signal_group(process: asyncio.subprocess.Process, signum: int) -> None:
-    with contextlib.suppress(ProcessLookupError):
-        os.killpg(process.pid, signum)
+class ServiceHost:
+    """The process on 127.0.0.1 that serves a spec's services from its sandbox's directory."""
 
-
-async def start_host(spec: SandboxSpec, root: Path) -> tuple[Endpoint, asyncio.subprocess.Process]:
-    """Launch the host for ``spec.services`` in ``root`` on a free port; return once it listens."""
-    assert spec.services
-    token = secrets.token_urlsafe(32)
-    config = EntryConfig(
-        host=HostConfig(
-            services=dict(spec.services),
-            port=0,
-            bind="127.0.0.1",
-            scrub=list(spec.scrub_env),
+    def __init__(self, process: asyncio.subprocess.Process, port: int, token: str) -> None:
+        self._process = process
+        self.endpoint = Endpoint(
+            f"http://127.0.0.1:{port}", {Header.AUTHORIZATION: f"Bearer {token}"}
         )
-    )
-    argv = [sys.executable, "-m", ENTRY_MODULE, config.model_dump_json()]
-    process = await asyncio.create_subprocess_exec(
-        *argv,
-        cwd=root,
-        env={**_environment(spec.env), host.TOKEN_ENV: token},
-        stdout=asyncio.subprocess.PIPE,
-        start_new_session=True,
-    )
-    assert process.stdout is not None
+
+    @classmethod
+    async def start(cls, spec: SandboxSpec, root: Path) -> ServiceHost:
+        """Launch the host on a free port, and return once it listens."""
+        token = secrets.token_urlsafe(32)
+        services = dict(spec.services or {})
+        config = HostConfig(services=services, bind="127.0.0.1", scrub=list(spec.scrub_env))
+        env = {**_environment(spec.env), host.TOKEN_ENV: token}
+        process, port = await launch_host(config, cwd=root, env=env)
+        return cls(process, port, token)
+
+    @property
+    def running(self) -> bool:
+        return self._process.returncode is None
+
+    async def stop(self) -> None:
+        await _stop(self._process)
+
+
+async def launch_host(
+    config: HostConfig, *, cwd: Path, env: Mapping[str, str], stderr: int | None = None
+) -> tuple[asyncio.subprocess.Process, int]:
+    """Start the entrypoint with ``config`` on a free port; the process and its port, once it
+    accepts connections."""
+    ours, theirs = socket.socketpair()
+    with theirs:
+        served = config.model_copy(update={"port": 0, "ready_fd": theirs.fileno()})
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            ENTRY_MODULE,
+            served.model_dump_json(),
+            cwd=cwd,
+            env=env,
+            stdin=asyncio.subprocess.DEVNULL,
+            stderr=stderr,
+            pass_fds=(theirs.fileno(),),
+            start_new_session=True,
+        )
+    port = b""
+    reader, writer = await asyncio.open_connection(sock=ours)
     try:
-        line = await asyncio.wait_for(process.stdout.readline(), HOST_START_TIMEOUT_S)
+        # Its end closes with it: a host that dies while starting is an empty read.
+        port = await asyncio.wait_for(reader.read(), HOST_START_TIMEOUT_S)
     except TimeoutError:
-        line = b""
-    prefix, _, port = line.decode().strip().partition(" ")
-    if prefix != host.READY_PREFIX:
-        _signal_group(process, signal.SIGKILL)
-        await process.wait()
+        pass
+    finally:
+        writer.close()
+        if not port:
+            await _stop(process)
+    if not port:
         raise RuntimeError(
-            f"service host for {dict(spec.services)} did not start (exit {process.returncode})"
+            f"service host for {config.services} did not start (exit {process.returncode})"
         )
-    # Keep reading: a service method that prints would otherwise fill the pipe and stall the host.
-    _drains.add(task := asyncio.create_task(_forward(process.stdout)))
-    task.add_done_callback(_drains.discard)
-    endpoint = Endpoint(f"http://127.0.0.1:{port}", {Header.AUTHORIZATION: f"Bearer {token}"})
-    return endpoint, process
+    return process, int(port)
 
 
-_drains: set[asyncio.Task[None]] = set()
-
-
-async def _forward(stream: asyncio.StreamReader) -> None:
-    while line := await stream.readline():
-        sys.stdout.write(line.decode(errors="replace"))
+async def _stop(process: asyncio.subprocess.Process) -> None:
+    signal_group(process, signal.SIGTERM)
+    try:
+        await asyncio.wait_for(process.wait(), 10)
+    except TimeoutError:
+        signal_group(process, signal.SIGKILL)
+        await process.wait()
 
 
 class LocalSandboxProvider:
@@ -249,7 +255,8 @@ class LocalSandboxProvider:
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = root
-        self._live: dict[Path, LocalSandbox] = {}
+        self._hosts: dict[Path, ServiceHost] = {}
+        self._starting: defaultdict[Path, asyncio.Lock] = defaultdict(asyncio.Lock)
 
     async def open(self, spec: SandboxSpec, *, sandbox_id: str) -> Sandbox:
         base = Path(spec.mount) if spec.mount else (self.root or Path(tempfile.mkdtemp("-actant")))
@@ -265,14 +272,10 @@ class LocalSandboxProvider:
 
     async def _sandbox(self, spec: SandboxSpec, root: Path) -> LocalSandbox:
         root = root.resolve()
-        live = self._live.get(root)
-        if live and live.host_process and live.host_process.returncode is None:
-            return live
         if not spec.services:
             return LocalSandbox(root, spec.env, spec.scrub_env)
-        endpoint, process = await start_host(spec, root)
-        sandbox = LocalSandbox(
-            root, spec.env, spec.scrub_env, endpoint=endpoint, host_process=process
-        )
-        self._live[root] = sandbox
-        return sandbox
+        async with self._starting[root]:  # one host per directory, however many ask at once
+            running = self._hosts.get(root)
+            if running is None or not running.running:
+                running = self._hosts[root] = await ServiceHost.start(spec, root)
+        return LocalSandbox(root, spec.env, spec.scrub_env, service_host=running)

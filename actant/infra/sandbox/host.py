@@ -8,7 +8,7 @@ image bytes cross the boundary.
 ::
 
     python -m actant.infra.sandbox.entry \
-        '{"host": {"services": {"tools": "pkg.mod:Tools", "stages": "pkg.mod:Stages"}}}'
+        '{"services": {"tools": "pkg.mod:Tools", "stages": "pkg.mod:Stages"}}'
 
 (:mod:`actant.infra.sandbox.entry` is the command line; this module is imported, never
 run as ``__main__``, so :func:`script_env` sees the configuration ``main`` set.)
@@ -21,7 +21,7 @@ Protocol (JSON bodies, typed in :mod:`actant.infra.sandbox.protocol`)::
 
     POST /v1/call CallRequest -> CallResponse
     POST /v1/cancel CancelRequest -> stop that call (its method sees CancelledError)
-    POST /v1/shutdown         -> close instances, push, exit
+    POST /v1/shutdown         -> close instances, exit
 
 Connections are kept alive (HTTP/1.1); :func:`post` is the pooled client.
 
@@ -39,12 +39,6 @@ a request under a cancelled id answers cancelled without running; a different re
 under a known id is refused with 409. When ``ACTANT_HOST_TOKEN`` is set at launch, every call
 needs ``Authorization: Bearer <token>`` (checked before the body is read); the
 variable is removed from the process environment once read.
-
-Storage pushes (``HostConfig.push``) never fail or stall a call. A push runs after
-calls and every ``interval_s`` while calls have completed since the last successful
-one; never two at once. Each is killed (its process group) after ``timeout_s``. A
-host that pushes adds a :class:`~actant.infra.sandbox.protocol.StorageStatus` to every
-call response (``CallResponse.storage``).
 
 Returned images go back as bytes (``InlineSource``); the worker stores them in its own
 storage. The host never writes them to a bucket.
@@ -65,7 +59,7 @@ import mimetypes
 import os
 import select
 import signal
-import sys
+import socket
 import threading
 import time
 import traceback
@@ -89,16 +83,12 @@ from actant.infra.sandbox.protocol import (
     HostConfig,
     Image,
     InlineSource,
-    PushConfig,
     Route,
     ServiceConfig,
-    StorageStatus,
 )
 from actant.infra.sandbox.processes import Workers
 
 TOKEN_ENV = "ACTANT_HOST_TOKEN"
-#: The line the host prints to stdout once it accepts connections: ``<prefix> <port>``.
-READY_PREFIX = "actant-host-listening"
 #: A pooled client connection idle longer than this is not reused: a proxy may have
 #: dropped it, and a request lost on a half-closed connection cannot be told apart
 #: from one that ran.
@@ -217,6 +207,9 @@ def encode_output(output: object) -> CallResponse:
     by the LLM. Such an object with a true ``.terminal`` ends the agent's run
     (``CallResponse.terminal``). Other values are JSON-encoded.
     """
+    if isinstance(output, CallResponse):  # another host's answer, passed on
+        terminal = output.terminal and output.error is None
+        return output.model_copy(update={"terminal": terminal})
     if isinstance(output, str):
         return CallResponse(text=output)
     if hasattr(output, "text") and hasattr(output, "images"):
@@ -241,6 +234,8 @@ def encode_output(output: object) -> CallResponse:
             images.append(Image(name=name, media_type=media_type, source=source, caption=caption))
         terminal = bool(getattr(output, "terminal", False))
         return CallResponse(text=text, images=images, terminal=terminal)
+    if isinstance(output, BaseModel):
+        return CallResponse(text=output.model_dump_json())
     try:
         return CallResponse(text=json.dumps(output, default=str))
     except (TypeError, ValueError):
@@ -266,13 +261,18 @@ def current_service() -> str | None:
     return _CALL_SERVICE.get()
 
 
-async def call_method(instance: object, method: str, args: Mapping[str, object]) -> CallResponse:
+async def call_method(
+    instance: object, method: str, args: Mapping[str, object], *, finish_threads: bool = False
+) -> CallResponse:
     """Validate the arguments, run one service method, and encode its result or its exception.
 
     A plain ``def`` runs in a worker thread, so it never stalls other calls. An
     ``async def`` runs on the event loop: CPU-heavy or blocking work inside one
     stalls every concurrent call until it awaits, so such a method should be a
     plain ``def`` or hand the work to ``asyncio.to_thread`` itself.
+
+    A thread cannot be interrupted: with ``finish_threads`` a cancelled call ends when its
+    method does, so what owns the instance knows when nothing uses it any more.
     """
     try:
         params = parameters_model(type(instance), method).model_validate(args)
@@ -281,10 +281,20 @@ async def call_method(instance: object, method: str, args: Mapping[str, object])
         if inspect.iscoroutinefunction(function):
             output = await function(**kwargs)
         else:
-            output = await asyncio.to_thread(function, **kwargs)
-        return encode_output(output)
+            running = asyncio.ensure_future(asyncio.to_thread(function, **kwargs))
+            output = await (_to_its_end(running) if finish_threads else running)
+        return encode_output(await _maybe_await(output))
     except Exception as error:  # noqa: BLE001 -- a method failure is a result, not a crash
         return failure(error)
+
+
+async def _to_its_end(running: asyncio.Future[object]) -> object:
+    """``running``'s result. A cancelled caller waits for it to end, then is cancelled."""
+    try:
+        return await asyncio.shield(running)
+    except asyncio.CancelledError:
+        await asyncio.wait([running])
+        raise
 
 
 async def _maybe_await(value: object) -> object:
@@ -294,37 +304,6 @@ async def _maybe_await(value: object) -> object:
 async def open_instance(cls: type, init: Mapping[str, object]) -> object:
     opener = getattr(cls, "open", None)
     return await _maybe_await(opener(**init)) if opener is not None else cls(**init)
-
-
-async def run_bounded(
-    argv: list[str], timeout: float, *, stdin: bytes | None = None, capture: bool = False
-) -> tuple[str | None, bytes]:
-    """Run ``argv`` (its process group killed after ``timeout``); its short failure reason
-    (``None`` when it exited 0) and, with ``capture``, its stdout."""
-    try:
-        process = await asyncio.create_subprocess_exec(
-            *argv,
-            stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
-            # A push lists every file it uploads: not worth holding.
-            stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
-            start_new_session=True,  # a timeout kills s5cmd and anything it started
-        )
-    except OSError as error:
-        return f"could not start: {error}"[:500], b""
-    try:
-        stdout, stderr = await asyncio.wait_for(process.communicate(stdin), timeout)
-    except (TimeoutError, asyncio.CancelledError) as stopped:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(process.pid, signal.SIGKILL)
-        await process.wait()
-        if isinstance(stopped, asyncio.CancelledError):
-            raise
-        return f"timed out after {timeout:g}s", b""
-    if process.returncode:
-        tail = stderr.decode(errors="replace").strip()[-500:]
-        return f"exited {process.returncode}: {tail}", stdout or b""
-    return None, stdout or b""
 
 
 _idle: dict[tuple[str, str], list[tuple[HTTPConnection, float]]] = {}
@@ -343,65 +322,65 @@ def _prune() -> None:
             del _idle[slot]
 
 
+def _take_idle(slot: tuple[str, str]) -> HTTPConnection | None:
+    """A pooled connection to use again. One that is readable was closed by the server, or
+    was sent something unasked: it is dropped."""
+    with _idle_lock:
+        _prune()
+        pool = _idle.get(slot, [])
+        while pool:
+            connection, _ = pool.pop()
+            if connection.sock is not None and not select.select([connection.sock], [], [], 0)[0]:
+                return connection
+            connection.close()
+    return None
+
+
+def _keep_idle(slot: tuple[str, str], connection: HTTPConnection) -> None:
+    with _idle_lock:
+        pool = _idle.setdefault(slot, [])
+        if len(pool) < MAX_IDLE_PER_HOST:
+            pool.append((connection, time.monotonic()))
+            return
+    connection.close()
+
+
 def post(endpoint: Endpoint, path: str, body: bytes, timeout: float) -> tuple[int, bytes]:
     """``POST`` to a host over a pooled keep-alive connection. Blocking: run it in a thread.
 
-    Never sends a call twice. An idle connection that is readable (the server closed
-    it, or sent something unasked) is discarded before use. If writing the request
-    fails on a reused connection, the server never received a complete request, so
-    it is sent again on another connection. Any failure once the request is written
-    raises ``OSError``: the call may have run, and repeating it could run it twice.
+    Never sends a call twice. A reused connection that fails while the request is written
+    left the server with part of one, which it does not run, so the request goes once more
+    on a new connection. Any later failure raises ``OSError``: the call may have run.
     """
     url = urlsplit(endpoint.url)
     slot = (url.scheme, url.netloc)
     headers = {Header.CONTENT_TYPE: "application/json", **endpoint.headers}
     target = url.path.rstrip("/") + path
-    while True:
-        connection = None
-        with _idle_lock:
-            _prune()
-            pool = _idle.get(slot, [])
-            while pool and connection is None:
-                candidate, _ = pool.pop()
-                sock = candidate.sock
-                if sock is not None and not select.select([sock], [], [], 0)[0]:
-                    connection = candidate
-                else:
-                    candidate.close()
-        reused = connection is not None
-        if connection is None:
-            factory = HTTPSConnection if url.scheme == "https" else HTTPConnection
-            connection = factory(url.netloc, timeout=timeout)
-        else:
-            assert connection.sock is not None
-            connection.sock.settimeout(timeout)
+    connection = _take_idle(slot)
+    if connection is not None:
+        assert connection.sock is not None
+        connection.sock.settimeout(timeout)
         try:
             connection.request("POST", target, body, headers)
         except OSError:
             connection.close()
-            if reused:  # the body is incomplete on the server's side: nothing ran
-                continue
-            raise
-        except BaseException:
+            connection = None
+    try:
+        if connection is None:
+            factory = HTTPSConnection if url.scheme == "https" else HTTPConnection
+            connection = factory(url.netloc, timeout=timeout)
+            connection.request("POST", target, body, headers)
+        reply = connection.getresponse()
+        data = reply.read()
+    except BaseException:
+        if connection is not None:
             connection.close()
-            raise
-        try:
-            reply = connection.getresponse()
-            data = reply.read()
-        except BaseException:
-            connection.close()
-            raise
-        if reply.will_close:
-            connection.close()
-        else:
-            with _idle_lock:
-                pool = _idle.setdefault(slot, [])
-                if len(pool) < MAX_IDLE_PER_HOST:
-                    pool.append((connection, time.monotonic()))
-                    connection = None
-            if connection is not None:
-                connection.close()
-        return reply.status, data
+        raise
+    if reply.will_close:
+        connection.close()
+    else:
+        _keep_idle(slot, connection)
+    return reply.status, data
 
 
 @dataclass
@@ -417,6 +396,11 @@ class _Call:
     def finish(self, _: object) -> None:
         self.finished = time.monotonic()
 
+    def stop(self) -> None:
+        """Cancel the task once: a second cancel would cut short the method's cleanup."""
+        if isinstance(self.task, asyncio.Task) and not self.task.cancelling():
+            self.task.cancel()
+
 
 class Host:
     def __init__(
@@ -425,7 +409,6 @@ class Host:
         *,
         placed: Mapping[str, ServiceConfig] | None = None,
         token: str | None = None,
-        push: PushConfig | None = None,
     ) -> None:
         self.services = dict(services)
         self.methods = {name: frozenset(service_methods(cls)) for name, cls in services.items()}
@@ -435,16 +418,8 @@ class Host:
             if config.processes
         }
         self.token = token
-        self.push = push
         # Futures, not instances: two parallel first calls share one ``open``.
         self.instances: dict[tuple[str, str], asyncio.Future[object]] = {}
-        self._push_due = asyncio.Event()
-        self._push_lock = asyncio.Lock()
-        self._pending = False
-        self._last_attempt: float | None = None
-        self._last_success: float | None = None
-        self._last_error: str | None = None
-        self._failures = 0
         self._shutdown: asyncio.Future[None] | None = None
         self.stop = asyncio.Event()
         self.writers: set[asyncio.StreamWriter] = set()
@@ -457,14 +432,14 @@ class Host:
         if future is None:
             opening = open_instance(self.services[service], init)
             future = self.instances[slot] = asyncio.ensure_future(opening)
-        try:
-            return await future
-        except BaseException:
-            # A failed ``open``: the next call retries it, unless a retry already replaced
-            # this one. A cancelled waiter leaves an ``open`` still running in place.
-            if future.done() and self.instances.get(slot) is future:
-                del self.instances[slot]
-            raise
+
+            def opened(done: asyncio.Future[object]) -> None:
+                if done.cancelled() or done.exception() is not None:
+                    del self.instances[slot]  # the next call opens it again
+
+            future.add_done_callback(opened)
+        # Shielded: a cancelled caller leaves the ``open`` it shares with others running.
+        return await asyncio.shield(future)
 
     async def call(self, request: CallRequest) -> tuple[HTTPStatus, CallResponse]:
         if request.service not in self.services:
@@ -476,6 +451,8 @@ class Host:
                 error=f"unknown service method {request.method!r}"
             )
         entry = self.calls.get(request.call_id)
+        if entry is None and self._shutdown is not None:
+            return HTTPStatus.SERVICE_UNAVAILABLE, CallResponse(error="service host is closing")
         if entry is None:
             self._forget_finished()
             entry = _Call(request, asyncio.create_task(self._run(request)))
@@ -506,7 +483,7 @@ class Host:
             return CallResponse(text="not running")
         if entry.task.done():
             return CallResponse(text="not running")
-        entry.task.cancel()
+        entry.stop()
         done, _ = await asyncio.wait([entry.task], timeout=CANCEL_GRACE_S)
         return CallResponse(text="cancelled" if done else "cancelling")
 
@@ -531,58 +508,14 @@ class Host:
             payload = await workers.call(request) if workers is not None else None
             if payload is None:
                 instance = await self.instance(request.service, request.key, request.init)
-                payload = await call_method(instance, request.method, request.args)
+                payload = await call_method(
+                    instance, request.method, request.args, finish_threads=True
+                )
         except Exception as error:  # noqa: BLE001 -- ``open`` failed; report, keep serving
             payload = failure(error)
         finally:
             _CALL_SERVICE.reset(token)
-        if self.push:
-            self._pending = True
-            self._push_due.set()
-            payload = payload.model_copy(update={"storage": self.storage_status()})
         return payload
-
-    def storage_status(self) -> StorageStatus:
-        """The push status added to call responses."""
-        return StorageStatus(
-            last_attempt_at=self._last_attempt,
-            last_success_at=self._last_success,
-            last_error=self._last_error,
-            consecutive_failures=self._failures,
-            pending=self._pending,
-        )
-
-    async def pusher(self) -> None:
-        """Push after calls (one running, at most one pending) and every
-        ``push.interval_s`` while a completed call is not yet pushed."""
-        assert self.push
-        while True:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._push_due.wait(), self.push.interval_s)
-            if self._push_due.is_set() or self._pending:
-                self._push_due.clear()
-                await self.push_now()
-
-    async def push_now(self) -> None:
-        """Run the push command once, bounded by ``push.timeout_s``. Never raises."""
-        if not self.push:
-            return
-        async with self._push_lock:
-            self._pending = False
-            self._last_attempt = started = time.time()
-            error = await self._run_push(self.push)
-            if error is None:
-                self._last_success, self._last_error, self._failures = started, None, 0
-            else:
-                # A call during the push set ``_pending`` again; a failure keeps it set.
-                self._pending = True
-                self._last_error, self._failures = error, self._failures + 1
-                print(f"storage push failed: {error}", file=sys.stderr, flush=True)
-
-    @staticmethod
-    async def _run_push(push: PushConfig) -> str | None:
-        """The push's short failure reason, or ``None`` when it exited 0."""
-        return (await run_bounded(push.argv, push.timeout_s))[0]
 
     def reject(
         self, verb: str, path: str, headers: Mapping[str, str]
@@ -612,30 +545,27 @@ class Host:
         """HTTP/1.1 with keep-alive: requests on one connection are answered in turn."""
         self.writers.add(writer)
         try:
-            close = False
-            while not close:
-                try:
-                    head = await reader.readuntil(b"\r\n\r\n")
-                except asyncio.IncompleteReadError as error:
-                    if error.partial:  # anything but a clean close between requests
-                        await respond(
-                            writer, HTTPStatus.BAD_REQUEST, CallResponse(error="truncated")
-                        )
-                    return
-                except asyncio.LimitOverrunError:
-                    await respond(
-                        writer, HTTPStatus.BAD_REQUEST, CallResponse(error="head too large")
-                    )
-                    return
-                status, payload, close = await self.handle(head, reader)
-                await respond(writer, status, payload, close=close)
-                if self._shutdown is not None and self._shutdown.done() and close:
-                    self.stop.set()  # after the reply, so the caller sees shutdown finish
+            await self._answer(reader, writer)
         except ConnectionError:
             pass
         finally:
             self.writers.discard(writer)
             writer.close()
+
+    async def _answer(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        close = False
+        while not close:
+            head, refused = await _read_head(reader)
+            if refused is not None:
+                await respond(writer, HTTPStatus.BAD_REQUEST, CallResponse(error=refused))
+            if head is None:
+                return
+            status, payload, close = await self.handle(head, reader)
+            try:
+                await respond(writer, status, payload, close=close)
+            finally:  # after the reply, so the caller sees shutdown finish, if it is there
+                if self._shutdown is not None and self._shutdown.done():
+                    self.stop.set()
 
     async def handle(
         self, head: bytes, reader: asyncio.StreamReader
@@ -672,8 +602,18 @@ class Host:
         return *(await self.route(body)), close
 
     async def close_instances(self) -> None:
+        """Stop the calls and opens still running, then close the instances. What has not
+        ended after :data:`CANCEL_GRACE_S` (a thread) is closed under."""
+        running = [entry for entry in self.calls.values() if not entry.task.done()]
+        for entry in running:
+            entry.stop()
+        opening = [future for future in self.instances.values() if not future.done()]
+        for future in opening:
+            future.cancel()
+        if running or opening:
+            await asyncio.wait([*(e.task for e in running), *opening], timeout=CANCEL_GRACE_S)
         await asyncio.gather(*(workers.close() for workers in self.workers.values()))
-        for future in self.instances.values():
+        for future in list(self.instances.values()):
             if future.done() and not future.cancelled() and future.exception() is None:
                 closer = getattr(future.result(), "close", None)
                 if closer is not None:
@@ -681,16 +621,21 @@ class Host:
                         await _maybe_await(closer())
 
     def shutdown(self) -> asyncio.Future[None]:
-        """Close instances and push storage once more. Runs once; :func:`serve` then exits.
-
-        The push waits for one already running, so it ends within twice ``push.timeout_s``."""
+        """Close the instances. Runs once; :func:`serve` then exits."""
         if self._shutdown is None:
-            self._shutdown = asyncio.ensure_future(self._close_and_push())
+            self._shutdown = asyncio.ensure_future(self.close_instances())
         return self._shutdown
 
-    async def _close_and_push(self) -> None:
-        await self.close_instances()
-        await self.push_now()
+
+async def _read_head(reader: asyncio.StreamReader) -> tuple[bytes | None, str | None]:
+    """The next request's head, or ``None`` with what was wrong, if it was not a clean close
+    between requests."""
+    try:
+        return await reader.readuntil(b"\r\n\r\n"), None
+    except asyncio.IncompleteReadError as error:
+        return None, "truncated" if error.partial else None
+    except asyncio.LimitOverrunError:
+        return None, "head too large"
 
 
 async def respond(
@@ -725,14 +670,14 @@ async def settle_tasks() -> None:
                 task.exception()
 
 
-async def serve(host: Host, bind: str, port: int) -> None:
+async def serve(host: Host, config: HostConfig) -> None:
     """Serve until SIGTERM, SIGINT, SIGHUP or ``POST /v1/shutdown``; on any exit, close
-    the instances and push storage once more. Modal's ``terminate`` and timeouts send
+    the instances. Modal's ``terminate`` and timeouts send
     SIGKILL, which nothing can handle: close the sandbox through its handle instead."""
-    server = await asyncio.start_server(host.connection, bind, port)
-    bound = server.sockets[0].getsockname()[1]
-    print(f"{READY_PREFIX} {bound}", flush=True)
-    pusher = asyncio.create_task(host.pusher()) if host.push else None
+    server = await asyncio.start_server(host.connection, config.bind, config.port)
+    if config.ready_fd is not None:
+        with socket.socket(fileno=config.ready_fd) as ready:
+            ready.sendall(str(server.sockets[0].getsockname()[1]).encode())
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         loop.add_signal_handler(signum, host.stop.set)
@@ -741,29 +686,22 @@ async def serve(host: Host, bind: str, port: int) -> None:
     finally:
         server.close()
         await host.shutdown()
-        if pusher is not None:
-            pusher.cancel()
         for writer in list(host.writers):
             writer.close()
         await settle_tasks()
 
 
-def load_services(config: HostConfig) -> dict[str, type]:
-    """``config``'s service classes, imported."""
-    return {
-        name: load(path if isinstance(path, str) else path.path)
-        for name, path in config.services.items()
-    }
-
-
-def main(config: HostConfig, services: Mapping[str, type] | None = None) -> int:
-    """Serve ``config`` (its ``services`` when already loaded) until stopped
+def main(config: HostConfig) -> int:
+    """Serve ``config`` until stopped
     (:mod:`actant.infra.sandbox.entry` is the command line)."""
     log_to_stderr()
     scrub(config.scrub)
-    services = load_services(config) if services is None else services
+    services = {
+        name: load(path if isinstance(path, str) else path.path)
+        for name, path in config.services.items()
+    }
     token = os.environ.pop(TOKEN_ENV, None)
     placed = {n: s for n, s in config.services.items() if isinstance(s, ServiceConfig)}
-    host = Host(services, placed=placed, token=token, push=config.push)
-    asyncio.run(serve(host, config.bind, config.port))
+    host = Host(services, placed=placed, token=token)
+    asyncio.run(serve(host, config))
     return 0

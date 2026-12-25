@@ -6,17 +6,16 @@ import asyncio
 import logging
 import os
 import signal
-import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
 
 import pytest
 
+from actant.infra.sandbox.local import launch_host
 from actant.infra.sandbox import Endpoint, call_host, host
 from actant.infra.sandbox.protocol import (
     CallRequest,
     CallResponse,
-    EntryConfig,
     HostConfig,
     ServiceConfig,
 )
@@ -154,20 +153,13 @@ async def test_a_signal_to_the_sandbox_shuts_host_and_workers_down_without_a_tra
     config = HostConfig(
         services={"p": placed(1), "h": "service_fixtures:Placed"}, port=0, bind="127.0.0.1"
     )
-    process = await asyncio.create_subprocess_exec(
-        sys.executable,
-        "-m",
-        "actant.infra.sandbox.entry",
-        EntryConfig(host=config).model_dump_json(),
+    process, port = await launch_host(
+        config,
         cwd=tmp_path,
         env={"PYTHONPATH": TESTS, "PATH": "/usr/bin:/bin"},
-        stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        start_new_session=True,  # its own process group, as in a container
     )
-    assert process.stdout is not None
-    line = (await asyncio.wait_for(process.stdout.readline(), 30)).decode()
-    endpoint = Endpoint(f"http://127.0.0.1:{line.split()[1]}")
+    endpoint = Endpoint(f"http://127.0.0.1:{port}")
     for service in ("p", "h"):  # each leaves a task that fails as it is cancelled
         response = await call_host(endpoint, service, "linger", {}, key="k")
         assert response.text == "lingering", response

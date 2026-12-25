@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, dataclass, fields, is_dataclass
 from typing import Any, Protocol
 
 from pydantic import BaseModel
 
-from actant.infra.sandbox.base import Location, Mount, Restore, SandboxSpec
+from actant.infra.sandbox.base import Location, Mount, SandboxSpec
 from actant.infra.sandbox.protocol import ServiceConfig
 
 
@@ -27,7 +27,8 @@ class SandboxRecord:
     reopened with when that one is gone."""
 
     sandbox_id: str
-    provider_id: str
+    #: ``None`` until one is open.
+    provider_id: str | None
     #: Without its ``image``: not data, and the backend's to supply (see :func:`spec_to_json`).
     spec: SandboxSpec
 
@@ -38,16 +39,20 @@ class SandboxStore(Protocol):
 
     async def get(self, sandbox_id: str) -> SandboxRecord | None: ...
 
+    async def reserve(self, sandbox_id: str, spec: SandboxSpec) -> SandboxRecord:
+        """The id's record, made before its first sandbox is opened, so a close meanwhile
+        has a record to remove."""
+        ...
+
     async def claim(
         self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
     ) -> SandboxRecord | None:
         """Record ``provider_id`` and ``spec`` for ``sandbox_id`` if it still holds
-        ``expected`` (``None``: no record yet); return its record after, ``None`` when it
-        has none."""
+        ``expected``; return its record after, ``None`` when it has none."""
         ...
 
-    async def forget(self, sandbox_id: str) -> None:
-        """The sandbox's record removed; an id with none is left as it is."""
+    async def forget(self, sandbox_id: str, *, provider_id: str | None) -> bool:
+        """The sandbox's record removed, if it still holds ``provider_id``; whether it was."""
         ...
 
 
@@ -69,9 +74,6 @@ def spec_from_json(data: Mapping[str, Any]) -> SandboxSpec:
     args: dict[str, Any] = {
         k: tuple(v) if isinstance(v, list) else v for k, v in data.items() if k in known
     }
-    args["restore"] = tuple(
-        Restore(Location(**r["source"]), r["path"], r["push"]) for r in args.get("restore", ())
-    )
     args["mounts"] = tuple(
         Mount(Location(**m["source"]), m["path"]) for m in args.get("mounts", ())
     )
@@ -90,26 +92,3 @@ def _plain(value: object) -> object:
     if isinstance(value, BaseModel):
         return value.model_dump(mode="json")
     raise TypeError(f"a sandbox spec holds JSON values, not {type(value).__name__}")
-
-
-class InMemorySandboxStore:
-    """``SandboxStore`` for tests and local runs. A spec is kept as a database keeps it:
-    without its image."""
-
-    def __init__(self) -> None:
-        self._records: dict[str, SandboxRecord] = {}
-
-    async def get(self, sandbox_id: str) -> SandboxRecord | None:
-        return self._records.get(sandbox_id)
-
-    async def claim(
-        self, sandbox_id: str, *, expected: str | None, provider_id: str, spec: SandboxSpec
-    ) -> SandboxRecord | None:
-        current = self._records.get(sandbox_id)
-        if (current.provider_id if current is not None else None) == expected:
-            record = SandboxRecord(sandbox_id, provider_id, replace(spec, image=None))
-            self._records[sandbox_id] = record
-        return self._records.get(sandbox_id)
-
-    async def forget(self, sandbox_id: str) -> None:
-        self._records.pop(sandbox_id, None)

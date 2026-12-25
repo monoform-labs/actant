@@ -12,7 +12,11 @@ dependencies = [
   "python-dotenv>=1.0",
   "sqlalchemy[asyncio]>=2.0",
   "asyncpg>=0.30",
+  "alembic>=1.16",
 ]
+
+[dependency-groups]
+dev = ["pyright==1.1.411"]
 
 [tool.uv.sources]
 actant = { path = "../../..", editable = true }

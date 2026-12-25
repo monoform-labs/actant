@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 from actant.llm.base import LLMClient
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
+from actant.runtime.subagents import REPORT_TAG
 
 if TYPE_CHECKING:
     from actant.runtime.events.streaming import StreamListener
@@ -36,19 +37,23 @@ class DemoLLM:
         text = latest.content if isinstance(latest.content, str) else ""
         lowered = text.lower()
 
+        # A completion wakes the parent as a user message. Never treat it
+        # as a new request to delegate, even if the child mentions a tool.
+        if (latest.tag or "").startswith(REPORT_TAG):
+            return await self._text("The delegated task has finished.", listener)
+
         if latest.role == "tool":
+            if latest.name == "task":
+                if "error" in json.loads(text):
+                    return await self._text("The delegation could not start.", listener)
+                return await self._text("The delegated task is running.", listener)
             return await self._text(
                 "Done — the result came back and the conversation resumed from durable state.",
                 listener,
             )
 
         if "leaf summarizer" in system:
-            return await self._text(
-                "Durable delegation verified\n\n- The nested subagent completed.\n"
-                "- Its result returned through the parent tool call.\n"
-                "- The parent can now resume exactly once.",
-                listener,
-            )
+            return await self._text("The parent can keep working while a child runs.", listener)
 
         if "focused research subagent" in system:
             if "approval" in lowered:
@@ -57,12 +62,8 @@ class DemoLLM:
                     {"action": "allow the researcher to finish its delegated task"},
                     listener,
                 )
-            return await self._tool_call(
-                "task",
-                {
-                    "subagent": "summarizer",
-                    "message": "Summarize why durable nested agent delegation is useful.",
-                },
+            return await self._text(
+                "Durable delegation verified. This reply belongs to the researcher's thread.",
                 listener,
             )
 
@@ -119,7 +120,7 @@ class DemoLLM:
                 "ask_user",
                 {
                     "question": "Which behavior should the demo verify?",
-                    "options": ["Durable approval", "Nested subagent", "Streaming response"],
+                    "options": ["Durable approval", "Background delegation", "Streaming response"],
                 },
                 listener,
             )
@@ -127,7 +128,7 @@ class DemoLLM:
             message = (
                 "Request approval from the human, then return a concise confirmation."
                 if "approval" in lowered
-                else "Demonstrate nested durable delegation and return a concise result."
+                else "Demonstrate durable delegation and return a concise result."
             )
             return await self._tool_call(
                 "task",

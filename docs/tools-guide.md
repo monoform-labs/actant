@@ -109,12 +109,12 @@ class-based tool when admission needs the full tool-call or turn context.
 
 ## Advanced declarative tools
 
-Implement the underlying protocol directly when a tool needs custom invocation
+Subclass `Tool` when a tool needs custom invocation
 state, full admission context, or specialized resolution behavior:
 
 ```python
 from actant.core import JSONObject
-from actant.tools import BaseDeclarativeTool, BaseToolInvocation, CallContext
+from actant.tools import Tool, BaseToolInvocation, CallContext
 from actant.tools import ToolResult, make_tool_schema
 
 
@@ -126,7 +126,7 @@ class EchoInvocation(BaseToolInvocation[JSONObject, object]):
         return ToolResult.ok({"echo": message})
 
 
-class EchoTool(BaseDeclarativeTool):
+class EchoTool(Tool):
     def __init__(self) -> None:
         super().__init__(
             "echo",
@@ -221,11 +221,11 @@ agent = AgentDefinition(
 ```
 
 `Sandbox` is a filesystem plus `exec`: `read`, `write` (whole file), `ls`,
-`exec(argv, cwd=, timeout=, env=)`, `sync`, `close`. Paths are relative to the
+`exec(argv, cwd=, timeout=, env=)`, `close`. Paths are relative to the
 thread's root. A class-based tool sets `needs_sandbox = True` and reads
 `ctx.sandbox` in `build`. A `CallContext` parameter alone gives a tool its
 agent, thread, run and call ids without a sandbox. `ctx.parent_thread_id` is
-set when the calling thread is a subagent; `TaskTool` refuses to spawn from
+set when the calling thread is a subagent; `task` refuses to spawn from
 one, so delegation is one level deep.
 
 ### Per-agent write access
@@ -276,14 +276,13 @@ open, and `scratch=True` (the default) gives it a private `/tmp/actant-<user>` a
 and `TMPDIR`. `exec` without `access` is unchanged.
 
 Enforcing needs root, `useradd` and `runuser` where commands run, and a disk that keeps
-owners: Modal with `storage="disk_sync"`, not a `mount` bucket. The `local` backend runs as
+owners. The `local` backend runs as
 the developer, so there it logs a warning once and runs the command unenforced, as it
 ignores `image` and `gpu`; run as root (a container) it enforces like Modal.
 
 Backends: `local` (a directory under `mount`, subprocesses; explicitly
-registered) and `modal` (`actant[modal]`: a `modal.Sandbox` whose files live in
-your object storage, either mounted or restored to local disk and pushed back
-with `storage="disk_sync"`). Register providers on the worker:
+registered) and `modal` (`actant[modal]`: a `modal.Sandbox` on the container's own
+disk). Register providers on the worker:
 
 ```python
 from actant.infra.sandbox.registry import SandboxRegistry
@@ -384,7 +383,7 @@ against the signature, so a parameter typed as a pydantic model arrives as
 that model. `RemoteRunner(endpoint, service, key, init)` calls a host you
 reach yourself, and `call_host(endpoint, service, method, args, key=...)`
 makes one call (with `await sandbox.endpoint()`). Every runner returns the same
-`CallResponse` (`text`, `images`, `error`, `storage`); `tools()` turns it into a
+`CallResponse` (`text`, `images`, `error`, `terminal`); `tools()` turns it into a
 `ToolResult`. From orchestration code, call a runner directly:
 ```python
 async with SandboxRunner("pipeline") as runner:
@@ -398,8 +397,8 @@ timeout. A transport failure reports that the call may have executed and is
 never automatically retried; only a rejected sandbox credential is refreshed.
 
 A sandbox serves several named services from one host (`python -m
-actant.infra.sandbox.entry '{"host": {"services": {"name": "pkg.mod:Class"}}}'`, an
-`actant.infra.sandbox.protocol.EntryConfig`). Give the model its
+actant.infra.sandbox.entry '{"services": {"name": "pkg.mod:Class"}}'`, an
+`actant.infra.sandbox.protocol.HostConfig`). Give the model its
 tools on one class and put the product's own calls on another, instead of
 filtering methods. The host keeps one instance per service and thread and runs
 calls concurrently. Services do not share instances: two classes over the same
@@ -407,74 +406,47 @@ state build it from the same `init` (the sandbox's files, or an object their
 `open` looks up). Inside it, tools that
 start scripts should pass `env=actant.infra.sandbox.host.script_env()` so the
 scripts do not inherit `scrub_env`. On Modal the host is the sandbox
-entrypoint, readiness is a TCP probe on `service_port`, `disk_sync` storage is
-restored before it listens and pushed after calls and periodically, and requests go through a
+entrypoint, readiness is a TCP probe on `service_port`, and requests go through a
 Modal connect token (cached, re-minted on a 401), so no port is public.
 Connections are kept alive and pooled, so a call costs one round trip.
-`Sandbox.close` asks the host to shut down: it calls each instance's `close`,
-pushes `disk_sync` storage once more, and exits (SIGTERM, SIGINT and SIGHUP do
+`Sandbox.close` asks the host to shut down: it calls each instance's `close`
+and exits (SIGTERM, SIGINT and SIGHUP do
 the same). Modal's `terminate`, `timeout` and `idle_timeout` kill the container
 outright, so `close` does not run on those paths. The image needs actant and
 the services' package installed.
 
-Storage pushes never fail or stall a run. The host pushes after calls and every
-`SandboxSpec.sync_interval_s` (default 60) while completed calls are unpushed,
-one push at a time; a push running longer than `sync_timeout_s` (default 300)
-is killed and the next still runs. A failure is logged and reported: every call
-through a host that pushes carries `ToolResult.metadata[MetadataKey.STORAGE]`, the
-JSON of an `actant.infra.sandbox.StorageStatus` (read it with
-`StorageStatus.model_validate`):
+A sandbox has no bucket and no key: its files are gone with it, and the app moves what it keeps over
+links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host in
+`SandboxSpec.hosts` (the only one it can then reach), and call:
 
-| Field | Meaning |
+| Method | Does |
 | --- | --- |
-| `last_attempt_at` | Unix time the latest push started, or `None` |
-| `last_success_at` | Unix time the latest successful push started, or `None` |
-| `last_error` | Short reason the latest push failed; `None` once one succeeds |
-| `consecutive_failures` | Failed pushes since the last success |
-| `pending` | Completed calls not yet covered by a successful push |
+| `listing(exclude, paths)` | The path, size and SHA-256 of every file, or of those at `paths`, less what the `exclude` patterns match; a file is read again only once written |
+| `upload(files)` | Sends files to their links, large ones in parts, and returns the ETags |
+| `download(files)` | Puts files in place, each checked against its digest first |
+| `remember(folder)`, `recall(folder)` | Leaves a folder's digests in it before a snapshot, and takes them after a restore, so nothing is read again |
 
-Warn when `consecutive_failures` is non-zero. The final push on shutdown is
-bounded the same way, so shutdown finishes even when storage is unreachable;
-`Sandbox.sync` and `close` never wait without bound. Each pull of a restore runs
-once; s5cmd retries a failed request (one part of an object) on its own, and
-progress (`restore: 812/1040 objects`) goes to the sandbox's stderr. A restore
-that fails or outlasts its budget fails startup. Restored files take
-their objects' mtimes, so a push uploads only files changed since.
+`Sandbox.snapshot(path)` keeps a folder with the backend and returns an id; `Sandbox.restore(path,
+id)` puts it in any sandbox as that one's own copy. On Modal it is mounted, so a large folder opens
+at once. Modal drops a snapshot after 30 days and `restore` then raises `KeyError`: keep the files
+in storage too.
 
-A disk can be made of more than the sandbox's own prefix. Set the spec's
-`restore` to `Restore(source, path, push)` entries, with `source` a
-`Location(bucket, prefix)`; the provider builds every s5cmd call from them. Exactly one entry is pushed (the thread's workspace,
-which a seed fills), and its push skips the other entries' paths:
+A `SandboxKeeper` given to `SandboxRegistry(keepers={backend: ...})` puts the files back when a
+sandbox opens and keeps them before it closes. `SandboxRegistry.live` is one that is running, for
+keeping them in between.
 
-```python
-from actant.infra.sandbox import SandboxSpec, Storage
-from actant.infra.sandbox.base import Location, Restore
+A file written between `listing` and the end of `upload` raises `Changed`: list again.
 
-spec = SandboxSpec(
-    backend="modal",
-    storage=Storage.DISK_SYNC,
-    restore=(
-        Restore(Location("agents", "captures/c1/"), "capture", push=False),
-        Restore(Location("agents", "scans/scan_42/"), "", push=True),
-    ),
-)
-```
-
-The plan is part of the spec, so it is recorded with the sandbox and a sandbox
-reopened by any worker is made the same way. An input too large to pull at
-every open (thousands of frames) can be mounted instead: set the spec's
-`mounts` to `Mount(source, path)` entries. Each is a read-only `CloudBucketMount` at `DISK_PATH/<path>` (never the
-root), with the provider's endpoint and bucket secret; files are fetched as they
-are read. No pull, push or mtime stamp touches a mount's path, so a thread prefix
-that still holds an old copy of the input restores without it. A restore entry
-may not sit at or under a mount, and mounts may not overlap:
+An input too large to copy (thousands of frames) can be mounted: set the spec's `mounts` to
+`Mount(source, path)` entries, with `source` a `Location(bucket, prefix)`. Each is a read-only
+`CloudBucketMount` at `DISK_PATH/<path>` (never the root), with the provider's endpoint and
+bucket secret; files are fetched as they are read. Mounts may not overlap:
 
 ```python
 from actant.infra.sandbox.base import Location, Mount
 
 spec = SandboxSpec(
     backend="modal",
-    storage=Storage.DISK_SYNC,
     mounts=(Mount(Location("agents", "captures/c1/"), "capture"),),
 )
 ```
@@ -512,15 +484,6 @@ and sent inline, fitted to `image_side` and `image_bytes`, and kept in a byte-bo
 
 See [migration guide](migration-core.md) for wiring and legacy-image behavior.
 
-`SandboxSpec.seed` (a bucket key prefix ending in `/`) starts a new thread from a
-template. When the thread's prefix is empty, the sandbox pulls the seed while
-s5cmd copies it into the thread's prefix, and startup waits for both, so no push
-races the copy; a failed copy fails startup. A finished copy writes a marker
-object beside the prefix (`<thread>.actant-seeded`, never pulled or pushed). A
-thread whose prefix has files restores those and ignores the seed, unless the
-marker is missing: then the copy was cut off, and startup fails instead of
-serving a partial workspace (delete the prefix to seed it again).
-
 ## Finishing a task
 
 A chat agent is done when it answers. A task agent has to say so. Give it
@@ -538,7 +501,7 @@ for an external condition, implement `can_execute`.
 from actant.tools import ToolDecision, ToolWaitRequest
 
 
-class PublishTool(BaseDeclarativeTool):
+class PublishTool(Tool):
     async def can_execute(self, call, invocation, context):
         if content_policy.blocks(call.args):
             return ToolDecision.deny("content policy blocked this action")

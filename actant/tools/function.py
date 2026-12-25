@@ -22,9 +22,9 @@ from actant.infra.sandbox.base import Sandbox
 from actant.tools.base import (
     BaseToolInvocation,
     CallContext,
+    Tool,
     ToolInvocation,
     ToolResult,
-    ToolSchema,
 )
 
 ToolFunction: TypeAlias = Callable[..., object]
@@ -40,9 +40,7 @@ AwaitedT = TypeVar("AwaitedT")
 class FunctionToolInvocation(BaseToolInvocation[ToolArguments, object]):
     """One validated invocation of a :class:`FunctionTool`."""
 
-    def __init__(
-        self, tool: FunctionTool, params: ToolArguments, ctx: CallContext | None = None
-    ) -> None:
+    def __init__(self, tool: FunctionTool, params: ToolArguments, ctx: CallContext) -> None:
         super().__init__(params)
         self._tool = tool
         self._ctx = ctx
@@ -54,8 +52,8 @@ class FunctionToolInvocation(BaseToolInvocation[ToolArguments, object]):
         return await self._tool._execute(self.params, self._ctx)
 
 
-class FunctionTool:
-    """Adapt an annotated Python function to Actant's tool protocol."""
+class FunctionTool(Tool):
+    """A tool made from an annotated Python function."""
 
     def __init__(
         self,
@@ -71,33 +69,32 @@ class FunctionTool:
         if approval is not None and admission is not None:
             raise TypeError("Pass either `approval` or `admission`, not both")
         self.function = function
-        self.name = name or function.__name__
-        self.description = description or inspect.getdoc(function) or f"Run {self.name}."
+        name = name or function.__name__
+        self.description = description or inspect.getdoc(function) or f"Run {name}."
         self.approval = approval
         self.admission = admission
         self.resolve = resolve
         #: Safe to run again when its worker was lost mid-call (reads, or writes that
         #: land the same twice). Otherwise such a call ends as interrupted.
         self.retry_safe = retry_safe
-        self._params_model, self._injected = _parameter_model(function, self.name)
+        self._params_model, self._injected = _parameter_model(function, name)
         # A ``Sandbox`` parameter is the declaration: the runtime opens the
         # thread's sandbox before building this tool. ``CallContext`` alone
         # only asks for the call's identity.
         self.needs_sandbox = any(kind is Sandbox for kind in self._injected.values())
         if isinstance(approval, str):
             _validate_approval_template(approval, set(self._params_model.model_fields))
-        self._schema: ToolSchema = {
-            "type": "function",
-            "function": {
-                "name": self.name,
-                "description": self.description,
-                "parameters": self._params_model.model_json_schema(),
+        super().__init__(
+            name,
+            {
+                "type": "function",
+                "function": {
+                    "name": name,
+                    "description": self.description,
+                    "parameters": self._params_model.model_json_schema(),
+                },
             },
-        }
-
-    @property
-    def schema(self) -> ToolSchema:
-        return self._schema
+        )
 
     async def build(self, params: JSONObject, ctx: CallContext) -> FunctionToolInvocation:
         if self.needs_sandbox and ctx.sandbox is None:
@@ -142,7 +139,7 @@ class FunctionTool:
         self,
         call: ToolCallView,
         resolution: ToolResolution,
-        ctx: CallContext | None = None,
+        ctx: CallContext,
     ) -> ToolResult:
         if self.approval is not None:
             if resolution.approved is not True:
@@ -156,25 +153,18 @@ class FunctionTool:
                     resolution,
                 )
             )
-        output: dict[str, object] = {
-            "approved": resolution.approved,
-            "answer": resolution.answer,
-        }
-        output.update(resolution.payload)
-        return ToolResult.ok(output)
+        return await super().on_resolve(call, resolution, ctx)
 
-    async def _execute(self, params: ToolArguments, ctx: CallContext | None) -> ToolResult:
+    async def _execute(self, params: ToolArguments, ctx: CallContext) -> ToolResult:
         arguments = dict(params)
         for name, kind in self._injected.items():
             if kind is Sandbox:
-                if ctx is None or ctx.sandbox is None:
+                if ctx.sandbox is None:
                     return ToolResult.fail(
                         f"Tool {self.name!r} needs a sandbox and none was given"
                     )
                 arguments[name] = ctx.sandbox
             else:
-                if ctx is None:
-                    return ToolResult.fail(f"Tool {self.name!r} needs its call context")
                 arguments[name] = ctx
         if inspect.iscoroutinefunction(self.function):
             output = await self.function(**arguments)

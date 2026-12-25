@@ -67,7 +67,7 @@ def _parser() -> argparse.ArgumentParser:
     _add_server_overrides(server, inherited=False)
     actions = server.add_subparsers(dest="server_command", required=True)
 
-    start = actions.add_parser("start", help="start Temporal and its local UI")
+    start = actions.add_parser("start", help="start Temporal, its local UI and a Postgres")
     start.add_argument(
         "--detach",
         "-d",
@@ -85,6 +85,12 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         default=int(os.getenv("ACTANT_TEMPORAL_UI_PORT", "8233")),
         help="Temporal UI port (ACTANT_TEMPORAL_UI_PORT)",
+    )
+    start.add_argument(
+        "--postgres-port",
+        type=int,
+        default=int(os.getenv("ACTANT_POSTGRES_PORT", "55436")),
+        help="port of the Postgres for Actant's stores (ACTANT_POSTGRES_PORT)",
     )
     start.add_argument("--no-ui", action="store_true", help="start Temporal without its UI")
 
@@ -177,6 +183,7 @@ def _server(args: argparse.Namespace) -> int:
         compose_args = [
             "up",
             "--remove-orphans",
+            "postgres",
             "temporal-postgres",
             "temporal",
         ]
@@ -189,10 +196,15 @@ def _server(args: argparse.Namespace) -> int:
             env={
                 "ACTANT_TEMPORAL_PORT": str(args.port),
                 "ACTANT_TEMPORAL_UI_PORT": str(args.ui_port),
+                "ACTANT_POSTGRES_PORT": str(args.postgres_port),
             },
         )
         if result == 0:
             print(f"Temporal: localhost:{args.port}")
+            print(
+                "Postgres: postgresql+asyncpg://actant:actant"
+                f"@localhost:{args.postgres_port}/actant"
+            )
             if not args.no_ui:
                 print(f"Temporal UI: http://localhost:{args.ui_port}")
         return result

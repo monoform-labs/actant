@@ -15,7 +15,7 @@ itself buys nothing and stops the agent doing anything else meanwhile.
 3. Actant persists the call as waiting and emits `on_tool_waiting`.
 4. The workflow suspends on a durable condition, so no Python worker is held.
 5. The application later calls `runtime.resolve_tool_call(...)`.
-6. Temporal records the resolution signal and wakes the workflow.
+6. The answer is stored on the call, then the workflow is signalled to read it.
 7. Actant transforms and persists the resolution in a short activity.
 8. The workflow finalizes the tool-result message and continues the
    agent run.
@@ -57,17 +57,19 @@ await runtime.resolve_tool_call(
 ```
 
 Resolution re-enters the existing workflow; it must not call the model directly
-from the HTTP endpoint. Tools may implement `on_resolve` to translate the
-external `ToolResolution` into the `ToolResult` the model receives.
+from the HTTP endpoint. Override `on_resolve(call, resolution, ctx)` to translate the
+external `ToolResolution` into the `ToolResult` the model receives; by default the
+model receives the answer itself.
 
-Resolution is idempotent after a call becomes terminal. A missing or
+The first answer stands. A resolve that raised can be made again, and is a no-op once the
+call is terminal. A missing or
 wrong-thread ID raises `ToolCallNotFoundError`; an existing call that is not
 waiting raises `ToolCallNotWaitingError`. HTTP adapters should normally map
 those to `404` and `409` respectively.
 
 ## Timeouts
 
-`TemporalRuntimeConfig.external_resolution_timeout_seconds` bounds how long an
+`AgentDefinition.external_resolution_timeout_seconds` bounds how long an
 external resolution may remain pending. Choose it from product semantics, not
 HTTP timeout conventions. Human approvals may reasonably wait for days.
 
@@ -81,8 +83,8 @@ tool calls in the projections. Application-level side effects may already have
 occurred, so destructive or non-idempotent tools should still use careful
 admission and idempotency keys.
 
-Parent-to-child cancellation is application policy. Actant does not assume
-that cancelling a parent should terminate independently useful delegated work.
+Cancelling a thread cancels its subagents too, however deep. One that cannot be reached
+does not spare the others.
 
 ## Designing user interfaces
 

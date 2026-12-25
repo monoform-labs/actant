@@ -1,122 +1,61 @@
 # Subagents
 
-Actant models delegation as a tool call named `task`. This is deliberately
-ordinary: the parent receives a governed, persisted tool result whether the
-child is a local function, another durable Actant thread, or a remote service.
-
-## Two modes
-
-### Synchronous invocation
-
-Pass an `invoker` to `TaskTool` when delegated work finishes inside one tool
-execution. This is useful for test doubles, deterministic transforms, and
-short-lived in-process specialists.
+An agent delegates with a tool, `task`. The subagent works on a thread of its own, durable like
+any other, while its parent carries on. When it finishes, the runtime messages the parent.
 
 ```python
-from actant.tools import InMemorySubagentRegistry, TaskTool, ToolRegistry
+from actant.tools import Subagent, ToolRegistry, subagent_tools
 
-registry = InMemorySubagentRegistry({"researcher": researcher_invoker})
-tools = ToolRegistry([TaskTool(invoker=registry)])
-```
-
-The invoker returns a `ToolResult` directly. There is no child thread to
-observe or resume.
-
-### Durable delegation
-
-Pass a `spawner` when the child should own a thread. `TaskTool` starts the
-child and returns its thread id as the tool result. The parent is not parked
-and can start others, or carry on with something else.
-
-```json
-{"subagent": "researcher", "thread_id": "thr_...", "sub_thread_id": "thr_...", "status": "running"}
-```
-
-The parent does not poll for the ending. A finished sub-thread messages its
-parent, which wakes it whether it is parked or already closed — the same
-inbox a person's message arrives on. Use `check_subagent`, `message_subagent`
-and `stop_subagent` (`actant.tools.supervision_tools`) to look at a running
-child, say something else to it, or abandon it.
-
-Delegation used to park the parent on an `AWAIT_HUMAN` until the child finished,
-resolved by the application through `resolve_tool_call`. That overloaded
-`AWAIT_HUMAN` — which otherwise always means a person has to answer — onto a machine
-finishing its work, and a parent could supervise exactly one child.
-
-```python
-task_tool = TaskTool(
-    spawner=coordinator,
-    subagent_choices=["researcher", "summarizer"],
-    subagent_descriptions={
-        "researcher": "Collect and compare evidence.",
-        "summarizer": "Turn supplied material into a concise brief.",
-    },
+tools = ToolRegistry(
+    subagent_tools(
+        [
+            Subagent("researcher", "Collects and compares evidence."),
+            Subagent("builder", "Writes and runs code.", shares_sandbox=True),
+        ]
+    )
 )
 ```
 
-The parent thread ID is normally taken from the live tool call. An application
-that builds one tool instance per thread may set `parent_thread_id` explicitly.
+Give these tools to the parent's `AgentDefinition`. `resolve_agent` returns the subagents'
+definitions like any other agent's. There is nothing else to implement.
 
-## Parent and child linkage
+| Tool | What it does |
+|---|---|
+| `task(subagent, message)` | Starts one and returns its thread id at once |
+| `check_subagent(thread_id)` | Its status, turn count and last words |
+| `message_subagent(thread_id, message)` | Tells it something more; a finished one starts again |
+| `stop_subagent(thread_id)` | Cancels it |
 
-A durable coordinator records:
+A parent can hold several at once. It finds only its own: another thread's id is refused.
+Delegation is one level deep, so a subagent that calls `task` is refused. Cancelling a parent's
+run stops the subagents that run sent work to.
 
-- child thread ID;
-- parent thread ID;
-- child agent ID and display name.
+## The report
 
-The parent's task call no longer needs recording as a link: it completes
-immediately, and its stored result already names the child thread.
+Each time a subagent's run ends, its parent gets one message, tagged `subagent_run:<run id>`: the
+subagent, its thread, how the run ended and why, the last thing it said, and the names of the
+files it delivered. It wakes a parent that has finished. A parent that was cancelled keeps the
+message and starts nothing. A subagent that was stopped sends no report.
 
-Register this link before sending the child's first message. Publishing hooks
-can then dual-publish child events onto the parent's channel with enough
-metadata for a viewer to place them under the correct task call.
+The app's `RunCompletionHandler` runs first, so what it stores is there when the parent wakes.
 
-`SubThreadRegistry` is an in-memory event-routing index. Reconstruct it from
-thread projections after restart. It is not the durable completion mechanism.
+## Sharing the sandbox
 
-## Completion and harvesting
+A `Subagent(shares_sandbox=True)` works in its parent's sandbox. It can read all of it and write
+only in `agents/<thread id>`, as a Unix user of its own ([Per-agent write
+access](tools-guide.md#per-agent-write-access)); its first message says so. The parent owns the
+sandbox. The subagent never closes it, and one it still works in is not closed when a run of the
+parent is cancelled. Any other subagent has the sandbox its own definition declares.
 
-Child completion is not automatically equivalent to “return the final text.”
-The coordinator owns harvest semantics. It might return:
+## Your app's own record
 
-- the last assistant message;
-- structured findings;
-- artifact references;
-- a success/failure envelope;
-- a product-specific result assembled from several stores.
+`subagent_tools(subagents, register=...)` calls `register(name, thread_id, ctx)` before the
+subagent starts. Store who owns the thread there and return the agent id to run it as. Without
+it the subagent's name is its agent id. A `register` that raises starts nothing, and the parent's
+model is told why.
 
-Register a `RunCompletionHandler` on `AgentRuntime`, or use the
-thread hooks. Either runs after the child's projections are committed. The
-handler harvests persisted child output and **sends the parent a message**
-saying the child is done.
+## Showing it
 
-That message is what resumes the parent. It arrives on the same inbox a
-person's message would, so a completing subagent and a user speaking are the
-same kind of event, and a parent that has already closed is restarted by it.
-
-Deliver it idempotently: completion handlers retry, and signals are not
-deduplicated.
-
-## Nested delegation
-
-A child can have its own `TaskTool`, producing a tree of threads. Each link
-always refers to the immediate parent and spawning tool call. Event consumers
-can reconstruct arbitrary depth recursively instead of encoding special cases
-for “main” and “researcher.”
-
-The included demo exercises main → researcher → summarizer delegation and
-reconstructs both levels after a browser reload.
-
-## Policies the application must choose
-
-- Which agents a parent may invoke.
-- Whether child definitions are global or built per thread.
-- What context crosses the boundary.
-- How results and artifacts are harvested.
-- Whether cancellation cascades.
-- How link state is recovered after a process restart.
-- Limits on depth, fan-out, cost, and concurrent delegation.
-
-See the [coordinator guide](coordinator-guide.md) for the complete wiring
-pattern.
+The `task` result names the subagent's thread as `sub_thread_id`. A subagent's events are
+published under its own thread; an `EventSink` can route a copy to the parent's by the stored
+`parent_thread_id`, as the [demo](https://github.com/monoform-labs/actant/tree/main/examples/demo) does.

@@ -123,6 +123,12 @@ async def resolve_agent(agent_id: str, thread_id: str) -> AgentDefinition:
     return agents[agent_id]
 ```
 
+How the agent runs is part of its definition, as keyword arguments: `max_turns_per_thread`,
+`interleave_inbox`, `context_compaction`, `activity_timeouts` and
+`external_resolution_timeout_seconds` (`ActivityTimeouts` and `CompactionConfig` are in
+`actant.settings`). The worker reads them as each run opens, and the run keeps them to its
+end. A process that only sends messages neither needs nor sets them.
+
 Use an explicit application setting for `model_id`. Provider model catalogs
 change independently of Actant releases.
 
@@ -130,9 +136,12 @@ change independently of Actant releases.
 
 ```python
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import SQLAlchemyRuntimeStores, create_schema
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
-stores = InMemoryRuntimeStores()
+engine = create_async_engine("postgresql+asyncpg://actant:actant@localhost:55436/actant")
+await create_schema(engine)
+stores = SQLAlchemyRuntimeStores(async_sessionmaker(engine, expire_on_commit=False))
 config = TemporalRuntimeConfig(
     address="localhost:7233",
     namespace="default",
@@ -144,16 +153,53 @@ client = await Client.connect(config.address, namespace=config.namespace)
 runtime = AgentRuntime(client=client, stores=stores, config=config)
 ```
 
-In-memory stores are suitable for tests and local examples. Use the included
-SQLAlchemy Postgres stores, or implement the store protocols, when projections
-must survive process restarts.
+Actant keeps its projections in PostgreSQL. `actant server start` runs one for local
+work at the address above. `create_schema` suits local work and tests; a deployed
+application runs the shipped migrations instead.
 
 ## Migrating the schema
 
-Actant owns the five tables its SQLAlchemy stores read and write, so it ships
-their migrations: an Alembic branch labelled `actant`, whose revision files
-live in the installed package. Upgrading Actant brings the DDL with it, rather
-than leaving the application to notice that a dependency changed shape.
+Actant ships migrations for its runtime and sandbox tables on the `actant`
+Alembic branch. The revision files live in the installed package.
+
+### Moving from the inbox to the message queue
+
+Revision `3f9a6c0d71be` follows `962b5b472b9e`. Databases on `2c17f5c373e8`
+or any of the four intervening revisions use the same forward upgrade.
+Rehearse on a restored copy before scheduling the cutover. The new worker
+cannot replay the old Temporal histories.
+
+1. Pause new submissions. Leave the old workers and approval endpoints
+   running until open runs, tools and deliveries finish. Check for active
+   workflows in Temporal too. Let admitted notes finish and record pending
+   notes on idle threads with `record_notes` before stopping the old runtime.
+   Reconcile unresolved effects and release owned sandboxes.
+2. Stop old workers and API writers. Take a restorable backup. Ensure
+   the migration role can create a schema for archived records. Budget for
+   an exclusive lock and a rewrite of the message positions.
+3. Run `alembic upgrade actant@head` through the application's migration
+   environment. A busy table, unfinished work or an unmatched message key
+   stops the transaction. Resolve the reported issue on the old runtime
+   before retrying. Never stamp past a failed migration.
+4. Check `alembic current` and compare the thread and message counts with
+   the backup. Previously visible messages must have positions. Check an
+   old transcript and retry a keyed request on the rehearsal copy.
+   Start the ported API and workers together, then reopen submissions.
+
+The migration preserves the old transcript order, associates messages with
+their recorded runs and transfers sender keys from turn receipts. If an
+input was cancelled, failed or exhausted before a turn read it, its key
+stays in the archive only. Reusing that key submits new work.
+
+Historical receipts, run positions and lease IDs go to a separate schema named after
+the original schema with the suffix `_actant_962b` when there is data to
+archive. Include it in backups and apply the same retention and access
+rules as for transcripts. Fresh databases need no archive.
+
+The upgrade is one-way. To roll back before reopening writes, restore the
+pre-upgrade backup and restart the matching application and worker versions.
+
+### Embedding the migrations
 
 An application keeps its own revisions on its own branch and embeds Actant's
 as a second `version_locations` entry. Alembic resolves that while building
@@ -249,15 +295,16 @@ The handle accepts a UUID and normalizes it at the boundary. Generate IDs from
 UUIDs (or an equivalently collision-resistant application scheme) instead of
 using sequential labels in production.
 
-`send` uses Temporal signal-with-start. The first message starts the
-thread workflow; later messages signal that same workflow. Messages arriving
-while a run is active remain in the workflow inbox and are drained at the next
-run boundary. Set `TemporalRuntimeConfig(interleave_inbox=True)` to hand them to
+`send` stores the message, then wakes the thread's workflow, starting it if it is closed.
+A send that raises can be made again: pass a `key`, and the thread takes one message
+however often it is sent. Should the sender stop between the two steps, a worker wakes the
+thread after `attend_every_s`. Messages arriving while a run is active stay queued until
+the next run. Set `AgentDefinition(interleave_inbox=True)` to hand them to
 the model on the run's next turn instead: they land after that turn's tool
 results, so the model never sees a user message between a tool call and its
 result.
 
-The call returns after delivery to Temporal. Observe completion through events,
+The call returns once the message is stored and the thread woken. Observe completion through events,
 projections, or your application's event API rather than holding the request
 open for the entire agent run.
 
@@ -267,12 +314,21 @@ open for the entire agent run.
 state = await thread.state()
 messages = await thread.messages()
 waiting = await thread.waiting_tools()
-await thread.cancel()
+if state.current_run_id is not None:
+    await thread.cancel(run_id=state.current_run_id)
 ```
 
 State reads persisted projections, including total turns, current run, and cancellation.
-Inbox size is unknown because a completed workflow may have left Temporal retention. Projection stores provide richer readable
-history. Cancellation is durable and projection cleanup is idempotent.
+
+For a Stop button, capture the run ID once. Send the same ID on every retry, even
+if another run has started. This stops that run and the children it started.
+Messages waiting for a later run stay queued.
+
+`cancel()` stops **all current work** on each call, including subagents. In-flight
+model requests and tools stop at their next heartbeat and their results are ignored.
+Messages queued before a whole-thread cancel join the transcript unanswered. A
+message sent after it starts a new run. For a message no person sent, such as a finished
+subagent's result, pass `wake_cancelled=False`: a cancelled thread keeps it and stays stopped.
 
 ## Resolve deferred tools
 
@@ -280,27 +336,27 @@ history. Cancellation is durable and projection cleanup is idempotent.
 await thread.resolve(tool_call_id, approved=True, answer="Approved")
 ```
 
-Resolution durably signals the owning thread workflow. See
+The answer is stored on the call, then the thread's workflow is signalled to read it. See
 [pauses and deferred work](pauses-and-resume.md) for the full lifecycle.
 
 ## Workflow lifecycle
 
 For each run, `AgentThreadWorkflow`:
 
-1. drains all currently queued inbound messages;
-2. records a run through an activity;
-3. executes one agent turn through an activity;
+1. opens a run through an activity, if any message is queued;
+2. executes one agent turn through an activity, which takes the queued messages;
+3. saves the answer and its tool calls together;
 4. admits all emitted tool calls in parallel;
 5. executes allowed calls and awaits deferred calls concurrently;
 6. finalizes the tool-result group in transcript order;
 7. repeats until completion, exhaustion, failure, or cancellation;
-8. processes queued messages, or closes when its inbox is empty.
+8. opens the next run, or closes when no message is queued.
 
 A later message starts a new execution with the same logical thread ID and persisted history.
 
 At a run boundary, sufficiently long workflow histories use Temporal
-continue-as-new (`history_size_threshold`). Queued inbox messages are carried
-into the new execution. This rotation concerns Temporal's event history only;
+continue-as-new (`history_size_threshold`). Queued messages are rows, so nothing is
+carried across. This rotation concerns Temporal's event history only;
 the model's request is built from the stores and never changes because of it.
 Reducing what the model sees is [context compaction](#context-compaction).
 
@@ -324,6 +380,9 @@ Each event carries immutable activity identity. Use its `run_id`, `turn_id` and
 `turn_index` rather than a process-local current-turn cache. Tool events include the
 structured `result` for image and artifact adapters. `StreamListener` remains the LLM
 provider callback contract; applications no longer construct hook/listener factories.
+
+An agent's `stream_interval_s` is how often its streamed text is sent: every 16 ms unless you
+set it. Raise it for an agent nobody watches word by word; 0 sends each fragment as it comes.
 
 Events are observational. After reconnect, reload persisted messages and waiting tools
 before resuming the stream. Do not duplicate transcript writes in an event adapter.
@@ -370,19 +429,24 @@ workflow payloads. An exception it raises fails the turn, and the run finalizes
 ## Context compaction
 
 Actant never truncates or rewrites a thread's context. The one reducer is a
-summarizing compaction, and it is off unless a thread opts in:
+summarizing compaction, and it is off unless the agent opts in:
 
 ```python
-from actant.runtime import AgentRuntime, CompactionConfig, TemporalRuntimeConfig
+from actant import AgentDefinition
+from actant.settings import CompactionConfig
 
 # The limits are the model client's: a gateway that takes fewer images says so.
 llm = OpenAIProvider(
     "gpt-x", client=client, max_images_per_request=50, context_window_tokens=1_000_000
 )
-config = TemporalRuntimeConfig(
-    context_compaction=CompactionConfig(threshold=0.9, keep=["brief", "tool:read_checklist"])
+agent = AgentDefinition(
+    id="assistant",
+    name="Assistant",
+    persona="You are a careful assistant.",
+    llm=llm,
+    tools=tools,
+    context_compaction=CompactionConfig(threshold=0.9, keep=["brief", "tool:read_checklist"]),
 )
-runtime = AgentRuntime(client=client, stores=stores, config=config, resolve_agent=resolve_agent)
 await runtime.thread(agent_id, thread_id).send(brief, tag="brief")
 ```
 
@@ -426,13 +490,18 @@ the worker registers, configured for speed (low reasoning effort), and `summary_
 caps its output, which is most of the call's time:
 
 ```python
+agent = AgentDefinition(
+    id="assistant",
+    name="Assistant",
+    persona="You are a careful assistant.",
+    llm=llm,
+    tools=tools,
+    context_compaction=CompactionConfig(summarizer="fast", summary_tokens=8_000),
+)
 fast = OpenAIProvider("gpt-x", client=client, thinking_level="low")
 runtime = AgentRuntime(
     client=temporal_client,
     stores=stores,
-    config=TemporalRuntimeConfig(
-        context_compaction=CompactionConfig(summarizer="fast", summary_tokens=8_000)
-    ),
     resolve_agent=resolve_agent,
     summarizers={"fast": fast},
 )

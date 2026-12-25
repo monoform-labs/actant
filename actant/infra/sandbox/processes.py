@@ -1,6 +1,6 @@
 """Services served from worker processes beside the host (:class:`ServiceConfig.processes`).
 
-The host still takes every request: its checks, call ids, cancels, image uploads and pushes.
+The host still takes every request: its checks, call ids, and cancels.
 A placed service's call is run by the worker its key was dealt to on the key's first call; the
 worker (:mod:`actant.infra.sandbox.worker`) serves its keys' instances as the host would, so it
 validates the arguments and encodes the result, and the host sends that response on.
@@ -324,8 +324,8 @@ class Slot:
             return None
 
     async def close(self) -> None:
-        if self._current is not None and not self._spent():
-            await (await self._current).close()
+        if not self._spent() and (worker := await self.worker()) is not None:
+            await worker.close()
 
 
 class Workers:

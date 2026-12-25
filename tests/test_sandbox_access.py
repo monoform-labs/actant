@@ -15,18 +15,18 @@ from typing import Any, cast
 import pytest
 
 import actant.infra.sandbox.local as local_backend
+from actant.tools.base import Tool
+from actant.runtime.types.threads import ThreadLinks
 from actant.infra.sandbox import ExecResult, LocalSandbox, SandboxAccess
 from actant.infra.sandbox.access import enforceable, run_argv, setup_argv
-from actant.infra.sandbox.modal import ModalSandbox
+from actant.infra.sandbox.modal import DISK_PATH, ModalSandbox
 from actant.agents import AgentDefinition
 from actant.llm.providers.fake import FakeLLM
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.runtime.stores.postgres.conversion import set_thread_access, thread_access
 from actant.runtime.stores.postgres.models import ActantThreadModel
 from actant.runtime.temporal.activities.context import ActivityContext
-from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.activities.tools import ToolActivities
-from actant.runtime.temporal.types import StartRunInput
 from actant.tools.calls import ToolCallRecord
 from actant.tools.registry import ToolRegistry
 from runtime_fixtures import static_agents
@@ -134,13 +134,13 @@ def _value(value: object) -> Any:
 
 async def test_modal_exec_readies_once_then_runs_as_the_user() -> None:
     fake = _Modal()
-    sandbox = ModalSandbox(fake, {}, root="/ws", scrub_env=("KEY",))
+    sandbox = ModalSandbox(fake, {}, scrub_env=("KEY",))
     access = SandboxAccess("agent", writable=["mine"])
     await sandbox.exec(["bash", "-lc", "true"], timeout=5, access=access)
     await sandbox.exec(["bash", "-lc", "true"], timeout=5, access=access)
     # One setup: once the agent owns its paths, later calls skip it.
     assert fake.setups() == [
-        {"user": "agent", "restrict": True, "new": True, "paths": ["/ws/mine"]}
+        {"user": "agent", "restrict": True, "new": True, "paths": [f"{DISK_PATH}/mine"]}
     ]
     setup, command, again = fake.execs
     assert setup[:2] == ("timeout", "120") and command == again
@@ -149,26 +149,26 @@ async def test_modal_exec_readies_once_then_runs_as_the_user() -> None:
 
 async def test_a_path_that_appears_later_is_chowned_then() -> None:
     fake = _Modal()
-    sandbox = ModalSandbox(fake, {}, root="/ws")
+    sandbox = ModalSandbox(fake, {})
     await sandbox.exec(["true"], timeout=5, access=SandboxAccess("agent", writable=["a"]))
     await sandbox.exec(["true"], timeout=5, access=SandboxAccess("agent", writable=["a", "b"]))
     assert fake.setups()[1] == {
         "user": "agent",
         "restrict": False,
         "new": False,
-        "paths": ["/ws/a", "/ws/b"],
+        "paths": [f"{DISK_PATH}/a", f"{DISK_PATH}/b"],
     }
 
 
 async def test_modal_exec_without_access_is_unchanged() -> None:
     fake = _Modal()
-    await ModalSandbox(fake, {}, root="/ws").exec(["true"], timeout=5)
+    await ModalSandbox(fake, {}).exec(["true"], timeout=5)
     assert fake.execs == [("timeout", "5", "true")]
 
 
 async def test_concurrent_first_execs_restrict_the_workspace_once() -> None:
     fake = _Modal(setup_s=0.05)
-    sandbox = ModalSandbox(fake, {}, root="/ws")
+    sandbox = ModalSandbox(fake, {})
     chair = SandboxAccess("chair", writable=["chair"])
     table = SandboxAccess("table", writable=["table"])
     await asyncio.gather(
@@ -179,8 +179,8 @@ async def test_concurrent_first_execs_restrict_the_workspace_once() -> None:
     assert fake.most_setups == 1  # serialized: no chown races the restriction
     assert [s["restrict"] for s in setups] == [True, False]
     assert sorted((s["user"], tuple(s["paths"])) for s in setups) == [
-        ("chair", ("/ws/chair",)),
-        ("table", ("/ws/table",)),
+        ("chair", (f"{DISK_PATH}/chair",)),
+        ("table", (f"{DISK_PATH}/table",)),
     ]
 
 
@@ -196,7 +196,7 @@ async def test_agents_commands_run_in_parallel(caplog: pytest.LogCaptureFixture)
         await asyncio.wait_for(both.wait(), 2)  # times out if commands were serialized
 
     fake = _Modal(setup_s=0.15, command=command)
-    sandbox = ModalSandbox(fake, {}, root="/ws")
+    sandbox = ModalSandbox(fake, {})
     with caplog.at_level(logging.INFO, logger="actant.infra.sandbox.access"):
         await asyncio.gather(
             sandbox.exec(["sleep"], timeout=5, access=SandboxAccess("chair")),
@@ -207,7 +207,7 @@ async def test_agents_commands_run_in_parallel(caplog: pytest.LogCaptureFixture)
 
 async def test_a_failed_setup_releases_the_mutex_and_is_retried() -> None:
     fake = _Modal(codes=[1])
-    sandbox = ModalSandbox(fake, {}, root="/ws")
+    sandbox = ModalSandbox(fake, {})
     access = SandboxAccess("agent", writable=["mine"])
     with pytest.raises(RuntimeError, match="denied"):
         await sandbox.exec(["true"], timeout=5, access=access)
@@ -217,7 +217,7 @@ async def test_a_failed_setup_releases_the_mutex_and_is_retried() -> None:
 
 async def test_a_cancelled_setup_releases_the_mutex() -> None:
     fake = _Modal(setup_s=10)
-    sandbox = ModalSandbox(fake, {}, root="/ws")
+    sandbox = ModalSandbox(fake, {})
     task = asyncio.create_task(sandbox.exec(["true"], timeout=5, access=SandboxAccess("chair")))
     await asyncio.sleep(0.05)
     task.cancel()
@@ -312,7 +312,7 @@ _DEFAULT = SandboxAccess("agent-default", writable=["shared"])
 
 
 async def _context_access(
-    stores: InMemoryRuntimeStores, thread_id: str, monkeypatch: pytest.MonkeyPatch
+    stores: RuntimeStores, thread_id: str, monkeypatch: pytest.MonkeyPatch
 ) -> SandboxAccess | None:
     agent = AgentDefinition(
         id="author",
@@ -331,20 +331,21 @@ async def _context_access(
     record = SimpleNamespace(
         agent_id="author", thread_id=thread_id, run_id="r", id="tc", turn_id="t"
     )
-    tool = SimpleNamespace(needs_sandbox=True)
+    tool = Tool("t", {})
+    tool.needs_sandbox = True
     ctx = await ToolActivities(context)._call_context(agent, tool, cast(ToolCallRecord, record))
     return ctx.sandbox_access
 
 
 async def test_a_thread_started_with_access_keeps_it_over_the_definitions(
+    stores: RuntimeStores,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    stores = InMemoryRuntimeStores()
-    runs = RunActivities(ActivityContext(stores=stores, resolve_agent=static_agents({})))
     chair = SandboxAccess("author-chair", writable=["objects/chair"])
-    await runs.start_run(StartRunInput("author", "chair", "r1", None, sandbox_access=chair))
-    # A later start (a restart, a replay) without it keeps what was recorded.
-    await runs.start_run(StartRunInput("author", "chair", "r2", None))
+    await stores.threads.get_or_create("author", "chair", ThreadLinks(sandbox_access=chair))
+    # A later message without it, or with another, keeps what was recorded.
+    await stores.threads.get_or_create("author", "chair")
+    await stores.threads.get_or_create("author", "chair", ThreadLinks(sandbox_access=_DEFAULT))
     await stores.threads.get_or_create("author", "plain")
     assert (await stores.threads.get("author", "chair")).sandbox_access == chair
     assert await _context_access(stores, "chair", monkeypatch) == chair

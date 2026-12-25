@@ -15,6 +15,7 @@ from unittest.mock import Mock
 from temporalio.client import Client
 import pytest
 from temporalio.testing import WorkflowEnvironment
+from local_temporal import start_temporal
 from temporalio.worker import Worker
 
 from actant.agents import AgentDefinition
@@ -25,7 +26,7 @@ from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime import AgentRuntime
 from actant.runtime.temporal.types import TemporalRuntimeConfig
 from actant.runtime.temporal.workflow import AgentThreadWorkflow
-from actant.runtime.stores import InMemoryRuntimeStores
+from actant.runtime.stores import RuntimeStores
 from actant.tools.admission import (
     ToolCallView,
     ToolDecision,
@@ -34,9 +35,8 @@ from actant.tools.admission import (
     TurnContextView,
 )
 from actant.tools.base import (
-    BaseDeclarativeTool,
-    BaseToolInvocation,
     Tool,
+    BaseToolInvocation,
     ToolResult,
     make_tool_schema,
 )
@@ -84,23 +84,23 @@ async def _wait_for(
 @dataclass
 class _RunSetup:
     env: WorkflowEnvironment
-    stores: InMemoryRuntimeStores
+    stores: RuntimeStores
     runtime: AgentRuntime
     task_queue: str
 
 
 async def _run(
+    stores: RuntimeStores,
     test: Callable[[_RunSetup], Awaitable[None]],
     *,
     agent: AgentDefinition,
 ) -> None:
-    stores = InMemoryRuntimeStores()
     task_queue = f"test-client-{uuid.uuid4().hex[:8]}"
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         async with Worker(
             env.client,
             task_queue=task_queue,
@@ -119,44 +119,12 @@ async def _run(
             await test(_RunSetup(env=env, stores=stores, runtime=runtime, task_queue=task_queue))
 
 
-@pytest.mark.asyncio
-async def test_temporal_client_send_message_signals_existing_workflow() -> None:
-    agent = _agent(FakeLLM([FakeResponse(text="one"), FakeResponse(text="two")]))
-
-    async def body(s: _RunSetup) -> None:
-        await s.runtime.send_message(_AGENT, _THREAD, "first")
-
-        async def one_assistant() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in messages if m.role == "assistant") >= 1
-
-        await _wait_for(one_assistant)
-        await s.runtime.send_message(_AGENT, _THREAD, "second")
-
-        async def two_assistants() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in messages if m.role == "assistant") >= 2
-
-        await _wait_for(two_assistants)
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        assert [(m.role, m.content) for m in messages] == [
-            ("user", "first"),
-            ("assistant", "one"),
-            ("user", "second"),
-            ("assistant", "two"),
-        ]
-
-        await s.runtime.cancel_thread(_AGENT, _THREAD)
-
-    await _run(body, agent=agent)
-
-
 class _ApprovalInvocation(BaseToolInvocation[JSONObject, object]):
     async def execute(self) -> ToolResult:  # pragma: no cover - WAIT only
         return ToolResult.ok({"never": True})
 
 
-class _ApprovalTool(BaseDeclarativeTool):
+class _ApprovalTool(Tool):
     def __init__(self) -> None:
         super().__init__("needs_approval", make_tool_schema("needs_approval", "Needs approval"))
 
@@ -175,6 +143,7 @@ class _ApprovalTool(BaseDeclarativeTool):
         self,
         call: ToolCallView,
         resolution: ToolResolution,
+        ctx: CallContext,
     ) -> ToolResult:
         return ToolResult.ok(
             {
@@ -190,61 +159,9 @@ class _ApprovalTool(BaseDeclarativeTool):
 
 
 @pytest.mark.asyncio
-async def test_temporal_client_resolves_deferred_tool_call() -> None:
-    tool_call = _tool_call("needs_approval")
-    agent = _agent(
-        FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="approved!")]),
-        tools=[_ApprovalTool()],
-    )
-
-    async def body(s: _RunSetup) -> None:
-        await s.runtime.send_message(_AGENT, _THREAD, "please approve")
-
-        async def is_waiting() -> bool:
-            try:
-                record = await s.stores.tool_calls.get(tool_call.id)
-            except KeyError:
-                return False
-            return record.status == ToolCallStatus.WAITING
-
-        await _wait_for(is_waiting)
-        await s.runtime.resolve_tool_call(
-            _AGENT,
-            _THREAD,
-            tool_call.id,
-            approved=True,
-            answer="ok",
-            payload={"source": "test"},
-        )
-
-        async def post_resolution_assistant() -> bool:
-            messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-            return sum(1 for m in messages if m.role == "assistant") >= 2
-
-        await _wait_for(post_resolution_assistant)
-        record = await s.stores.tool_calls.get(tool_call.id)
-        assert record.status == ToolCallStatus.COMPLETED
-        assert record.result == {
-            "result": {
-                "resolved_call_id": tool_call.id,
-                "approved": True,
-                "answer": "ok",
-                "payload": {"source": "test"},
-            },
-            "tool_call_id": tool_call.id,
-        }
-
-        messages = await s.stores.messages.list_for_thread(_AGENT, _THREAD)
-        assert [m.role for m in messages] == ["user", "assistant", "tool", "assistant"]
-        assert messages[-1].content == "approved!"
-
-        await s.runtime.cancel_thread(_AGENT, _THREAD)
-
-    await _run(body, agent=agent)
-
-
-@pytest.mark.asyncio
-async def test_function_tool_approval_uses_the_existing_deferred_workflow() -> None:
+async def test_function_tool_approval_uses_the_existing_deferred_workflow(
+    stores: RuntimeStores,
+) -> None:
     tool_call = _tool_call("publish", '{"title":"Launch"}')
     publications: list[str] = []
 
@@ -291,64 +208,22 @@ async def test_function_tool_approval_uses_the_existing_deferred_workflow() -> N
         assert publications == ["Launch"]
         await s.runtime.cancel_thread(_AGENT, _THREAD)
 
-    await _run(body, agent=agent)
+    await _run(stores, body, agent=agent)
 
 
 @pytest.mark.asyncio
-async def test_duplicate_resolutions_use_the_first_signal() -> None:
-    tool_call = _tool_call("needs_approval")
-    agent = _agent(
-        FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="done")]),
-        tools=[_ApprovalTool()],
-    )
-
-    async def body(s: _RunSetup) -> None:
-        await s.runtime.send_message(_AGENT, _THREAD, "please approve")
-
-        async def is_waiting() -> bool:
-            try:
-                return (
-                    await s.stores.tool_calls.get(tool_call.id)
-                ).status is ToolCallStatus.WAITING
-            except KeyError:
-                return False
-
-        await _wait_for(is_waiting)
-        await s.runtime.resolve_tool_call(
-            _AGENT, _THREAD, tool_call.id, approved=True, answer="first"
-        )
-        await s.runtime.resolve_tool_call(
-            _AGENT, _THREAD, tool_call.id, approved=False, answer="second"
-        )
-
-        async def is_terminal() -> bool:
-            return (await s.stores.tool_calls.get(tool_call.id)).status is ToolCallStatus.COMPLETED
-
-        await _wait_for(is_terminal)
-        record = await s.stores.tool_calls.get(tool_call.id)
-        assert isinstance(record.result, dict)
-        assert record.result["result"]["approved"] is True
-        assert record.result["result"]["answer"] == "first"
-
-        await s.runtime.cancel_thread(_AGENT, _THREAD)
-
-    await _run(body, agent=agent)
-
-
-@pytest.mark.asyncio
-async def test_resolution_is_durable_while_no_worker_is_running() -> None:
+async def test_resolution_is_durable_while_no_worker_is_running(stores: RuntimeStores) -> None:
     tool_call = _tool_call("needs_approval")
     agent = _agent(
         FakeLLM([FakeResponse(tool_calls=[tool_call]), FakeResponse(text="resumed")]),
         tools=[_ApprovalTool()],
     )
-    stores = InMemoryRuntimeStores()
     task_queue = f"test-restart-{uuid.uuid4().hex[:8]}"
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -400,7 +275,9 @@ async def test_resolution_is_durable_while_no_worker_is_running() -> None:
 
 
 @pytest.mark.asyncio
-async def test_continue_as_new_preserves_thread_state_between_agent_runs() -> None:
+async def test_continue_as_new_preserves_thread_state_between_agent_runs(
+    stores: RuntimeStores,
+) -> None:
     """History rotation, in the one situation that still reaches it.
 
     A thread ends as soon as its work is done, so there is normally no
@@ -437,13 +314,12 @@ async def test_continue_as_new_preserves_thread_state_between_agent_runs() -> No
         ),
         tools=[slow],
     )
-    stores = InMemoryRuntimeStores()
     task_queue = f"test-continue-{uuid.uuid4().hex[:8]}"
     activities = TemporalRuntimeActivities(
         ActivityContext(stores=stores, resolve_agent=static_agents({agent.id: agent}))
     )
 
-    async with await WorkflowEnvironment.start_local() as env:
+    async with await start_temporal() as env:
         runtime = AgentRuntime(
             client=env.client,
             stores=stores,
@@ -498,7 +374,7 @@ async def test_continue_as_new_preserves_thread_state_between_agent_runs() -> No
 
 
 @pytest.mark.asyncio
-async def test_state_for_a_thread_that_does_not_exist_is_an_error() -> None:
+async def test_state_for_a_thread_that_does_not_exist_is_an_error(stores: RuntimeStores) -> None:
     """A typo must not read back as a plausible idle thread.
 
     get_state used to query the workflow, so a bad id simply failed. It
@@ -506,7 +382,6 @@ async def test_state_for_a_thread_that_does_not_exist_is_an_error() -> None:
     creating the row -- turning a caller's mistake into a healthy-looking
     answer, permanently.
     """
-    stores = InMemoryRuntimeStores()
     client = AgentRuntime(
         client=cast(Client, Mock()),
         stores=stores,

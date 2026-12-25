@@ -32,6 +32,10 @@ class RateLimitConfig:
     tokens_per_minute: int
     requests_per_minute: int
 
+    def __post_init__(self) -> None:
+        if self.tokens_per_minute < 1 or self.requests_per_minute < 1:
+            raise ValueError("a rate limit must allow at least one token and one request")
+
 
 class RateLimiter:
     """Sliding-window rate limiter for tokens/min + requests/min."""
@@ -62,7 +66,11 @@ class RateLimiter:
                 self._evict(now)
                 tokens_in_window = sum(t for _, t in self._token_window)
                 requests_in_window = len(self._request_window)
-                fits_tokens = tokens_in_window + estimated <= self._config.tokens_per_minute
+                # One larger than a whole minute's budget never fits: it goes once alone.
+                fits_tokens = (
+                    not self._token_window
+                    or tokens_in_window + estimated <= self._config.tokens_per_minute
+                )
                 fits_requests = requests_in_window < self._config.requests_per_minute
                 if fits_tokens and fits_requests:
                     self._token_window.append((now, estimated))

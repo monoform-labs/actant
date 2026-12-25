@@ -13,16 +13,15 @@ from actant.infra.sandbox.base import (
     Entry,
     ExecResult,
     Sandbox,
+    SandboxKeeper,
     SandboxProvider,
     SandboxSpec,
-    Storage,
 )
 from actant.infra.sandbox.processes import host_function, on_host
 from actant.infra.sandbox.protocol import (
     Image,
     InlineSource,
     ServiceConfig,
-    StorageStatus,
 )
 from actant.infra.sandbox.local import LocalSandbox, LocalSandboxProvider
 from actant.infra.sandbox.service import (
@@ -49,12 +48,11 @@ __all__ = [
     "Runner",
     "Sandbox",
     "SandboxAccess",
+    "SandboxKeeper",
     "SandboxProvider",
     "SandboxRunner",
     "SandboxSpec",
     "ServiceConfig",
-    "Storage",
-    "StorageStatus",
     "call_host",
     "host_function",
     "on_host",

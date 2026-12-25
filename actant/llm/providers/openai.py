@@ -2,17 +2,20 @@
 
 from __future__ import annotations
 
-import json
 import asyncio
 import logging
 import random
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
 import openai
-from openai.types.responses import Response
+from openai.lib.streaming.responses import (
+    AsyncResponseStream,
+    ResponseStreamEvent,
+)
+from openai.types.responses import Response, ResponseErrorEvent
 from openai.types.responses.response_create_params import (
     ResponseCreateParamsBase,
 )
@@ -23,6 +26,7 @@ from openai.types.shared_params.reasoning import Reasoning
 
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock
 from actant.core import JSONObject
+from actant.llm.arguments import parse_arguments
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -344,7 +348,6 @@ class OpenAIProvider:
         params: RequestParams,
         listener: "StreamListener | None",
     ) -> tuple[Message, int]:
-        tool_stream_state = _OpenAIToolStreamState()
         manager = self.client.responses.stream(**params)
         # Each bound is a nested ``asyncio.timeout``, never ``asyncio.wait_for``: on
         # Python 3.11, ``wait_for`` returns the inner result when the turn budget's
@@ -353,103 +356,81 @@ class OpenAIProvider:
         async with asyncio.timeout(self.idle_s):
             stream = await manager.__aenter__()
         try:
-            events = stream.__aiter__()
-            whitespace = 0
-            arguments = ""
-            open_call: tuple[str | None, str | None] = (None, None)
-            emitting = False
-            # A gateway may fail a filtered request with ``response.failed`` (no error), then an
-            # ``error`` event naming why: the failure is raised at that event or stream end.
-            failed: Response | None = None
-            while True:
-                # Idle bounds follow the Responses streaming contract: while a
-                # message or function_call item is open the model is emitting
-                # tokens, so a silence longer than ``idle_s`` is a dead stream.
-                # Outside an open output item the server is queued or reasoning,
-                # which emits no events until a summary or item arrives, so the
-                # longer ``reasoning_idle_s`` applies.
-                gap = self.idle_s if emitting else self.reasoning_idle_s
-                try:
-                    async with asyncio.timeout(gap):
-                        event = await anext(events)
-                except StopAsyncIteration:
-                    break
-                if failed is not None and event.type != "error":
-                    continue
-                if listener is not None and listener.cancel_requested():
-                    raise StreamCancelled
-                if event.type == "response.output_item.added":
-                    emitting = event.item.type in ("message", "function_call")
-                    if event.item.type == "function_call":
-                        # remembered here, not from the listener's state: a completion with
-                        # no listener still has to be able to salvage a stalled call below
-                        open_call = (
-                            getattr(event.item, "call_id", None),
-                            getattr(event.item, "name", None),
-                        )
-                        arguments = ""
-                elif event.type == "response.output_item.done":
-                    emitting = False
-                elif event.type == "error":
-                    if event.code == "content_policy_violation":
-                        raise ContentBlocked(event.message)
-                    raise StreamInterrupted(
-                        f"stream error {event.code}: {event.message}",
-                        retryable=event.code in _TRANSIENT_CODES,
-                    )
-                elif event.type == "response.failed" and event.response.error is None:
-                    failed = event.response
-                elif event.type == "response.failed" or event.type == "response.incomplete":
-                    raise _unfinished(event.response)
-                elif event.type == "response.function_call_arguments.delta":
-                    delta = event.delta or ""
-                    arguments += delta
-                    whitespace = (
-                        whitespace + len(delta)
-                        if not delta.strip()
-                        else len(delta) - len(delta.rstrip())
-                    )
-                    if whitespace >= 300:
-                        # The model wrote every argument and then streamed whitespace instead
-                        # of stopping. When what it wrote is already one complete object, that
-                        # is the call: take it rather than spend a turn asking again. Arguments
-                        # cut mid-string (a file's content) are genuinely unfinished and retry.
-                        whole = _whole_arguments(arguments)
-                        call_id, name = open_call
-                        if whole is not None and call_id and name:
-                            return (
-                                Message(
-                                    role="assistant",
-                                    tool_calls=[
-                                        ToolCall(
-                                            id=call_id,
-                                            function=ToolCallFunction(name=name, arguments=whole),
-                                        )
-                                    ],
-                                ),
-                                0,
-                            )
-                        raise StreamInterrupted(
-                            "tool arguments contain 300 consecutive whitespace characters",
-                            retryable=True,
-                        )
-                if listener is None:
-                    continue
-                await _forward_stream_event(event, listener, tool_stream_state)
-            if failed is not None:
-                raise _unfinished(failed)
-            try:
-                async with asyncio.timeout(self.idle_s):
-                    response = await stream.get_final_response()
-            except RuntimeError as error:
-                raise StreamInterrupted(
-                    "stream closed without response.completed", retryable=True
-                ) from error
-            if response.status != "completed":
-                raise _unfinished(response)
+            answer = await self._read_stream(stream, listener)
         finally:
             await manager.__aexit__(None, None, None)
+        if isinstance(answer, ToolCall):
+            return Message(role="assistant", tool_calls=[answer]), 0
+        return await self._answer(answer, listener)
 
+    async def _read_stream(
+        self, stream: AsyncResponseStream[None], listener: "StreamListener | None"
+    ) -> Response | ToolCall:
+        """The completed response, or the one tool call its stream stalled in."""
+        tool_stream_state = _OpenAIToolStreamState()
+        events = stream.__aiter__()
+        stalled = _StalledCall()
+        emitting = False
+        # A gateway may fail a filtered request with ``response.failed`` (no error), then an
+        # ``error`` event naming why: the failure is raised at that event or stream end.
+        failed: Response | None = None
+        while (event := await self._next_event(events, emitting)) is not None:
+            if failed is not None and event.type != "error":
+                continue
+            if listener is not None and listener.cancel_requested():
+                raise StreamCancelled
+            if event.type == "response.output_item.added":
+                emitting = event.item.type in ("message", "function_call")
+                if event.item.type == "function_call":
+                    stalled.open(event.item, event.output_index)
+            elif event.type == "response.output_item.done":
+                emitting = False
+                stalled.close(event.output_index)
+            elif event.type == "error":
+                raise _stream_error(event)
+            elif event.type == "response.failed" and event.response.error is None:
+                failed = event.response
+            elif event.type == "response.failed" or event.type == "response.incomplete":
+                raise _unfinished(event.response)
+            elif event.type == "response.function_call_arguments.delta":
+                call = stalled.feed(event.item_id, event.output_index, event.delta or "")
+                if call is not None:
+                    return call
+            if listener is not None:
+                await _forward_stream_event(event, listener, tool_stream_state)
+        if failed is not None:
+            raise _unfinished(failed)
+        return await self._completed(stream)
+
+    async def _next_event(
+        self, events: AsyncIterator[ResponseStreamEvent[None]], emitting: bool
+    ) -> ResponseStreamEvent[None] | None:
+        """The next event, or ``None`` at the stream's end.
+
+        Idle bounds follow the Responses streaming contract: while a message or
+        function_call item is open the model is ``emitting`` tokens, so a silence longer
+        than ``idle_s`` is a dead stream. Outside one the server is queued or reasoning,
+        which emits no events until a summary or item arrives, so the longer
+        ``reasoning_idle_s`` applies."""
+        async with asyncio.timeout(self.idle_s if emitting else self.reasoning_idle_s):
+            return await anext(events, None)
+
+    async def _completed(self, stream: AsyncResponseStream[None]) -> Response:
+        try:
+            async with asyncio.timeout(self.idle_s):
+                response = await stream.get_final_response()
+        except RuntimeError as error:
+            raise StreamInterrupted(
+                "stream closed without response.completed", retryable=True
+            ) from error
+        if response.status != "completed":
+            raise _unfinished(response)
+        return response
+
+    async def _answer(
+        self, response: Response, listener: "StreamListener | None"
+    ) -> tuple[Message, int]:
+        """The response as a message, and the tokens the server counted for it."""
         text = ""
         thought = ""
         tool_calls: list[ToolCall] = []
@@ -531,6 +512,14 @@ class ContentBlocked(StreamInterrupted):
 
 # Response and stream error codes worth another attempt; the rest describe the request.
 _TRANSIENT_CODES = frozenset({"server_error", "rate_limit_exceeded"})
+
+
+def _stream_error(event: ResponseErrorEvent) -> Exception:
+    if event.code == "content_policy_violation":
+        return ContentBlocked(event.message)
+    return StreamInterrupted(
+        f"stream error {event.code}: {event.message}", retryable=event.code in _TRANSIENT_CODES
+    )
 
 
 def _unfinished(response: Response) -> StreamInterrupted:
@@ -760,23 +749,48 @@ def _usage_int(usage: object, field: str) -> int | None:
         return None
 
 
-def _whole_arguments(text: str) -> str | None:
-    """`text` as one compact JSON object when it already is one, else None.
+class _StalledCall:
+    """Recover only one complete function call stalled on trailing whitespace."""
 
-    gpt-6-astra writes every argument of a call and then streams whitespace instead of
-    stopping, several times per authoring round. What it wrote is the call, so taking it
-    saves a turn. Only the closing brace may be missing: arguments cut inside a string (a
-    file's content in a write) are genuinely unfinished and must be asked for again.
-    """
+    def __init__(self) -> None:
+        self.calls = 0
+        self.index: int | None = None
+        self.item_id: str | None = None
+        self.call_id: str | None = None
+        self.name: str | None = None
+        self.arguments: list[str] = []
+        self.whitespace = 0
 
-    body = text.strip().rstrip(",")
-    if not body.startswith("{"):
-        return None
-    for candidate in (body, body + "}"):
-        try:
-            parsed = json.loads(candidate)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(parsed, dict):
-            return json.dumps(parsed, separators=(",", ":"))
-    return None
+    def open(self, item: object, index: int) -> None:
+        self.calls += 1
+        self.index = index
+        self.item_id = getattr(item, "id", None)
+        self.call_id = getattr(item, "call_id", None)
+        self.name = getattr(item, "name", None)
+        self.whitespace = 0
+        self.arguments = [getattr(item, "arguments", "") or ""]
+
+    def close(self, index: int) -> None:
+        if self.index == index:
+            self.index = None
+
+    def feed(self, item_id: str, index: int, delta: str) -> ToolCall | None:
+        if index != self.index or not item_id or item_id != self.item_id:
+            self.index = None
+        self.arguments.append(delta)
+        self.whitespace = (
+            self.whitespace + len(delta) if not delta.strip() else len(delta) - len(delta.rstrip())
+        )
+        if self.whitespace < 300:
+            return None
+        if self.calls == 1 and self.index is not None and self.call_id and self.name:
+            body = "".join(self.arguments).rstrip(" \r\n\t")
+            try:
+                parse_arguments(body)
+            except ValueError:
+                pass
+            else:
+                return ToolCall(self.call_id, ToolCallFunction(self.name, body))
+        raise StreamInterrupted(
+            "tool arguments contain 300 consecutive whitespace characters", retryable=True
+        )

@@ -15,14 +15,16 @@ id of the sandbox it runs in, and this module knows nothing of threads.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
+import logging
 import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from actant.infra.sandbox.base import Sandbox, SandboxProvider, SandboxSpec
-from actant.infra.sandbox.store import SandboxStore, spec_to_json
+from actant.infra.sandbox.base import Sandbox, SandboxKeeper, SandboxProvider, SandboxSpec
+from actant.infra.sandbox.store import SandboxRecord, SandboxStore, spec_to_json
+
+logger = logging.getLogger(__name__)
 
 # How long a verified handle is served without asking the backend again. A
 # backend reclaims a sandbox after minutes idle, so one verified seconds ago
@@ -40,8 +42,16 @@ class _Verified:
 
 
 class SandboxRegistry:
-    def __init__(self, providers: Mapping[str, SandboxProvider], store: SandboxStore) -> None:
+    def __init__(
+        self,
+        providers: Mapping[str, SandboxProvider],
+        store: SandboxStore,
+        *,
+        keepers: Mapping[str, SandboxKeeper] | None = None,
+    ) -> None:
+        """``keepers`` are by backend, as ``providers`` are; most have none."""
         self._providers = dict(providers)
+        self._keepers = dict(keepers or {})
         self._store = store
         self._live: dict[str, _Verified] = {}
         # The spec this process last saw recorded per sandbox, as JSON: an owner's open with
@@ -83,6 +93,11 @@ class SandboxRegistry:
         if (live := self._verified(sandbox_id)) is not None:
             return live
         return await self._shared(sandbox_id, None, None)
+
+    async def live(self, sandbox_id: str) -> Sandbox | None:
+        """The sandbox if it is running now, never opening one."""
+        record = await self._store.get(sandbox_id)
+        return None if record is None else await self._running(record)
 
     async def spec(self, sandbox_id: str) -> SandboxSpec:
         """The spec recorded with the sandbox (without its ``image``)."""
@@ -127,46 +142,61 @@ class SandboxRegistry:
             del self._resolving[task_key]
 
     async def _resolve(self, sandbox_id: str, spec: SandboxSpec | None) -> Sandbox:
-        while True:
-            # The recorded id, not a cached one: another worker may have replaced it.
+        """The recorded sandbox, or a new one if there is none its backend still has. When
+        another worker records one first, that one is used and ours is closed."""
+        if spec is None:
             record = await self._store.get(sandbox_id)
-            if record is not None:
-                use = spec if spec is not None else record.spec
-            elif spec is not None:
-                use = spec
-            else:
-                raise KeyError(f"no sandbox is open under {sandbox_id!r}")
-            provider = self.provider(use.backend)
-            expected = record.provider_id if record is not None else None
-            sandbox = None
-            if record is not None:
-                with contextlib.suppress(KeyError):
-                    sandbox = await provider.attach(use, record.provider_id)
-            if sandbox is not None and record is not None:
-                if spec is not None and _json(spec) != _json(record.spec):
-                    held = await self._store.claim(
-                        sandbox_id, expected=expected, provider_id=record.provider_id, spec=spec
-                    )
-                    if held is None or held.provider_id != record.provider_id:
-                        continue  # replaced or closed meanwhile: look again
-                return self._keep(sandbox_id, sandbox, use)
-            opened = await provider.open(use, sandbox_id=sandbox_id)
-            try:
-                held = await self._store.claim(
-                    sandbox_id, expected=expected, provider_id=opened.id, spec=use
-                )
-            except asyncio.CancelledError:
-                with contextlib.suppress(Exception):
-                    await asyncio.shield(opened.close())
-                raise
-            if held is None or held.provider_id != opened.id:
-                # Another worker recorded one first, or the owner closed it: drop ours.
-                with contextlib.suppress(Exception):
-                    await opened.close()
-                if held is None and spec is None:
-                    raise KeyError(f"sandbox {sandbox_id} was closed while it was reopened")
-                continue
+        else:
+            record = await self._store.reserve(sandbox_id, spec)
+        if record is None:
+            raise KeyError(f"no sandbox is open under {sandbox_id!r}")
+        use = spec or record.spec
+        if (live := await self._adopt(record, spec)) is not None:
+            return live
+        if record.provider_id is not None:
+            logger.warning("sandbox %s is gone: another is opened in its place", sandbox_id)
+        opened = await self.provider(use.backend).open(use, sandbox_id=sandbox_id)
+        keeper = self._keepers.get(use.backend)
+        try:
+            if keeper is not None:
+                await keeper.fill(sandbox_id, opened)
+            held = await self._store.claim(
+                sandbox_id,
+                expected=record.provider_id,
+                provider_id=opened.id,
+                spec=use,
+            )
+        except BaseException:  # unrecorded, nothing else would ever close it
+            await asyncio.shield(_discard(opened))
+            raise
+        if held is not None and held.provider_id == opened.id:
             return self._keep(sandbox_id, opened, use)
+        await _discard(opened)
+        if held is not None and (live := await self._adopt(held, spec)) is not None:
+            return live
+        raise KeyError(f"sandbox {sandbox_id} was closed or replaced while it was opened")
+
+    async def _adopt(self, record: SandboxRecord, spec: SandboxSpec | None) -> Sandbox | None:
+        """The recorded sandbox, its owner's new ``spec`` recorded with it. None when none is
+        open yet, its backend no longer has it, or it was closed or replaced meanwhile."""
+        if record.provider_id is None:
+            return None
+        use = spec or record.spec
+        provider = self.provider(use.backend)
+        try:
+            sandbox = await provider.attach(use, record.provider_id)
+        except KeyError:
+            return None
+        if _json(use) != _json(record.spec):
+            held = await self._store.claim(
+                record.sandbox_id,
+                expected=record.provider_id,
+                provider_id=record.provider_id,
+                spec=use,
+            )
+            if held is None or held.provider_id != record.provider_id:
+                return None
+        return self._keep(record.sandbox_id, sandbox, use)
 
     def _keep(self, sandbox_id: str, sandbox: Sandbox, spec: SandboxSpec) -> Sandbox:
         self._live[sandbox_id] = _Verified(sandbox, time.monotonic())
@@ -174,13 +204,11 @@ class SandboxRegistry:
         return sandbox
 
     async def close(self, sandbox_id: str) -> None:
-        """For the sandbox's owner: its record forgotten, and the sandbox stopped wherever it was
-        opened (attached by its recorded id when this process holds no handle).
+        """For the sandbox's owner: stop it wherever it was opened, then forget its record.
 
-        The record is forgotten first and the close never raises: a sandbox the backend
-        already reclaimed must not keep a cancellation retrying. An in-flight resolve is
-        cancelled and forgotten, and waited for at most :data:`CANCEL_WAIT_S` while it
-        terminates what it was opening: an open that never finishes must not hold the close.
+        One its backend already reclaimed is closed. A close that fails raises with the
+        record kept, so it can be made again. An in-flight resolve is cancelled, and waited
+        for at most :data:`CANCEL_WAIT_S` while it terminates what it was opening.
         """
         resolving = [
             self._resolving.pop(task_key)
@@ -193,18 +221,39 @@ class SandboxRegistry:
         for task in resolving:
             if task.done() and not task.cancelled():
                 task.exception()  # retrieved: its callers already saw it
-        record = await self._store.get(sandbox_id)
-        await self._store.forget(sandbox_id)
         self._recorded.pop(sandbox_id, None)
-        verified = self._live.pop(sandbox_id, None)
-        sandboxes = [verified.sandbox] if verified is not None else []
-        if record is not None and record.provider_id not in {s.id for s in sandboxes}:
-            with contextlib.suppress(Exception):
-                provider = self.provider(record.spec.backend)
-                sandboxes.append(await provider.attach(record.spec, record.provider_id))
-        for sandbox in sandboxes:
-            with contextlib.suppress(Exception):
-                await sandbox.close()
+        self._live.pop(sandbox_id, None)
+        record = await self._store.get(sandbox_id)
+        if record is not None and record.provider_id is None:
+            if await self._store.forget(sandbox_id, provider_id=None):
+                return  # whoever is opening it finds no record, and closes what it opened
+            record = await self._store.get(sandbox_id)
+        if record is None or record.provider_id is None:
+            return
+        if (sandbox := await self._running(record)) is not None:
+            if (keeper := self._keepers.get(record.spec.backend)) is not None:
+                await keeper.keep(sandbox_id, sandbox)
+            await sandbox.close()
+        else:
+            logger.warning("sandbox %s was gone before it was closed: nothing kept", sandbox_id)
+        await self._store.forget(sandbox_id, provider_id=record.provider_id)
+
+    async def _running(self, record: SandboxRecord) -> Sandbox | None:
+        if record.provider_id is None:
+            return None
+        try:
+            return await self.provider(record.spec.backend).attach(record.spec, record.provider_id)
+        except KeyError:  # its backend already reclaimed it
+            return None
+
+
+async def _discard(sandbox: Sandbox) -> None:
+    """Close a sandbox opened here that lost its id to another. Nothing records it, so one
+    that cannot be closed runs until its backend's idle timeout."""
+    try:
+        await sandbox.close()
+    except Exception:  # noqa: BLE001 -- the caller goes on with the sandbox that won
+        logger.warning("a surplus sandbox was not closed: %r", sandbox, exc_info=True)
 
 
 def _json(spec: SandboxSpec) -> str:

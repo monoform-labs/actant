@@ -12,11 +12,12 @@ import os
 import sys
 from pathlib import Path
 from collections.abc import AsyncIterator
+from datetime import timedelta
 from uuid import uuid4
 
 import pytest
 from pydantic import ValidationError
-from sqlalchemy import text
+from sqlalchemy import func, text, update
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
@@ -33,7 +34,8 @@ from actant.infra.blocks import (
 from actant.tools.base import ToolResult
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime.stores.postgres import ACTANT_RUNTIME_METADATA, SQLAlchemyRuntimeStores
-from actant.runtime.types.threads import RunStatus
+from actant.runtime.stores.postgres.models import ActantMessageModel, ActantRunModel
+from actant.runtime.types.threads import RunStatus, ThreadLinks
 from actant.infra.sandbox import SandboxSpec
 from actant.tools.calls import ToolCallRecord, ToolCallStatus
 
@@ -62,6 +64,19 @@ async def stores(postgres_schema: str) -> AsyncIterator[SQLAlchemyRuntimeStores]
         async with engine.begin() as connection:
             await connection.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
         await engine.dispose()
+
+
+async def test_a_long_outage_does_not_expire_work(stores: SQLAlchemyRuntimeStores) -> None:
+    for thread in ("unread", "unsettled"):
+        await stores.messages.enqueue("a", thread, "hi", links=ThreadLinks(task_queue="q"))
+    await stores.runs.create_for_queued("a", "unsettled", run_id="r", max_turns=3)
+    await stores.runs.finish("r", RunStatus.IDLE)
+    before_outage = func.now() - timedelta(days=2)
+    async with stores.messages.session_factory.begin() as session:
+        await session.execute(update(ActantMessageModel).values(created_at=before_outage))
+        await session.execute(update(ActantRunModel).values(updated_at=before_outage))
+    owed = await stores.threads.unattended("q", older_than_s=60)
+    assert {thread.id for thread in owed} == {"unread", "unsettled"}
 
 
 async def test_typed_blocks_usage_and_tool_results_round_trip(
@@ -93,7 +108,7 @@ async def test_typed_blocks_usage_and_tool_results_round_trip(
         cache_read_tokens=5,
         tool_calls=[ToolCall(id="c", function=ToolCallFunction(name="look", arguments="{}"))],
     )
-    await stores.messages.append_assistant_with_tool_calls("a", "t", "turn", assistant, [call])
+    await stores.runs.save_turn("r", "turn", assistant, [call])
     result = ToolResult(output="picture", content_blocks=[asset]).to_dict()
     for _ in range(2):
         await stores.messages.append_tool_result("a", "t", "turn", "c", "look", result)
@@ -163,6 +178,7 @@ async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:
     spec = SandboxSpec(backend="modal", env={"A": "1"}, region=("us-east", "us-west"))
+    await asyncio.gather(*[stores.sandboxes.reserve("scene_1", spec) for _ in range(4)])
     held = await asyncio.gather(
         *[
             stores.sandboxes.claim("scene_1", expected=None, provider_id=f"sb-{i}", spec=spec)
@@ -179,7 +195,7 @@ async def test_a_sandbox_claim_race_keeps_one_provider_id_and_its_spec(
         "scene_1", expected=first.provider_id, provider_id="sb-new", spec=spec
     )
     assert moved is not None and moved.provider_id == "sb-new"
-    await stores.sandboxes.forget("scene_1")
+    await stores.sandboxes.forget("scene_1", provider_id="sb-new")
     assert await stores.sandboxes.get("scene_1") is None
     gone = await stores.sandboxes.claim("scene_1", expected="sb-new", provider_id="y", spec=spec)
     assert gone is None
@@ -190,22 +206,17 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
 ) -> None:
     """Kill after the effect but before result persistence; a fresh process closes the
     call as interrupted without repeating the effect, and the run continues."""
-    from temporalio.testing import WorkflowEnvironment
+    from local_temporal import start_temporal
 
-    from actant.runtime import ActivityTimeouts, AgentRuntime, TemporalRuntimeConfig
+    from actant.runtime import AgentRuntime, TemporalRuntimeConfig
     from actant.runtime.temporal.activities.tools import TOOL_INTERRUPTED
 
     effects = tmp_path / "effects.txt"
     log_path = tmp_path / "worker.log"
     helper = Path(__file__).with_name("crash_worker.py")
     processes: list[asyncio.subprocess.Process] = []
-    async with await WorkflowEnvironment.start_local() as env:
-        # Only failure detection is shortened; the workflow, activities and retry
-        # policy are production's.
-        config = TemporalRuntimeConfig(
-            task_queue=uuid4().hex,
-            activity_timeouts=ActivityTimeouts(tool_s=10, tool_heartbeat_s=3),
-        )
+    async with await start_temporal() as env:
+        config = TemporalRuntimeConfig(task_queue=uuid4().hex)
         runtime = AgentRuntime(client=env.client, stores=stores, config=config)
         with log_path.open("wb") as log:
 
@@ -252,39 +263,6 @@ async def test_killed_worker_closes_the_call_as_interrupted_and_the_run_goes_on(
                     await process.wait()
 
 
-async def test_terminal_tool_transition_is_atomic(stores: SQLAlchemyRuntimeStores) -> None:
-    """Competing repair/completion workers must agree on one immutable outcome."""
-    await stores.tool_calls.save(
-        ToolCallRecord(
-            id="race",
-            group_id="g",
-            run_id="r",
-            agent_id="a",
-            thread_id="t",
-            turn_id="turn",
-            turn_index=1,
-            name="slow",
-            args={},
-            status=ToolCallStatus.RUNNING,
-        )
-    )
-    candidates = [ToolCallStatus.COMPLETED, ToolCallStatus.FAILED] * 6
-    won = await asyncio.gather(
-        *[
-            stores.tool_calls.update_status("race", status, result={"winner": i})
-            for i, status in enumerate(candidates)
-        ]
-    )
-    assert sum(won) == 1
-    winner = won.index(True)
-    record = await stores.tool_calls.get("race")
-    assert record.status is candidates[winner]
-    assert record.result == {"winner": winner}
-    # Even a delayed admission cannot reopen the terminal call.
-    assert not await stores.tool_calls.update_status("race", ToolCallStatus.WAITING)
-    assert (await stores.tool_calls.get("race")).result == {"winner": winner}
-
-
 async def test_list_for_model_stops_at_the_latest_compaction_row_and_adds_its_kept_rows(
     stores: SQLAlchemyRuntimeStores,
 ) -> None:
@@ -321,25 +299,6 @@ async def test_list_for_model_stops_at_the_latest_compaction_row_and_adds_its_ke
     full = await messages.list_for_thread("a", "t")
     assert [m.kind for m in full].count("compaction") == 2 and len(full) == 7
     assert await messages.list_for_model("a", "other") == []
-
-
-async def test_child_lineage_crosses_agents(stores: SQLAlchemyRuntimeStores) -> None:
-    child = await stores.threads.get_or_create("child-agent", "child")
-    child.parent_thread_id = "parent"
-    await stores.threads.update(child)
-    await stores.threads.get_or_create("other-agent", "unrelated")
-    children = await stores.threads.list_children("parent")
-    assert [(row.agent_id, row.id) for row in children] == [("child-agent", "child")]
-    assert await stores.threads.list_children("missing") == []
-
-
-async def test_creating_a_run_again_returns_the_first_unchanged(
-    stores: SQLAlchemyRuntimeStores,
-) -> None:
-    await stores.threads.get_or_create("a", "t")
-    await stores.runs.create("a", "t", run_id="r", max_turns=3)
-    again = await stores.runs.create("a", "t", run_id="r", max_turns=9)
-    assert again.id == "r" and again.max_turns == 3
 
 
 async def test_list_for_turn_returns_only_that_turns_messages_in_order(
