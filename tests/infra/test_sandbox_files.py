@@ -1,0 +1,180 @@
+"""Files moved between a sandbox's disk and storage it holds no key to."""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import os
+from collections.abc import AsyncIterator
+from pathlib import Path
+
+import pytest
+
+from actant.infra.sandbox import files, SandboxRunner, SandboxSpec
+from actant.infra.sandbox.files import Changed, Download, Files, Listing, Upload
+from actant.infra.sandbox.local import LocalSandboxProvider
+
+
+class Bucket:
+    """Objects by url path over plain HTTP, as a signed link reaches them."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+        self.url = ""
+
+    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        verb, path, _ = (await reader.readline()).decode().split()
+        size, wanted = 0, slice(None)
+        while (line := await reader.readline()) not in (b"\r\n", b""):
+            name, _, value = line.decode().partition(":")
+            if name.lower() == "content-length":
+                size = int(value)
+            elif name.lower() == "range":
+                first, _, last = value.strip().removeprefix("bytes=").partition("-")
+                wanted = slice(int(first), int(last) + 1)
+        body, status = b"", "200 OK"
+        if verb == "PUT":
+            self.objects[path] = await reader.readexactly(size)
+        elif path in self.objects:
+            body = self.objects[path][wanted]
+        else:
+            status = "403 Forbidden"
+        tag = f'ETag: "{path}"\r\n'
+        head = (
+            f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n{tag}Connection: close\r\n\r\n"
+        )
+        writer.write(head.encode() + body)
+        await writer.drain()
+        writer.close()
+
+
+@pytest.fixture
+async def bucket() -> AsyncIterator[Bucket]:
+    made = Bucket()
+    async with await asyncio.start_server(made.serve, "127.0.0.1", 0) as server:
+        made.url = "http://127.0.0.1:%d" % server.sockets[0].getsockname()[1]
+        yield made
+
+
+def _sha(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _upload(name: str, data: bytes, *urls: str, part_size: int = 1 << 30) -> Upload:
+    return Upload(path=name, size=len(data), sha256=_sha(data), urls=[*urls], part_size=part_size)
+
+
+def test_a_listing_leaves_out_folders_and_names_what_is_not_a_file(tmp_path: Path) -> None:
+    for name in ("a.txt", "twins/art_1/b.txt", "twins/art_10/c.txt"):
+        (tmp_path / name).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / name).write_text(name)
+    os.symlink("/etc", tmp_path / "etc")
+    listed = Files(str(tmp_path)).listing(exclude=["twins/art_1"])
+    assert [(f.path, f.size, f.sha256) for f in listed.files] == [
+        ("a.txt", 5, _sha(b"a.txt")),
+        ("twins/art_10/c.txt", 18, _sha(b"twins/art_10/c.txt")),
+    ]
+    assert listed.skipped == ["etc"]
+
+
+def test_a_file_written_again_at_the_same_size_and_time_is_read_again(tmp_path: Path) -> None:
+    file, disk = tmp_path / "a", Files(str(tmp_path))
+    file.write_bytes(b"one")
+    before = disk.listing([]).files[0]
+    file.write_bytes(b"two")
+    os.utime(file, ns=(0, 0))
+    first = disk.listing([]).files[0]
+    file.write_bytes(b"six")
+    os.utime(file, ns=(0, 0))
+    assert [before.sha256, first.sha256, disk.listing([]).files[0].sha256] == [
+        _sha(b"one"),
+        _sha(b"two"),
+        _sha(b"six"),
+    ]
+
+
+async def test_files_go_out_and_come_back(tmp_path: Path, bucket: Bucket) -> None:
+    out, back = tmp_path / "out", tmp_path / "back"
+    data = {"empty": b"", "deep/er/b.bin": os.urandom(3_000_000)}
+    for name, contents in data.items():
+        (out / name).parent.mkdir(parents=True, exist_ok=True)
+        (out / name).write_bytes(contents)
+    back.mkdir()
+    (back / "empty").write_bytes(b"an older one")
+    await Files(str(out)).upload(
+        [_upload(name, contents, f"{bucket.url}/{name}") for name, contents in data.items()]
+    )
+    await Files(str(back)).download(
+        [
+            Download(path=n, size=len(d), sha256=_sha(d), url=f"{bucket.url}/{n}")
+            for n, d in data.items()
+        ]
+    )
+    assert {name: (back / name).read_bytes() for name in data} == data
+    assert not list(back.rglob(".fetch-*"))
+
+
+async def test_a_large_file_goes_out_and_comes_back_in_parts(
+    tmp_path: Path, bucket: Bucket, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    data = os.urandom(2_500_000)
+    (tmp_path / "big").write_bytes(data)
+    urls = [f"{bucket.url}/{n}" for n in range(3)]
+    tags = await Files(str(tmp_path)).upload([_upload("big", data, *urls, part_size=1_000_000)])
+    assert tags == {"big": ['"/0"', '"/1"', '"/2"']}
+    assert [len(bucket.objects[f"/{n}"]) for n in range(3)] == [1_000_000, 1_000_000, 500_000]
+    bucket.objects["/whole"] = b"".join(bucket.objects[f"/{n}"] for n in range(3))
+    monkeypatch.setattr(files, "PART", 700_000)
+    whole = Download(path="back", size=len(data), sha256=_sha(data), url=f"{bucket.url}/whole")
+    await Files(str(tmp_path)).download([whole])
+    assert (tmp_path / "back").read_bytes() == data
+
+
+@pytest.mark.parametrize("now", [b"twos", b"longer than it was"])
+async def test_a_file_written_since_it_was_listed_is_not_saved(
+    tmp_path: Path, bucket: Bucket, now: bytes
+) -> None:
+    (tmp_path / "a").write_bytes(now)
+    with pytest.raises(Changed):
+        await Files(str(tmp_path)).upload([_upload("a", b"ones", f"{bucket.url}/a")])
+
+
+async def test_a_download_with_other_contents_leaves_what_was_there(
+    tmp_path: Path, bucket: Bucket
+) -> None:
+    (tmp_path / "a").write_bytes(b"mine")
+    bucket.objects["/a"] = b"damaged"
+    with pytest.raises(Changed):
+        await Files(str(tmp_path)).download(
+            [Download(path="a", size=7, sha256=_sha(b"whole"), url=f"{bucket.url}/a")]
+        )
+    assert (tmp_path / "a").read_bytes() == b"mine"
+
+
+async def test_a_refusal_does_not_print_the_link(tmp_path: Path, bucket: Bucket) -> None:
+    wanted = Download(path="a", size=1, sha256=_sha(b""), url=f"{bucket.url}/a?Signature=secret")
+    with pytest.raises(RuntimeError, match="a: storage answered 403") as refused:
+        await Files(str(tmp_path)).download([wanted])
+    assert "secret" not in str(refused.value)
+
+
+@pytest.mark.parametrize("name", ["../a", "/etc/passwd", "a/../../b", ""])
+async def test_nothing_is_written_outside_the_folder(tmp_path: Path, name: str) -> None:
+    with pytest.raises(ValueError, match="not a path inside"):
+        await Files(str(tmp_path)).download(
+            [Download(path=name, size=1, sha256="", url="http://x")]
+        )
+
+
+async def test_a_sandbox_serves_it(tmp_path: Path) -> None:
+    spec = SandboxSpec(mount=str(tmp_path), services={"files": "actant.infra.sandbox.files:Files"})
+    sandbox = await LocalSandboxProvider().open(spec, sandbox_id="t1")
+    try:
+        await sandbox.write("a.txt", b"hello")
+        root = next(tmp_path.rglob("a.txt")).parent
+        async with SandboxRunner("files", {"root": str(root)}) as runner:
+            reply = await runner.call("listing", {"exclude": []}, key="t1", sandbox=sandbox)
+        listed = Listing.model_validate_json(reply.text)
+        assert _sha(b"hello") in [f.sha256 for f in listed.files]
+    finally:
+        await sandbox.close()

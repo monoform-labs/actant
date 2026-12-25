@@ -126,6 +126,9 @@ class Storage(StrEnum):
     #: A local disk, restored from the prefix on open and pushed back with
     #: :meth:`Sandbox.sync` -- ordinary file semantics, a few seconds behind the bucket.
     DISK_SYNC = "disk_sync"
+    #: A local disk, gone with the sandbox. No bucket and no key: the app moves its files with
+    #: the :class:`~actant.infra.sandbox.files.Files` service.
+    DISK = "disk"
 
 
 @dataclass(frozen=True)
@@ -209,6 +212,8 @@ class SandboxSpec:
     region: str | tuple[str, ...] | None = None
     #: Outbound network. Off by default: turn it on only for tools that call external APIs.
     network: bool = False
+    #: Without ``network``: the only hosts it may reach.
+    hosts: tuple[str, ...] = ()
     #: Backend secret names (Modal secrets) injected into the sandbox's environment.
     secrets: tuple[str, ...] = ()
     #: Environment variables removed from commands the agent's own code runs, so a

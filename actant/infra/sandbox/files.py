@@ -1,0 +1,212 @@
+"""Files between a sandbox's disk and object storage, over links the app signed.
+
+A service (``SandboxSpec.services``) for ``disk`` storage: the app keeps the bucket's keys and
+decides what is kept where, and the sandbox is given only links to single objects. It may be
+let out to that one host (``SandboxSpec.hosts``) and no other.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import os
+import stat
+import tempfile
+from collections.abc import AsyncIterator, Coroutine, Iterable, Iterator
+from pathlib import Path
+from typing import TypeVar
+
+import httpx
+from pydantic import BaseModel
+
+#: Files, or parts of large ones, moved at once. At 128 the client's own work slows it down.
+CONCURRENCY = 64
+#: What a large object is fetched in.
+PART = 64 << 20
+CHUNK = 1 << 20
+#: Between two bytes of a transfer, not for the whole of one.
+STALLED_S = 60.0
+
+T = TypeVar("T")
+
+
+class DiskFile(BaseModel):
+    """A file on the sandbox's disk; ``path`` is relative to the folder it was listed in."""
+
+    path: str
+    size: int
+    sha256: str
+
+
+class Listing(BaseModel):
+    files: list[DiskFile]
+    #: What is there and is not a plain file: symlinks, sockets, devices.
+    skipped: list[str]
+
+
+class Upload(BaseModel):
+    """``path`` sent as it was listed. More than one of ``urls`` is a multipart upload's parts,
+    in order, each ``part_size`` bytes but the last."""
+
+    path: str
+    size: int
+    sha256: str
+    urls: list[str]
+    part_size: int
+
+
+class Download(BaseModel):
+    path: str
+    size: int
+    sha256: str
+    url: str
+
+
+class Changed(Exception):
+    """A file is not the one that was asked for."""
+
+
+class Files:
+    """``root`` holds every path given and returned."""
+
+    def __init__(self, root: str) -> None:
+        self._root = Path(root)
+        #: Each file's digest, with what changes when it is written: it is read again only then.
+        self._digests: dict[Path, tuple[tuple[int, int, int], str]] = {}
+
+    def listing(self, exclude: list[str]) -> Listing:
+        """Every file but those in the ``exclude`` folders, by path."""
+        files: list[DiskFile] = []
+        skipped: list[str] = []
+        left_out = {self._root / folder for folder in exclude}
+        for path in _walk(self._root, left_out):
+            name = path.relative_to(self._root).as_posix()
+            found = path.lstat()
+            if stat.S_ISREG(found.st_mode):
+                digest = self._digest(path, found)
+                files.append(DiskFile(path=name, size=found.st_size, sha256=digest))
+            else:
+                skipped.append(name)
+        return Listing(files=files, skipped=skipped)
+
+    async def upload(self, files: list[Upload]) -> dict[str, list[str]]:
+        """Each file's ETags, one for each of its urls. One written since it was listed raises
+        ``Changed``: what was sent is then not what its digest names."""
+        async with _transfers() as transfers:
+            tags = await _all(self._send(transfers, file) for file in files)
+        return {file.path: found for file, found in zip(files, tags, strict=True)}
+
+    async def download(self, files: list[Download]) -> None:
+        """Each file put in place whole, once its contents are the ones asked for."""
+        async with _transfers() as transfers:
+            await _all(self._fetch(transfers, file) for file in files)
+
+    def _digest(self, path: Path, found: os.stat_result) -> str:
+        written = (found.st_size, found.st_mtime_ns, found.st_ctime_ns)
+        known = self._digests.get(path)
+        if known is None or known[0] != written:
+            with path.open("rb") as file:
+                known = written, hashlib.file_digest(file, "sha256").hexdigest()
+            self._digests[path] = known
+        return known[1]
+
+    async def _send(self, transfers: _Transfers, file: Upload) -> list[str]:
+        path = self._inside(file.path)
+        starts = [number * file.part_size for number in range(len(file.urls))]
+        tags = await _all(
+            transfers.put(url, path, start, min(file.part_size, file.size - start))
+            for url, start in zip(file.urls, starts, strict=True)
+        )
+        if await asyncio.to_thread(self._digest, path, path.lstat()) != file.sha256:
+            raise Changed(f"{file.path} was written while it was being saved")
+        return tags
+
+    async def _fetch(self, transfers: _Transfers, file: Download) -> None:
+        path = self._inside(file.path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".fetch-") as aside:
+            whole = Path(aside) / path.name
+            whole.touch()
+            await _all(
+                transfers.get(file.url, whole, start, min(PART, file.size - start))
+                for start in range(0, file.size, PART)
+            )
+            if await asyncio.to_thread(self._digest, whole, whole.lstat()) != file.sha256:
+                raise Changed(f"{file.path} is stored with other contents than its digest")
+            whole.replace(path)
+
+    def _inside(self, name: str) -> Path:
+        if not name or name.startswith("/") or ".." in name.split("/"):
+            raise ValueError(f"not a path inside the folder: {name!r}")
+        return self._root / name
+
+
+class _Transfers:
+    """Parts of files, ``CONCURRENCY`` at a time however many files they are of."""
+
+    def __init__(self, client: httpx.AsyncClient) -> None:
+        self._client = client
+        self._room = asyncio.Semaphore(CONCURRENCY)
+
+    async def put(self, url: str, path: Path, start: int, size: int) -> str:
+        """``size`` bytes of ``path`` from ``start``; their ETag."""
+        async with self._room:
+            headers = {"Content-Length": str(size)}
+            reply = await self._client.put(url, content=_read(path, start, size), headers=headers)
+            _check(reply, path)
+            return reply.headers["ETag"]
+
+    async def get(self, url: str, path: Path, start: int, size: int) -> None:
+        """Those bytes of the object, written at the same place in ``path``."""
+        headers = {"Range": f"bytes={start}-{start + size - 1}"}
+        async with self._room, self._client.stream("GET", url, headers=headers) as reply:
+            _check(reply, path)
+            with path.open("r+b") as out:
+                out.seek(start)
+                async for chunk in reply.aiter_raw(CHUNK):
+                    await asyncio.to_thread(out.write, chunk)
+
+
+@contextlib.asynccontextmanager
+async def _transfers() -> AsyncIterator[_Transfers]:
+    limits = httpx.Limits(max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY)
+    async with httpx.AsyncClient(trust_env=False, limits=limits, timeout=STALLED_S) as client:
+        yield _Transfers(client)
+
+
+def _walk(folder: Path, exclude: set[Path]) -> Iterator[Path]:
+    """What is not a folder, under ``folder``. A symlink is never followed."""
+    for entry in sorted(folder.iterdir()):
+        if entry in exclude:
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            yield from _walk(entry, exclude)
+        else:
+            yield entry
+
+
+async def _read(path: Path, start: int, size: int) -> AsyncIterator[bytes]:
+    with path.open("rb") as file:
+        file.seek(start)
+        while size and (chunk := await asyncio.to_thread(file.read, min(CHUNK, size))):
+            size -= len(chunk)
+            yield chunk
+    if size:
+        raise Changed(f"{path.name} is shorter than it was")
+
+
+async def _all(work: Iterable[Coroutine[object, object, T]]) -> list[T]:
+    """The first to fail stops the rest."""
+    try:
+        async with asyncio.TaskGroup() as group:
+            tasks = [group.create_task(one) for one in work]
+    except ExceptionGroup as failed:  # the reason itself, which the caller is shown
+        raise failed.exceptions[0] from None
+    return [task.result() for task in tasks]
+
+
+def _check(reply: httpx.Response, path: Path) -> None:
+    """Without the url, which is a credential: ``raise_for_status`` would print it."""
+    if not reply.is_success:
+        raise RuntimeError(f"{path.name}: storage answered {reply.status_code}")

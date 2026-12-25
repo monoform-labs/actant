@@ -417,6 +417,18 @@ the same). Modal's `terminate`, `timeout` and `idle_timeout` kill the container
 outright, so `close` does not run on those paths. The image needs actant and
 the services' package installed.
 
+With `storage="disk"` a sandbox has no bucket and no key: the app moves its files over
+links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host in
+`SandboxSpec.hosts` (the only one it can then reach), and call:
+
+| Method | Does |
+| --- | --- |
+| `listing(exclude)` | Each file's path, size and SHA-256; a file is read again only once written |
+| `upload(files)` | Sends files to their links, large ones in parts, and returns the ETags |
+| `download(files)` | Puts files in place, each checked against its digest first |
+
+A file written between `listing` and the end of `upload` raises `Changed`: list again.
+
 Storage pushes never fail or stall a run. The host pushes after calls and every
 `SandboxSpec.sync_interval_s` (default 60) while completed calls are unpushed,
 one push at a time; a push running longer than `sync_timeout_s` (default 300)

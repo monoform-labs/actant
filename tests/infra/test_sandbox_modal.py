@@ -165,6 +165,19 @@ async def test_mount_without_service_has_no_entrypoint(
     assert (await sandbox.sync()).returncode == 0 and fake.execs == []
 
 
+async def test_disk_storage_holds_no_bucket_and_reaches_only_the_named_hosts(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    spec = SandboxSpec(backend="modal", storage=Storage.DISK, hosts=("store.example",))
+    sandbox = await provider.open(spec, sandbox_id="t1")
+    _, kw = fake.created
+    assert kw["volumes"] == {} and kw["secrets"] == [] and kw["workdir"] == DISK_PATH
+    assert kw["outbound_domain_allowlist"] == ["store.example"]
+    assert (await sandbox.sync()).returncode == 0 and fake.execs == []
+
+
 async def test_mount_storage_keeps_one_folder_of_a_local_disk_beside_read_only_mounts(
     monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
 ) -> None:

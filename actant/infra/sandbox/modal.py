@@ -1,7 +1,7 @@
 """The Modal backend: a ``modal.Sandbox`` whose files are backed by a bucket prefix.
 
 Files live in the product's object storage (S3, R2, or MinIO in development)
-under a per-sandbox prefix, in one of two ways (``SandboxSpec.storage``):
+under a per-sandbox prefix, in one of three ways (``SandboxSpec.storage``):
 
 ``"mount"``
     The prefix is mounted with ``CloudBucketMount``. Whole-file writes only (no
@@ -19,8 +19,11 @@ under a per-sandbox prefix, in one of two ways (``SandboxSpec.storage``):
     runs in the container, so the bucket keys are in the sandbox's environment;
     list them in ``scrub_env`` so agent-run code does not see them. The image
     needs s5cmd (:func:`with_s5cmd`).
+``"disk"``
+    The container's own disk and nothing else: no bucket is attached, no key is inside, and
+    the app moves files with :mod:`actant.infra.sandbox.files`.
 
-Either way a dead sandbox reopens on the same prefix, and a read-only input too large to
+With the first two a dead sandbox reopens on the same prefix. With any, a read-only input too large to
 copy can be mounted beside it (``SandboxSpec.mounts``). ``secret_name`` names a
 Modal secret holding ``AWS_ACCESS_KEY_ID`` and ``AWS_SECRET_ACCESS_KEY`` (plus
 ``AWS_REGION``: ``auto`` for R2, ``us-east-1`` for MinIO), or pass them inline as
@@ -187,9 +190,9 @@ class ModalSandboxProvider:
             )
 
         volumes = {f"{root}/{m.path}": mounted(m.source, read_only=True) for m in spec.mounts}
-        if not disk_sync:
+        if spec.storage == Storage.MOUNT:
             volumes[_at(root, spec.durable)] = mounted(self.own_location(sandbox_id))
-        elif bucket_secret is not None:
+        elif disk_sync and bucket_secret is not None:
             secrets.append(bucket_secret)
         command: list[str] = []
         probe = None
@@ -286,14 +289,15 @@ class ModalSandboxProvider:
         """
         if spec.network:
             return {}
-        if spec.storage != Storage.DISK_SYNC:
-            return {"outbound_cidr_allowlist": []}
-        bucket_host = urlsplit(self.endpoint_url or "").hostname
-        if bucket_host is None:
-            raise ValueError(
-                "disk_sync without network needs endpoint_url: s5cmd may reach only that host"
-            )
-        return {"outbound_domain_allowlist": [bucket_host]}
+        hosts = list(spec.hosts)
+        if spec.storage == Storage.DISK_SYNC:
+            bucket_host = urlsplit(self.endpoint_url or "").hostname
+            if bucket_host is None:
+                raise ValueError(
+                    "disk_sync without network needs endpoint_url: s5cmd may reach only that host"
+                )
+            hosts.append(bucket_host)
+        return {"outbound_domain_allowlist": hosts} if hosts else {"outbound_cidr_allowlist": []}
 
     def entry_config(
         self, spec: SandboxSpec, sandbox_id: str, *, size_only: bool = False
@@ -503,7 +507,7 @@ def _literal_dir(glob: str) -> str:
 
 
 def _root(spec: SandboxSpec) -> str:
-    return DISK_PATH if spec.storage == Storage.DISK_SYNC else MOUNT_PATH
+    return MOUNT_PATH if spec.storage == Storage.MOUNT else DISK_PATH
 
 
 def _at(root: str, path: str) -> str:
