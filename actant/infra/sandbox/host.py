@@ -244,6 +244,8 @@ def encode_output(output: object) -> CallResponse:
             images.append(Image(name=name, media_type=media_type, source=source, caption=caption))
         terminal = bool(getattr(output, "terminal", False))
         return CallResponse(text=text, images=images, terminal=terminal)
+    if isinstance(output, BaseModel):
+        return CallResponse(text=output.model_dump_json())
     try:
         return CallResponse(text=json.dumps(output, default=str))
     except (TypeError, ValueError):
