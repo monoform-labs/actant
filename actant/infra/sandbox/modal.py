@@ -348,8 +348,12 @@ class ModalSandbox:
         """Mounted, so files are fetched when they are read."""
         modal = importlib.import_module("modal")
         image = modal.Image.from_id(snapshot, client=self._sandbox.client)
+        target = _disk(self._check(path))
+        # one restored there before is a mount, which is neither deleted nor mounted over
+        if (await self.exec(["mountpoint", "-q", target], timeout=60)).returncode == 0:
+            await self._sandbox.unmount_image.aio(target)
         try:
-            await self._sandbox.mount_image.aio(_disk(self._check(path)), image)
+            await self._sandbox.mount_image.aio(target, image)
         except modal.exception.NotFoundError as exc:
             raise KeyError(snapshot) from exc
 
