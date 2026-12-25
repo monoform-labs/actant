@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
 
 import pytest
@@ -34,7 +34,11 @@ class Bucket:
                 wanted = slice(int(first), int(last) + 1)
         body, status = b"", "200 OK"
         if verb == "PUT":
-            self.objects[path] = await reader.readexactly(size)
+            try:
+                self.objects[path] = await reader.readexactly(size)
+            except asyncio.IncompleteReadError:  # as storage does: cut short, it is nothing
+                writer.close()
+                return
         elif path in self.objects:
             body = self.objects[path][wanted]
         else:
@@ -91,7 +95,7 @@ def test_a_listing_is_of_the_paths_asked_for_less_the_patterns_left_out(tmp_path
     # one inside another is listed once
     listed = disk.listing(unkept, paths=["room/a", "room/a/model.glb", "room/b.py"])
     assert [f.path for f in listed.files] == ["room/a/model.glb", "room/b.py"]
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(FileNotFoundError, match="nothing to list at .*gone"):
         disk.listing([], paths=["gone"])
     with pytest.raises(ValueError):
         disk.listing([], paths=["../outside"])
@@ -157,6 +161,46 @@ async def test_a_file_written_since_it_was_listed_is_not_saved(
     (tmp_path / "a").write_bytes(now)
     with pytest.raises(Changed):
         await Files(str(tmp_path)).upload([_upload("a", b"ones", f"{bucket.url}/a")])
+    assert bucket.objects == {}  # or it would be there for good, under the digest of another
+
+
+async def test_a_large_file_written_since_it_was_listed_is_not_joined(
+    tmp_path: Path, bucket: Bucket
+) -> None:
+    (tmp_path / "a").write_bytes(b"twos")
+    parts = [f"{bucket.url}/{n}" for n in range(2)]
+    with pytest.raises(Changed):
+        await Files(str(tmp_path)).upload([_upload("a", b"ones", *parts, part_size=2)])
+
+
+def test_a_folder_elsewhere_is_not_reached_through_a_symlink(tmp_path: Path) -> None:
+    root, elsewhere = tmp_path / "root", tmp_path / "elsewhere"
+    root.mkdir()
+    elsewhere.mkdir()
+    (elsewhere / "secret").write_text("x")
+    os.symlink(elsewhere, root / "link")
+    os.symlink(root, tmp_path / "way")  # the folder itself may be reached through one
+    disk = Files(str(tmp_path / "way"))
+    assert disk.listing([]).skipped == ["link"]
+    with pytest.raises(ValueError, match="through a symlink"):
+        disk.listing([], paths=["link/secret"])
+
+
+def test_what_is_deleted_while_it_is_listed_is_left_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name in ("a", "b"):
+        (tmp_path / name).write_text(name)
+    walk = files._walk
+
+    def deleting(path: Path, kept: Callable[[Path], bool]) -> Iterator[Path]:
+        for found in walk(path, kept):
+            if found.name == "a":
+                found.unlink(missing_ok=True)
+            yield found
+
+    monkeypatch.setattr(files, "_walk", deleting)
+    assert [f.path for f in Files(str(tmp_path)).listing([]).files] == ["b"]
 
 
 async def test_a_download_with_other_contents_leaves_what_was_there(

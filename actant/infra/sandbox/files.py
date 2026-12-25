@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import logging
 import os
 import stat
 import tempfile
@@ -66,16 +67,21 @@ class Files:
     """``root`` holds every path given and returned."""
 
     def __init__(self, root: str) -> None:
-        self._root = Path(root)
+        self._root = Path(root).resolve()
         #: Each file's digest, with what changes when it is written: it is read again only then.
         self._digests: dict[Path, tuple[tuple[int, int, int], str]] = {}
+        # it logs every url it asks for, and these are credentials
+        logging.getLogger("httpx").setLevel(logging.WARNING)
 
     def listing(self, exclude: list[str], paths: list[str] | None = None) -> Listing:
         """Every file, or those at ``paths`` and in the folders there. A pattern of ``exclude``
-        leaves out what it matches and all inside it; its ``*`` spans folders."""
+        leaves out what it matches and all inside it; its ``*`` spans folders. One deleted
+        meanwhile is not there; a path asked for that is not there raises."""
         files: list[DiskFile] = []
         skipped: list[str] = []
         starts = [self._root] if paths is None else [self._inside(path) for path in paths]
+        if missing := [str(path) for path in starts if not os.path.lexists(path)]:
+            raise FileNotFoundError(f"nothing to list at {', '.join(missing)}")
 
         def kept(path: Path) -> bool:
             name = path.relative_to(self._root).as_posix()
@@ -83,17 +89,18 @@ class Files:
 
         for path in dict.fromkeys(found for start in starts for found in _walk(start, kept)):
             name = path.relative_to(self._root).as_posix()
-            found = path.lstat()
-            if stat.S_ISREG(found.st_mode):
-                digest = self._digest(path, found)
-                files.append(DiskFile(path=name, size=found.st_size, sha256=digest))
-            else:
-                skipped.append(name)
+            with contextlib.suppress(FileNotFoundError):
+                found = path.lstat()
+                if stat.S_ISREG(found.st_mode):
+                    digest = self._digest(path, found)
+                    files.append(DiskFile(path=name, size=found.st_size, sha256=digest))
+                else:
+                    skipped.append(name)
         return Listing(files=files, skipped=skipped)
 
     async def upload(self, files: list[Upload]) -> dict[str, list[str]]:
         """Each file's ETags, one for each of its urls. One written since it was listed raises
-        ``Changed``: what was sent is then not what its digest names."""
+        ``Changed``: a whole file is then not stored, and its parts are not to be joined."""
         async with _transfers() as transfers:
             tags = await _all(self._send(transfers, file) for file in files)
         return {file.path: found for file, found in zip(files, tags, strict=True)}
@@ -114,10 +121,13 @@ class Files:
 
     async def _send(self, transfers: _Transfers, file: Upload) -> list[str]:
         path = self._inside(file.path)
+        if len(file.urls) == 1:
+            return [await transfers.put(file.urls[0], path, _whole(path, file), file.size)]
         starts = [number * file.part_size for number in range(len(file.urls))]
         tags = await _all(
-            transfers.put(url, path, start, min(file.part_size, file.size - start))
+            transfers.put(url, path, _read(path, start, size), size)
             for url, start in zip(file.urls, starts, strict=True)
+            for size in [min(file.part_size, file.size - start)]
         )
         if await asyncio.to_thread(self._digest, path, path.lstat()) != file.sha256:
             raise Changed(f"{file.path} was written while it was being saved")
@@ -140,7 +150,11 @@ class Files:
     def _inside(self, name: str) -> Path:
         if not name or name.startswith("/") or ".." in name.split("/"):
             raise ValueError(f"not a path inside the folder: {name!r}")
-        return self._root / name
+        path = self._root / name
+        # a symlink itself is never followed, but a folder on the way to it would be
+        if not path.parent.resolve().is_relative_to(self._root):
+            raise ValueError(f"not a path inside the folder: {name!r} is through a symlink")
+        return path
 
 
 class _Transfers:
@@ -150,11 +164,11 @@ class _Transfers:
         self._client = client
         self._room = asyncio.Semaphore(CONCURRENCY)
 
-    async def put(self, url: str, path: Path, start: int, size: int) -> str:
-        """``size`` bytes of ``path`` from ``start``; their ETag."""
+    async def put(self, url: str, path: Path, content: AsyncIterator[bytes], size: int) -> str:
+        """``content``, ``size`` bytes of ``path``; its ETag."""
         async with self._room:
             headers = {"Content-Length": str(size)}
-            reply = await self._client.put(url, content=_read(path, start, size), headers=headers)
+            reply = await self._client.put(url, content=content, headers=headers)
             _check(reply, path)
             return reply.headers["ETag"]
 
@@ -181,7 +195,10 @@ def _walk(path: Path, kept: Callable[[Path], bool]) -> Iterator[Path]:
     if not kept(path):
         return
     if path.is_dir() and not path.is_symlink():
-        for entry in sorted(path.iterdir()):
+        entries: list[Path] = []
+        with contextlib.suppress(FileNotFoundError):  # deleted meanwhile
+            entries = sorted(path.iterdir())
+        for entry in entries:
             yield from _walk(entry, kept)
     else:
         yield path
@@ -195,6 +212,21 @@ async def _read(path: Path, start: int, size: int) -> AsyncIterator[bytes]:
             yield chunk
     if size:
         raise Changed(f"{path.name} is shorter than it was")
+
+
+async def _whole(path: Path, file: DiskFile) -> AsyncIterator[bytes]:
+    """All of ``path``, its last bytes held back until all are known to be the ones listed: a
+    request cut short stores nothing, so no other bytes are ever under this digest."""
+    digest, held = hashlib.sha256(), b""
+    async for chunk in _read(path, 0, file.size):
+        if held:
+            yield held
+        digest.update(chunk)
+        held = chunk
+    if digest.hexdigest() != file.sha256:
+        raise Changed(f"{file.path} was written while it was being saved")
+    if held:
+        yield held
 
 
 async def _all(work: Iterable[Coroutine[object, object, T]]) -> list[T]:
