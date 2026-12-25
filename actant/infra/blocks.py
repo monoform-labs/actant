@@ -32,8 +32,12 @@ class AssetBlock(_Block):
     type: Literal["asset"] = "asset"
     storage_key: Annotated[str, Field(min_length=1)]
     mime: Annotated[str, Field(pattern=r"^[\w.+-]+/[\w.+-]+$")]
-    #: The product's id for the attachment, for its UI; never sent to a provider.
+    #: The product's id for the attachment: what its UI and its tools know the file by.
     asset_public_id: str | None = None
+    #: The file's name and size, for the model and the product's UI. A named file is told to the
+    #: model by name, size and `asset_public_id`, an image's after the image.
+    name: str | None = None
+    size_bytes: int | None = None
 
 
 class Base64Source(_Block):

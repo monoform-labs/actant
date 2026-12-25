@@ -15,6 +15,19 @@ from actant.llm.messages import Message
 RESOLVE_CONCURRENCY = 16
 
 
+def _named(block: AssetBlock) -> TextBlock:
+    """What the model is told of a file: what is known of it, and its key when it has no id."""
+    known = {
+        "name": block.name,
+        "mime": block.mime,
+        "size_bytes": block.size_bytes,
+        "id": block.asset_public_id,
+        "asset_storage_key": None if block.asset_public_id else block.storage_key,
+    }
+    said = ", ".join(f"{key}={value}" for key, value in known.items() if value is not None)
+    return TextBlock(text=f"[Attached file: {said}]")
+
+
 async def prepare_messages(
     messages: Sequence[Message],
     resolver: AssetResolver | None,
@@ -56,8 +69,9 @@ async def prepare_messages(
                 blocks.append(block)
             elif block.mime.startswith("image/"):
                 blocks.append(next(resolved))
+                if block.name is not None:
+                    blocks.append(_named(block))
             else:
-                text = f"[Attached file: mime={block.mime}, asset_storage_key={block.storage_key}]"
-                blocks.append(TextBlock(text=text))
+                blocks.append(_named(block))
         prepared.append(replace(message, content=blocks))
     return prepared
