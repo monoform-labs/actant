@@ -41,7 +41,6 @@ if TYPE_CHECKING:
     import httpx
 
 import actant.infra.sandbox.host as host
-from actant.infra.temporal import heartbeating, worker_stopping
 from actant.infra.sandbox.base import Endpoint, Sandbox
 from actant.infra.sandbox.protocol import CallRequest, CallResponse, CancelRequest, Route
 
@@ -243,6 +242,8 @@ async def _send(
     client: httpx.AsyncClient | None = None,
 ) -> tuple[int | None, CallResponse]:
     """One call to a service host; a long one beats the caller's activity while it runs."""
+    from actant.infra.temporal import heartbeating
+
     async with heartbeating():
         return await _post(endpoint, request, timeout, client)
 
@@ -256,6 +257,8 @@ async def _post(
     """The call's reply. A caller that gives up on the call (it is cancelled, times out, or
     loses the connection) tells the host to stop it first."""
     import httpx
+
+    from actant.infra.temporal import worker_stopping
 
     if client is None:
         async with httpx.AsyncClient(trust_env=False) as owned:
