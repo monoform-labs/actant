@@ -28,22 +28,19 @@ async def run_command(
     timeout: float,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
-    stdin: bytes | None = None,
-    capture: bool = True,
 ) -> Finished:
-    """Run ``argv`` to its end. A timeout or a cancel kills it and all it started. Without
-    ``capture`` its stdout is dropped."""
+    """Run ``argv`` to its end. A timeout or a cancel kills it and all it started."""
     process = await asyncio.create_subprocess_exec(
         *argv,
         cwd=cwd,
         env=env,
-        stdin=asyncio.subprocess.DEVNULL if stdin is None else asyncio.subprocess.PIPE,
-        stdout=asyncio.subprocess.PIPE if capture else asyncio.subprocess.DEVNULL,
+        stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
     )
     stdout, stderr = bytearray(), bytearray()
-    ending = asyncio.ensure_future(_to_its_end(process, stdin, stdout, stderr))
+    ending = asyncio.ensure_future(_to_its_end(process, stdout, stderr))
     try:
         ended, _ = await asyncio.wait([ending], timeout=timeout)
     finally:
@@ -58,20 +55,13 @@ async def run_command(
 
 
 async def _to_its_end(
-    process: asyncio.subprocess.Process, stdin: bytes | None, stdout: bytearray, stderr: bytearray
+    process: asyncio.subprocess.Process, stdout: bytearray, stderr: bytearray
 ) -> None:
-    async def feed() -> None:
-        if process.stdin is not None and stdin is not None:
-            with contextlib.suppress(BrokenPipeError, ConnectionResetError):  # it did not read it
-                process.stdin.write(stdin)
-                await process.stdin.drain()
-            process.stdin.close()
-
     async def read(pipe: asyncio.StreamReader | None, into: bytearray) -> None:
         while pipe is not None and (data := await pipe.read(65536)):
             into += data
 
-    await asyncio.gather(feed(), read(process.stdout, stdout), read(process.stderr, stderr))
+    await asyncio.gather(read(process.stdout, stdout), read(process.stderr, stderr))
     await process.wait()
 
 

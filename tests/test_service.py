@@ -6,14 +6,9 @@ import asyncio
 import base64
 import json
 import os
-import shutil
-import subprocess
-import sys
-import threading
 import time
 import uuid
 from collections.abc import AsyncIterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import urlsplit
@@ -24,18 +19,12 @@ from actant.infra.blocks import InlineImageBlock
 from actant.infra.sandbox.local import launch_host
 from actant.infra.sandbox import Endpoint, LocalSandbox, LocalSandboxProvider, SandboxSpec
 from actant.infra.sandbox import LocalRunner, RemoteRunner, SandboxRunner, call_host
-from actant.infra.sandbox import StorageStatus, host
+from actant.infra.sandbox import host
 from actant.infra.sandbox.protocol import (
     CallResponse,
-    EntryConfig,
     Header,
     HostConfig,
-    PullConfig,
-    PushConfig,
-    RestoreConfig,
     Route,
-    SeedConfig,
-    StampConfig,
 )
 from actant.tools import tool_schemas, tools
 from actant.tools.service import to_tool_result
@@ -252,8 +241,8 @@ async def test_a_connection_lost_after_the_request_is_sent_is_an_error_not_a_ret
         )
         assert (await _call(relayed, "length", text="warm")).output == "4"  # pools a connection
         drop.set()
-        lost = await _call(relayed, "bump")
-        assert lost.error and "may have run" in lost.error
+        lost = await relayed.call("bump", {})
+        assert lost.unanswered and lost.error and "may have run" in lost.error
         direct = await call_host(endpoint, "counter", "bump", {}, key="once")
         assert json.loads(direct.text) == {"count": 2}  # the lost call ran exactly once
     finally:
@@ -328,14 +317,6 @@ async def test_a_terminal_result_ends_the_run_and_an_error_never_does() -> None:
     assert failed.error and MetadataKey.TERMINAL not in failed.metadata
 
 
-async def test_storage_status_lands_on_tool_metadata() -> None:
-    status = StorageStatus(pending=True)
-    result = await to_tool_result(
-        CallResponse(text="ok", storage=status), thread_id="t", store=None
-    )
-    assert StorageStatus.model_validate(result.metadata[MetadataKey.STORAGE]) == status
-
-
 async def test_arguments_arrive_as_the_annotated_types_and_bytes_must_be_images(
     sandbox: LocalSandbox,
 ) -> None:
@@ -384,7 +365,7 @@ async def test_bad_token_unknown_method_and_host_survives_errors(sandbox: LocalS
     status, _ = await asyncio.to_thread(host.post, endpoint, Route.CALL, body, 30)
     assert status == 400
     ok = await call_host(endpoint, "counter", "length", {"text": "ok"}, key="k")
-    assert ok.text == "2" and ok.storage is None  # no push, no status
+    assert ok.text == "2"
     assert "Bearer" not in repr(endpoint)
 
 
@@ -449,475 +430,14 @@ async def test_attach_reuses_the_running_host_and_close_stops_it(tmp_path: Path)
         await restarted.close()
 
 
-@pytest.fixture
-async def pushing_host(
-    tmp_path: Path,
-) -> AsyncIterator[tuple[Endpoint, Path, asyncio.subprocess.Process]]:
-    """A host started the way a container backend starts one: entry restores, then serves."""
-    log = tmp_path / "pushes"
-    restore = [sys.executable, "-c", "open('restored.txt', 'w').write('from storage')"]
-    push = [sys.executable, "-c", f"open({str(log)!r}, 'a').write('push\\n'); raise SystemExit(3)"]
+async def test_shutdown_closes_instances_and_exits(tmp_path: Path) -> None:
     process, port = await launch_host(
-        EntryConfig(
-            restore=RestoreConfig(argv=restore),
-            host=HostConfig(
-                services={"counter": "service_fixtures:Counter"},
-                bind="127.0.0.1",
-                push=PushConfig(argv=push),
-            ),
-        ),
+        HostConfig(services={"counter": "service_fixtures:Counter"}, bind="127.0.0.1"),
         cwd=tmp_path,
         env={"PYTHONPATH": TESTS, "PATH": "/usr/bin:/bin"},
-        stderr=asyncio.subprocess.PIPE,
     )
-    yield Endpoint(f"http://127.0.0.1:{port}"), log, process
-    if process.returncode is None:
-        process.terminate()
-        await process.wait()
-
-
-async def test_entry_restores_before_serving_and_pushes_after_calls(
-    pushing_host: tuple[Endpoint, Path, asyncio.subprocess.Process], tmp_path: Path
-) -> None:
-    endpoint, log, process = pushing_host
-    assert (tmp_path / "restored.txt").read_text() == "from storage"
-    await call_host(endpoint, "counter", "note", {"path": "a.txt", "text": "1"}, key="k")
-    for _ in range(50):
-        if log.exists():
-            break
-        await asyncio.sleep(0.1)
-    assert log.read_text().startswith("push")
-    # A burst coalesces into far fewer pushes than calls: one running, one pending.
-    await asyncio.gather(*[call_host(endpoint, "counter", "bump", {}, key="k") for _ in range(20)])
-    await asyncio.sleep(1.5)
-    assert 2 <= len(log.read_text().splitlines()) < 10
-    process.terminate()
-    await process.wait()
-    assert process.stderr is not None
-    assert "storage push failed: exited 3" in (await process.stderr.read()).decode()
-
-
-async def test_shutdown_closes_instances_pushes_and_exits(
-    pushing_host: tuple[Endpoint, Path, asyncio.subprocess.Process], tmp_path: Path
-) -> None:
-    endpoint, log, process = pushing_host
+    endpoint = Endpoint(f"http://127.0.0.1:{port}")
     await call_host(endpoint, "counter", "bump", {"by": 2}, key="k")
-    for _ in range(50):  # the push that follows the call
-        if log.exists():
-            break
-        await asyncio.sleep(0.1)
     status, _ = await asyncio.to_thread(host.post, endpoint, Route.SHUTDOWN, b"{}", 30)
     assert status == 200 and (tmp_path / "closed-at-2").exists()
     assert await asyncio.wait_for(process.wait(), 10) == 0
-    assert log.read_text().count("push") == 2  # after the call, and once more at shutdown
-
-
-def test_entry_exits_when_restore_fails(tmp_path: Path) -> None:
-    restore = [sys.executable, "-c", "import sys; sys.stderr.write('access denied'); sys.exit(1)"]
-    done = subprocess.run(
-        [
-            sys.executable,
-            "-m",
-            "actant.infra.sandbox.entry",
-            EntryConfig(restore=RestoreConfig(argv=restore)).model_dump_json(),
-        ],
-        cwd=tmp_path,
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
-    assert done.returncode == 1 and "access denied" in done.stderr
-
-
-#: A push that logs, then hangs while ``hang`` exists and exits with the code in ``code``.
-PUSH_SCRIPT = """
-import os, sys, time
-open('pushes', 'a').write('push\\n')
-while os.path.exists('hang'):
-    time.sleep(0.05)
-sys.exit(int(open('code').read()) if os.path.exists('code') else 0)
-"""
-
-
-async def _start_host(tmp_path: Path) -> tuple[Endpoint, asyncio.subprocess.Process]:
-    process, port = await launch_host(
-        EntryConfig(
-            host=HostConfig(
-                services={"counter": "service_fixtures:Counter"},
-                bind="127.0.0.1",
-                push=PushConfig(
-                    argv=[sys.executable, "-c", PUSH_SCRIPT], interval_s=0.3, timeout_s=1
-                ),
-            )
-        ),
-        cwd=tmp_path,
-        env={"PYTHONPATH": TESTS, "PATH": "/usr/bin:/bin"},
-    )
-    return Endpoint(f"http://127.0.0.1:{port}"), process
-
-
-async def _until(check: Any, timeout: float = 10) -> None:
-    deadline = time.monotonic() + timeout
-    while not check():
-        assert time.monotonic() < deadline, "condition never held"
-        await asyncio.sleep(0.05)
-
-
-async def test_push_failures_and_hangs_never_touch_calls_and_show_in_status(
-    tmp_path: Path,
-) -> None:
-    endpoint, process = await _start_host(tmp_path)
-    pushes = tmp_path / "pushes"
-
-    def count() -> int:
-        return len(pushes.read_text().splitlines()) if pushes.exists() else 0
-
-    async def storage() -> StorageStatus:
-        result = await call_host(endpoint, "counter", "length", {"text": "abc"}, key="k")
-        assert result.text == "3" and result.error is None  # the call never suffers
-        assert result.storage is not None
-        return result.storage
-
-    try:
-        # A hanging push is killed at the timeout; the pusher carries on and retries.
-        (tmp_path / "hang").touch()
-        first = await storage()
-        assert first.pending and first.consecutive_failures == 0
-        await _until(lambda: count() >= 2, 10)  # the first timed out, the next started
-        status = await storage()
-        assert status.last_error == "timed out after 1s" and status.consecutive_failures >= 1
-
-        # A failing push: calls still succeed and the status names the exit.
-        (tmp_path / "code").write_text("3")
-        (tmp_path / "hang").unlink()
-        await asyncio.sleep(1)
-        status = await storage()
-        assert (status.last_error or "").startswith("exited 3") and status.last_success_at is None
-
-        # Periodic: with no calls at all, the unpushed work is retried until it lands.
-        before = count()
-        await _until(lambda: count() >= before + 2, 10)
-        (tmp_path / "code").unlink()
-        before = count()
-        await _until(lambda: count() > before, 10)
-        await asyncio.sleep(0.5)
-        status = await storage()
-        assert status.last_error is None and status.consecutive_failures == 0
-        assert status.last_success_at is not None
-        # Once pushed, a quiet host stops pushing.
-        await asyncio.sleep(1)
-        quiet = count()
-        await asyncio.sleep(1)
-        assert count() == quiet
-    finally:
-        process.terminate()
-        await process.wait()
-
-
-async def test_shutdown_finishes_within_the_timeout_when_the_push_hangs(tmp_path: Path) -> None:
-    endpoint, process = await _start_host(tmp_path)
-    (tmp_path / "hang").touch()
-    await call_host(endpoint, "counter", "bump", {}, key="k")
-    started = time.monotonic()
-    status, _ = await asyncio.to_thread(host.post, endpoint, Route.SHUTDOWN, b"{}", 30)
-    assert status == 200 and await asyncio.wait_for(process.wait(), 10) == 0
-    assert time.monotonic() - started < 5  # a running push plus the final one, 1 s each
-
-
-def test_entry_fails_when_restore_times_out(tmp_path: Path) -> None:
-    restore = [sys.executable, "-c", "import time; time.sleep(60)"]
-    started = time.monotonic()
-    done = subprocess.run(
-        [sys.executable, "-m", "actant.infra.sandbox.entry",
-         EntryConfig(restore=RestoreConfig(argv=restore, timeout_s=0.5)).model_dump_json()],
-        cwd=tmp_path, capture_output=True, text=True, timeout=30,
-    )  # fmt: skip
-    assert done.returncode == 1 and "restore timed out after 0.5s" in done.stderr
-    assert time.monotonic() - started < 20
-
-
-def test_a_slow_pull_runs_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    """Nothing kills or restarts a slow pull, and progress and the stamp still apply."""
-    from actant.infra.sandbox import entry
-
-    monkeypatch.setattr(entry, "PROGRESS_INTERVAL_S", 0.1)
-    runs = tmp_path / "runs"
-    pull = (
-        "import os, time\n"
-        f"os.chdir({str(tmp_path)!r})\n"
-        "open('runs', 'a').write('.')\n"
-        "for name in ('a.txt', 'b.txt'):\n"
-        "    open(name, 'w').write('abc')\n"
-        "    print(f'cp s3://b/t/{name} {name}', flush=True)\n"
-        "    time.sleep(1.5)\n"
-    )
-    listed = "\n".join(
-        json.dumps({"key": f"s3://b/t/{n}", "last_modified": "2026-01-02T03:04:05Z", "size": 3})
-        for n in ("a.txt", "b.txt")
-    )
-    config = RestoreConfig(
-        argv=[sys.executable, "-c", pull],
-        stamp=StampConfig(
-            argv=[sys.executable, "-c", f"print({listed!r})"],
-            prefix="s3://b/t/",
-            root=str(tmp_path),
-        ),
-    )
-    assert entry.restore(config)
-    assert runs.read_text() == "."
-    err = capsys.readouterr().err
-    assert "restore: 1/2 objects" in err and "restore: 2/2 objects" in err
-    assert int((tmp_path / "b.txt").stat().st_mtime) == 1767323045
-
-
-def test_a_stalled_pull_fails_at_the_overall_budget_without_restarting(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    runs = tmp_path / "runs"
-    stall = f"import time; open({str(runs)!r}, 'a').write('.'); time.sleep(60)"
-    config = RestoreConfig(argv=[sys.executable, "-c", stall], timeout_s=0.5)
-    assert not restore(config)
-    assert runs.read_text() == "."
-    assert "restore timed out after 0.5s" in capsys.readouterr().err
-
-
-@pytest.mark.skipif(shutil.which("s5cmd") is None, reason="needs the s5cmd binary")
-def test_s5cmd_retries_a_failed_part_without_refetching_the_others(tmp_path: Path) -> None:
-    """The pull's flags against a stub bucket whose first read of one part fails: s5cmd
-    retries that part alone, and the object lands whole."""
-    from actant.infra.sandbox.entry import restore
-    from actant.infra.sandbox.modal import PULL_FLAGS
-
-    mib = 1 << 20
-    body = bytes(range(256)) * (3 * mib // 256)
-    ranges: list[str] = []
-
-    class Bucket(BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
-            pass
-
-        def _send(self, status: int, data: bytes, headers: dict[str, str]) -> None:
-            self.send_response(status)
-            for name, value in {**headers, "Content-Length": str(len(data))}.items():
-                self.send_header(name, value)
-            self.end_headers()
-            if self.command != "HEAD":
-                self.wfile.write(data)
-
-        def do_HEAD(self) -> None:
-            self._send(200, body, {"Last-Modified": "Fri, 02 Jan 2026 03:04:05 GMT"})
-
-        def do_GET(self) -> None:
-            if "list-type=2" in self.path:
-                listing = (
-                    "<ListBucketResult><Name>b</Name><Prefix>t/</Prefix><KeyCount>1</KeyCount>"
-                    "<IsTruncated>false</IsTruncated><Contents><Key>t/big.bin</Key>"
-                    "<LastModified>2026-01-02T03:04:05.000Z</LastModified>"
-                    f'<Size>{len(body)}</Size><ETag>"e"</ETag></Contents></ListBucketResult>'
-                )
-                self._send(200, listing.encode(), {"Content-Type": "application/xml"})
-                return
-            spec = self.headers.get("Range", f"bytes=0-{len(body) - 1}")
-            ranges.append(spec)
-            start, end = (int(n) for n in spec.removeprefix("bytes=").split("-"))
-            if start == mib and ranges.count(spec) == 1:
-                self._send(500, b"<Error><Code>InternalError</Code></Error>", {})
-                return
-            part = body[start : end + 1]
-            content_range = f"bytes {start}-{start + len(part) - 1}/{len(body)}"
-            self._send(206, part, {"Content-Range": content_range})
-
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Bucket)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    flags = [*PULL_FLAGS[:-1], "1"]  # 1 MiB parts: three of them
-    endpoint = f"http://127.0.0.1:{server.server_address[1]}"
-    argv = ["s5cmd", "--endpoint-url", endpoint, *flags, "s3://b/t/*", f"{tmp_path}/"]
-    env = {"AWS_ACCESS_KEY_ID": "k", "AWS_SECRET_ACCESS_KEY": "s", "AWS_REGION": "us-east-1"}
-    try:
-        with pytest.MonkeyPatch.context() as patch:
-            for name, value in env.items():
-                patch.setenv(name, value)
-            assert restore(RestoreConfig(argv=argv, timeout_s=60))
-    finally:
-        server.shutdown()
-    assert (tmp_path / "big.bin").read_bytes() == body
-    assert sorted(ranges) == sorted(
-        [f"bytes={n * mib}-{(n + 1) * mib - 1}" for n in range(3)] + [f"bytes={mib}-{2 * mib - 1}"]
-    )
-
-
-def test_restore_pulls_its_other_inputs_alongside_and_fails_if_one_fails(
-    tmp_path: Path,
-) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    capture = tmp_path / "capture"
-    pull_capture = _script(
-        f"import os; os.makedirs({str(capture)!r}); open({str(capture / 'scan.json')!r}, 'w').close()"
-    )
-    own = _script(f"open({str(tmp_path / 'room.py')!r}, 'w').close()")
-    assert restore(RestoreConfig(argv=own, also=[PullConfig(argv=pull_capture)]))
-    assert (capture / "scan.json").exists() and (tmp_path / "room.py").exists()
-    # An empty input is not a failure; a failed one is.
-    assert restore(RestoreConfig(argv=own, also=[PullConfig(argv=_EMPTY)]))
-    denied = _script("import sys; sys.exit('denied')")
-    assert not restore(RestoreConfig(argv=own, also=[PullConfig(argv=denied)]))
-
-
-def test_stamp_gives_restored_files_their_object_mtimes(tmp_path: Path) -> None:
-    from actant.infra.sandbox.entry import stamp_mtimes
-
-    (tmp_path / "dir").mkdir()
-    (tmp_path / "dir" / "a.json").write_text("{}")
-    (tmp_path / "changed.txt").write_text("longer than remote")
-    (tmp_path / "empty").write_text("")
-    prefix = "s3://b/sandboxes/t1/"
-    listing = [
-        json.dumps({"key": f"{prefix}dir/a.json", "last_modified": "2026-01-02T03:04:05.123456789Z", "size": 2}),
-        json.dumps({"key": f"{prefix}changed.txt", "last_modified": "2026-01-02T03:04:05Z", "size": 3}),
-        json.dumps({"key": f"{prefix}empty", "last_modified": "2026-01-02T03:04:05+00:00"}),
-        json.dumps({"key": f"{prefix}missing", "last_modified": "2026-01-02T03:04:05Z", "size": 1}),
-        "not json",
-    ]  # fmt: skip
-    assert stamp_mtimes(listing, prefix, tmp_path) == 2
-    stamp = 1767323045
-    # Exact to the microsecond, never rounded past the object's time.
-    assert (tmp_path / "dir" / "a.json").stat().st_mtime_ns == stamp * 10**9 + 123456000
-    assert int((tmp_path / "empty").stat().st_mtime) == stamp
-    # A size mismatch keeps its fresh mtime, so the next push uploads it.
-    assert int((tmp_path / "changed.txt").stat().st_mtime) > stamp
-
-
-async def test_entry_imports_services_and_lists_the_stamp_while_the_restore_runs(
-    tmp_path: Path,
-) -> None:
-    """The restore finishes only once the service module was imported and the stamp's
-    listing ran: in sequence, it would time out. The listing is still applied after it."""
-    (tmp_path / "slow_service.py").write_text(
-        "open('imported', 'w').close()\nclass Svc:\n    def ping(self) -> str:\n        return 'pong'\n"
-    )
-    wait = (
-        "import os, sys, time\n"
-        "deadline = time.monotonic() + 10\n"
-        "while not (os.path.exists('imported') and os.path.exists('listed')):\n"
-        "    if time.monotonic() > deadline: sys.exit('never imported or listed')\n"
-        "    time.sleep(0.05)\n"
-        "open('restored.txt', 'w').write('abc')\n"
-    )
-    listed = json.dumps(
-        {"key": "s3://b/t/restored.txt", "last_modified": "2026-01-02T03:04:05Z", "size": 3}
-    )
-    lister = f"open('listed', 'w').close(); print({listed!r})"
-    config = EntryConfig(
-        restore=RestoreConfig(
-            argv=[sys.executable, "-c", wait],
-            timeout_s=20,
-            stamp=StampConfig(
-                argv=[sys.executable, "-c", lister], prefix="s3://b/t/", root=str(tmp_path)
-            ),
-        ),
-        host=HostConfig(services={"svc": "slow_service:Svc"}, port=0, bind="127.0.0.1"),
-    )
-    process, _ = await launch_host(
-        config, cwd=tmp_path, env={"PYTHONPATH": str(tmp_path), "PATH": "/usr/bin:/bin"}
-    )
-    assert int((tmp_path / "restored.txt").stat().st_mtime) == 1767323045
-    process.terminate()
-    await process.wait()
-
-
-def _script(code: str) -> list[str]:
-    return [sys.executable, "-c", code]
-
-
-#: What s5cmd 2.3's sync does on an empty prefix: says so, and exits 0.
-_EMPTY = _script("import sys; print('ERROR no object found', file=sys.stderr)")
-
-
-def _seed(
-    tmp_path: Path, *, copy: str = "", pull: str = "", check: str = "", marker: Path | None = None
-) -> SeedConfig:
-    """A seed whose pull writes ``a.txt``, whose copy marks ``copied`` after a delay and
-    whose marker is the file ``marker`` (in another directory: never pulled)."""
-    marker = marker or tmp_path.parent / f"{tmp_path.name}.marker"
-    has_marker = (
-        f"import os, sys; os.path.exists({str(marker)!r}) or sys.exit('ERROR no object found')"
-    )
-    listed = json.dumps(
-        {"key": "s3://b/seed/a.txt", "last_modified": "2026-01-02T03:04:05Z", "size": 3}
-    )
-    return SeedConfig(
-        argv=_script(pull or f"open({str(tmp_path / 'a.txt')!r}, 'w').write('abc')"),
-        copy_argv=_script(copy or f"import time; time.sleep(0.5); open({str(tmp_path / 'copied')!r}, 'w').close()"),
-        write_marker_argv=_script(f"open({str(marker)!r}, 'w').close()"),
-        check_marker_argv=_script(check or has_marker),
-        stamp=StampConfig(argv=_script(f"print({listed!r})"), prefix="s3://b/seed/", root=str(tmp_path)),
-    )  # fmt: skip
-
-
-def test_a_new_run_pulls_its_seed_and_waits_for_the_copy(tmp_path: Path) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    assert restore(RestoreConfig(argv=_EMPTY, seed=_seed(tmp_path)))
-    # The copy finished before startup continues, so no push can race it.
-    assert (tmp_path / "copied").exists()
-    # Stamped with the seed object's time, never later than its copy: a push skips it.
-    assert int((tmp_path / "a.txt").stat().st_mtime) == 1767323045
-    assert (tmp_path.parent / f"{tmp_path.name}.marker").exists()
-
-
-def test_a_run_with_files_ignores_its_seed(tmp_path: Path) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    own = _script(f"open({str(tmp_path / 'own.txt')!r}, 'w').close()")
-    (tmp_path.parent / f"{tmp_path.name}.marker").touch()
-    assert restore(RestoreConfig(argv=own, seed=_seed(tmp_path)))
-    assert sorted(p.name for p in tmp_path.iterdir()) == ["own.txt"]
-
-
-def test_a_run_with_files_and_no_seed_marker_fails_startup(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
-) -> None:
-    from actant.infra.sandbox.entry import INCOMPLETE_SEED, restore
-
-    own = _script(f"open({str(tmp_path / 'own.txt')!r}, 'w').close()")
-    assert not restore(RestoreConfig(argv=own, seed=_seed(tmp_path)))
-    assert INCOMPLETE_SEED in capsys.readouterr().err
-    assert not (tmp_path / "copied").exists()  # never copied again over the partial run
-
-
-def test_a_failed_run_pull_does_not_fall_back_to_the_seed(tmp_path: Path) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    assert not restore(
-        RestoreConfig(argv=_script("import sys; sys.exit('denied')"), seed=_seed(tmp_path))
-    )
-    assert list(tmp_path.iterdir()) == []
-
-
-@pytest.mark.parametrize("broken", ["copy", "pull"])
-def test_a_failed_seed_copy_or_pull_fails_startup_after_both_end(
-    tmp_path: Path, broken: str
-) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    fail = "import sys; sys.exit('denied')"
-    seed = _seed(tmp_path, copy=fail) if broken == "copy" else _seed(tmp_path, pull=fail)
-    assert not restore(RestoreConfig(argv=_EMPTY, seed=seed, timeout_s=10))
-    if broken == "pull":
-        assert (tmp_path / "copied").exists()  # the copy was waited for, not leaked
-    # Only a finished copy is marked.
-    assert (tmp_path.parent / f"{tmp_path.name}.marker").exists() == (broken == "pull")
-
-
-def test_a_hung_seed_copy_fails_startup_within_the_timeout(tmp_path: Path) -> None:
-    from actant.infra.sandbox.entry import restore
-
-    seed = _seed(tmp_path, copy="import time; time.sleep(60)")
-    started = time.monotonic()
-    assert not restore(RestoreConfig(argv=_EMPTY, seed=seed, timeout_s=0.5))
-    assert time.monotonic() - started < 10

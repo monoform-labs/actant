@@ -29,7 +29,7 @@ from actant.infra.sandbox.access import (
 )
 from actant.infra.sandbox.base import Endpoint, Entry, ExecResult, Sandbox, SandboxSpec
 from actant.infra.sandbox.command import run_command, signal_group
-from actant.infra.sandbox.protocol import EntryConfig, Header, HostConfig
+from actant.infra.sandbox.protocol import Header, HostConfig
 
 #: How long a host may take to import its services and bind.
 HOST_START_TIMEOUT_S = 60
@@ -140,12 +140,6 @@ class LocalSandbox:
             return ExecResult(124, stdout, stderr + "\nTimed out.\n", timed_out=True)
         return ExecResult(done.returncode, stdout, stderr)
 
-    async def sync(self, paths: Sequence[str] | None = None) -> ExecResult:
-        """The directory is already durable; nothing to push. ``paths`` are checked."""
-        for path in paths or ():
-            self._path(path)
-        return ExecResult(0, "", "")
-
     async def endpoint(self, *, refresh: bool = False) -> Endpoint | None:
         """The host's fixed loopback URL and token; nothing to refresh."""
         del refresh
@@ -173,7 +167,7 @@ class ServiceHost:
         services = dict(spec.services or {})
         config = HostConfig(services=services, bind="127.0.0.1", scrub=list(spec.scrub_env))
         env = {**_environment(spec.env), host.TOKEN_ENV: token}
-        process, port = await launch_host(EntryConfig(host=config), cwd=root, env=env)
+        process, port = await launch_host(config, cwd=root, env=env)
         return cls(process, port, token)
 
     @property
@@ -185,19 +179,18 @@ class ServiceHost:
 
 
 async def launch_host(
-    config: EntryConfig, *, cwd: Path, env: Mapping[str, str], stderr: int | None = None
+    config: HostConfig, *, cwd: Path, env: Mapping[str, str], stderr: int | None = None
 ) -> tuple[asyncio.subprocess.Process, int]:
     """Start the entrypoint with ``config`` on a free port; the process and its port, once it
     accepts connections."""
-    assert config.host is not None
     ours, theirs = socket.socketpair()
     with theirs:
-        served = config.host.model_copy(update={"port": 0, "ready_fd": theirs.fileno()})
+        served = config.model_copy(update={"port": 0, "ready_fd": theirs.fileno()})
         process = await asyncio.create_subprocess_exec(
             sys.executable,
             "-m",
             ENTRY_MODULE,
-            config.model_copy(update={"host": served}).model_dump_json(),
+            served.model_dump_json(),
             cwd=cwd,
             env=env,
             stdin=asyncio.subprocess.DEVNULL,
@@ -218,7 +211,7 @@ async def launch_host(
             await _stop(process)
     if not port:
         raise RuntimeError(
-            f"service host for {config.host.services} did not start (exit {process.returncode})"
+            f"service host for {config.services} did not start (exit {process.returncode})"
         )
     return process, int(port)
 

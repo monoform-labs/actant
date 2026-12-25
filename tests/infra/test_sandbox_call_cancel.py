@@ -6,8 +6,11 @@ import asyncio
 import time
 from collections.abc import AsyncIterator
 
-import httpx  # noqa: F401 -- loaded here: a first call's loading is not what is timed
+# Loaded here: a first call's loading is not what is timed.
+import httpx  # noqa: F401
 import pytest
+
+import actant.infra.temporal  # noqa: F401
 
 from actant.infra.sandbox import Endpoint, host, service
 from actant.infra.sandbox.protocol import CallRequest
@@ -59,6 +62,7 @@ async def test_a_caller_that_times_out_stops_its_call(served: tuple[host.Host, E
     serving, endpoint = served
     reply = await service.call_host(endpoint, "w", "write_later", {}, key="k", timeout=0.3)
     assert reply.error is not None and "may have run" in reply.error
+    assert not reply.unanswered  # it was reached
     assert Writer.events == ["cleanup"]
 
 

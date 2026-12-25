@@ -17,7 +17,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel
 
-from actant.infra.sandbox.base import Location, Mount, Restore, SandboxSpec
+from actant.infra.sandbox.base import Location, Mount, SandboxSpec
 from actant.infra.sandbox.protocol import ServiceConfig
 
 
@@ -74,9 +74,6 @@ def spec_from_json(data: Mapping[str, Any]) -> SandboxSpec:
     args: dict[str, Any] = {
         k: tuple(v) if isinstance(v, list) else v for k, v in data.items() if k in known
     }
-    args["restore"] = tuple(
-        Restore(Location(**r["source"]), r["path"], r["push"]) for r in args.get("restore", ())
-    )
     args["mounts"] = tuple(
         Mount(Location(**m["source"]), m["path"]) for m in args.get("mounts", ())
     )

@@ -150,7 +150,7 @@ async def test_an_owner_open_with_a_new_spec_records_it_and_keeps_the_sandbox(
     provider = _Recording(tmp_path)
     registry = SandboxRegistry({"fake": provider}, store)
     first = await registry.open("k", SandboxSpec(backend="fake"))
-    later = SandboxSpec(backend="fake", push_exclude=("capture",))
+    later = SandboxSpec(backend="fake", cpu=8)
 
     assert (await registry.open("k", later)).id == first.id and provider.opened == 1
     record = await store.get("k")
@@ -439,13 +439,6 @@ async def test_a_close_that_fails_keeps_the_record_to_close_again(
     assert record is not None and record.provider_id == opened.id
     await registry.close("k")
     assert opened.id in _Closable.closed and await stores.sandboxes.get("k") is None
-
-
-async def test_local_sandbox_sync_checks_its_paths(tmp_path: Path) -> None:
-    sb = LocalSandbox(tmp_path)
-    assert (await sb.sync(["room.py", "jobs/a/result.json"])).returncode == 0
-    with pytest.raises(ValueError, match="escapes"):
-        await sb.sync(["../outside.py"])
 
 
 async def test_a_cancelled_command_is_killed_and_stays_cancelled(tmp_path: Path) -> None:

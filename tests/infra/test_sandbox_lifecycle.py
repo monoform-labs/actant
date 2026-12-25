@@ -22,7 +22,6 @@ from actant.infra.sandbox import (
 from actant.infra.sandbox.protocol import (
     CallRequest,
     CallResponse,
-    PushConfig,
     Route,
     ServiceConfig,
 )
@@ -92,28 +91,23 @@ async def test_an_instance_closes_after_the_thread_still_using_it() -> None:
     assert log == ["write", "close"]
 
 
-async def test_a_thread_that_never_ends_does_not_hold_up_the_final_push(
+async def test_a_thread_that_never_ends_does_not_hold_up_the_shutdown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(host, "CANCEL_GRACE_S", 0.05)
     started, release = asyncio.Event(), threading.Event()
-    loop, pushed = asyncio.get_running_loop(), []
+    loop = asyncio.get_running_loop()
 
     class Service:
         def use(self) -> None:
             loop.call_soon_threadsafe(started.set)
             release.wait(5)
 
-    async def push(_: PushConfig) -> None:
-        pushed.append(True)
-
-    serving = host.Host({"s": Service}, push=PushConfig(argv=["unused"]))
-    monkeypatch.setattr(serving, "_run_push", push)
+    serving = host.Host({"s": Service})
     call = asyncio.create_task(serving.call(_use("a")))
     await asyncio.wait_for(started.wait(), 1)
     try:
         await asyncio.wait_for(serving.shutdown(), 1)
-        assert pushed == [True]
     finally:
         release.set()
         await call
@@ -139,20 +133,15 @@ async def test_a_response_passed_on_keeps_its_error_and_never_ends_the_run() -> 
     assert (reply.error, reply.terminal) == ("it broke", False)
 
 
-@pytest.mark.parametrize("code", [0, 3])
-async def test_a_shutdown_says_whether_its_last_push_worked_and_stops_unheard(code: int) -> None:
-    serving = host.Host({}, push=PushConfig(argv=["sh", "-c", f"exit {code}"]))
-    request = f"POST {Route.SHUTDOWN} HTTP/1.1\r\n\r\n".encode()
+async def test_a_shutdown_nobody_reads_the_answer_of_still_stops_the_host() -> None:
+    serving = host.Host({})
     reader = asyncio.StreamReader()
-    reader.feed_data(request)
+    reader.feed_data(f"POST {Route.SHUTDOWN} HTTP/1.1\r\n\r\n".encode())
     reader.feed_eof()
     writer = MagicMock(spec=asyncio.StreamWriter)
-    writer.drain = AsyncMock(side_effect=ConnectionResetError)  # nobody reads the reply
+    writer.drain = AsyncMock(side_effect=ConnectionResetError)
     await serving.connection(reader, writer)
     assert serving.stop.is_set()
-
-    _, reply, _ = await serving.handle(request, reader)
-    assert reply.storage is not None and reply.storage.pending is bool(code)
 
 
 @pytest.mark.parametrize("body", [b"<html>bad gateway</html>", b"{}"])
@@ -205,11 +194,9 @@ async def test_a_sandbox_closed_while_another_worker_opens_it_is_not_left_runnin
     assert await stores.sandboxes.get("t") is None
 
 
-async def test_a_worker_that_cannot_start_does_not_stop_the_hosts_last_push() -> None:
+async def test_a_worker_that_cannot_start_does_not_hold_up_a_shutdown() -> None:
     placed = {"s": ServiceConfig(path="x:y", processes=1)}
-    push = PushConfig(argv=["true"], interval_s=9, timeout_s=5)
-    serving = host.Host({"s": object}, placed=placed, push=push)
-    serving.push_now = AsyncMock()
+    serving = host.Host({"s": object}, placed=placed)
 
     async def fails() -> processes.Worker:
         await asyncio.sleep(0.1)
@@ -221,4 +208,3 @@ async def test_a_worker_that_cannot_start_does_not_stop_the_hosts_last_push() ->
     await asyncio.sleep(0.02)
     await serving.shutdown()
     assert await starting is None
-    serving.push_now.assert_awaited()

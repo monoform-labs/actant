@@ -279,14 +279,16 @@ async def _post(
     except (OSError, httpx.HTTPError) as error:
         await _abandon(endpoint, request.call_id, client)
         return None, CallResponse(
-            error=f"service host call to {endpoint.url} failed and may have run: {error}"
+            error=f"service host call to {endpoint.url} failed and may have run: {error}",
+            unanswered=not isinstance(error, (TimeoutError, httpx.TimeoutException)),
         )
     reply = _parsed(data)
     if reply is None:
         await _abandon(endpoint, request.call_id, client)
         tail = data[-1000:].decode(errors="replace")
         return status, CallResponse(
-            error=f"service host returned HTTP {status} and the call may have run: {tail}"
+            error=f"service host returned HTTP {status} and the call may have run: {tail}",
+            unanswered=True,
         )
     if status == HTTPStatus.OK or reply.error is not None:
         return status, reply

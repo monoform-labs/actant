@@ -153,6 +153,8 @@ class SandboxRegistry:
         use = spec or record.spec
         if (live := await self._adopt(record, spec)) is not None:
             return live
+        if record.provider_id is not None:
+            logger.warning("sandbox %s is gone: another is opened in its place", sandbox_id)
         opened = await self.provider(use.backend).open(use, sandbox_id=sandbox_id)
         keeper = self._keepers.get(use.backend)
         try:
@@ -232,6 +234,8 @@ class SandboxRegistry:
             if (keeper := self._keepers.get(record.spec.backend)) is not None:
                 await keeper.keep(sandbox_id, sandbox)
             await sandbox.close()
+        else:
+            logger.warning("sandbox %s was gone before it was closed: nothing kept", sandbox_id)
         await self._store.forget(sandbox_id, provider_id=record.provider_id)
 
     async def _running(self, record: SandboxRecord) -> Sandbox | None:

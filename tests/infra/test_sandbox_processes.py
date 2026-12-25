@@ -16,7 +16,6 @@ from actant.infra.sandbox import Endpoint, call_host, host
 from actant.infra.sandbox.protocol import (
     CallRequest,
     CallResponse,
-    EntryConfig,
     HostConfig,
     ServiceConfig,
 )
@@ -155,7 +154,7 @@ async def test_a_signal_to_the_sandbox_shuts_host_and_workers_down_without_a_tra
         services={"p": placed(1), "h": "service_fixtures:Placed"}, port=0, bind="127.0.0.1"
     )
     process, port = await launch_host(
-        EntryConfig(host=config),
+        config,
         cwd=tmp_path,
         env={"PYTHONPATH": TESTS, "PATH": "/usr/bin:/bin"},
         stderr=asyncio.subprocess.PIPE,

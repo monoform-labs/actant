@@ -51,15 +51,11 @@ async def to_tool_result(
     stays inline. A response whose images total more than ``max_image_bytes`` fails.
 
     A response the method marked ``terminal`` is a terminal result: the run ends after
-    this tool group, with no further model turn. A host that pushes storage reports a :class:`~actant.infra.sandbox.protocol.StorageStatus`;
-    its JSON lands on ``metadata[MetadataKey.STORAGE]`` so a product can warn when
-    pushes fail, without the call itself failing.
+    this tool group, with no further model turn.
     """
     result = await _result(response, thread_id, store, max_image_bytes)
     if response.terminal and result.is_success():
         result.metadata[MetadataKey.TERMINAL] = True
-    if response.storage is not None:
-        result.metadata[MetadataKey.STORAGE] = response.storage.model_dump(mode="json")
     return result
 
 
