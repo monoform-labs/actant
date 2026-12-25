@@ -62,6 +62,7 @@ async def test_a_caller_that_times_out_stops_its_call(served: tuple[host.Host, E
     serving, endpoint = served
     reply = await service.call_host(endpoint, "w", "write_later", {}, key="k", timeout=0.3)
     assert reply.error is not None and "may have run" in reply.error
+    assert not reply.unanswered  # it was reached
     assert Writer.events == ["cleanup"]
 
 

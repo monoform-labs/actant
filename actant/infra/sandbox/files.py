@@ -99,11 +99,11 @@ class Files:
         return Listing(files=files, skipped=skipped)
 
     async def upload(self, files: list[Upload]) -> dict[str, list[str]]:
-        """Each file's ETags, one for each of its urls. One written since it was listed raises
-        ``Changed``: a whole file is then not stored, and its parts are not to be joined."""
+        """Each file's ETags, one for each of its urls. One written or deleted since it was
+        listed is left out: a whole file is then not stored, its parts not to be joined."""
         async with _transfers() as transfers:
-            tags = await _all(self._send(transfers, file) for file in files)
-        return {file.path: found for file, found in zip(files, tags, strict=True)}
+            tags = await _all(self._sent(transfers, file) for file in files)
+        return {file.path: found for file, found in zip(files, tags, strict=True) if found}
 
     async def download(self, files: list[Download]) -> None:
         """Each file put in place whole, once its contents are the ones asked for."""
@@ -118,6 +118,12 @@ class Files:
                 known = written, hashlib.file_digest(file, "sha256").hexdigest()
             self._digests[path] = known
         return known[1]
+
+    async def _sent(self, transfers: _Transfers, file: Upload) -> list[str] | None:
+        try:
+            return await self._send(transfers, file)
+        except (Changed, FileNotFoundError):
+            return None
 
     async def _send(self, transfers: _Transfers, file: Upload) -> list[str]:
         path = self._inside(file.path)

@@ -154,14 +154,17 @@ async def test_a_large_file_goes_out_and_comes_back_in_parts(
     assert (tmp_path / "back").read_bytes() == data
 
 
-@pytest.mark.parametrize("now", [b"twos", b"longer than it was"])
-async def test_a_file_written_since_it_was_listed_is_not_saved(
-    tmp_path: Path, bucket: Bucket, now: bytes
+@pytest.mark.parametrize("now", [b"twos", b"longer than it was", b"", None])
+async def test_a_file_written_since_it_was_listed_is_left_out_of_what_is_saved(
+    tmp_path: Path, bucket: Bucket, now: bytes | None
 ) -> None:
-    (tmp_path / "a").write_bytes(now)
-    with pytest.raises(Changed):
-        await Files(str(tmp_path)).upload([_upload("a", b"ones", f"{bucket.url}/a")])
-    assert bucket.objects == {}  # or it would be there for good, under the digest of another
+    (tmp_path / "b").write_bytes(b"same")
+    if now is not None:
+        (tmp_path / "a").write_bytes(now)
+    wanted = [_upload(n, d, f"{bucket.url}/{n}") for n, d in (("a", b"ones"), ("b", b"same"))]
+    assert await Files(str(tmp_path)).upload(wanted) == {"b": ['"/b"']}
+    # or it would be there for good, under the digest of another
+    assert bucket.objects == {"/b": b"same"}
 
 
 async def test_a_large_file_written_since_it_was_listed_is_not_joined(
@@ -169,8 +172,7 @@ async def test_a_large_file_written_since_it_was_listed_is_not_joined(
 ) -> None:
     (tmp_path / "a").write_bytes(b"twos")
     parts = [f"{bucket.url}/{n}" for n in range(2)]
-    with pytest.raises(Changed):
-        await Files(str(tmp_path)).upload([_upload("a", b"ones", *parts, part_size=2)])
+    assert await Files(str(tmp_path)).upload([_upload("a", b"ones", *parts, part_size=2)]) == {}
 
 
 def test_a_folder_elsewhere_is_not_reached_through_a_symlink(tmp_path: Path) -> None:

@@ -241,8 +241,8 @@ async def test_a_connection_lost_after_the_request_is_sent_is_an_error_not_a_ret
         )
         assert (await _call(relayed, "length", text="warm")).output == "4"  # pools a connection
         drop.set()
-        lost = await _call(relayed, "bump")
-        assert lost.error and "may have run" in lost.error
+        lost = await relayed.call("bump", {})
+        assert lost.unanswered and lost.error and "may have run" in lost.error
         direct = await call_host(endpoint, "counter", "bump", {}, key="once")
         assert json.loads(direct.text) == {"count": 2}  # the lost call ran exactly once
     finally:

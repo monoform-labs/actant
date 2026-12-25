@@ -78,6 +78,9 @@ class CallResponse(_Message):
     #: The method's result ends the agent's run, as a terminal tool result does
     #: (``MetadataKey.TERMINAL``). Never set on an error.
     terminal: bool = False
+    #: No service answered: the sandbox or the way to it is gone, and the call may have run.
+    #: Set with an error, by the caller's side. One that only took too long is not.
+    unanswered: bool = False
 
     def to_json(self) -> bytes:
         return self.model_dump_json().encode()
