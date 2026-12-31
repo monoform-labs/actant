@@ -23,7 +23,7 @@ from typing import TypeVar
 import httpx
 from pydantic import BaseModel
 
-#: Files, or parts of large ones, moved at once. At 128 the client's own work slows it down.
+#: Files, or parts of large ones, moved at once. 128 is no faster: one core is then full.
 CONCURRENCY = 64
 #: What a large object is fetched in.
 PART = 64 << 20
@@ -192,24 +192,33 @@ class Files:
 
 
 class _Transfers:
-    """Parts of files, ``CONCURRENCY`` at a time however many files they are of."""
+    """Parts of files, one at a time on each client however many files they are of."""
 
-    def __init__(self, client: httpx.AsyncClient) -> None:
-        self._client = client
-        self._room = asyncio.Semaphore(CONCURRENCY)
+    def __init__(self, clients: Iterable[httpx.AsyncClient]) -> None:
+        self._free: asyncio.Queue[httpx.AsyncClient] = asyncio.Queue()
+        for client in clients:
+            self._free.put_nowait(client)
+
+    @contextlib.asynccontextmanager
+    async def _client(self) -> AsyncIterator[httpx.AsyncClient]:
+        client = await self._free.get()
+        try:
+            yield client
+        finally:
+            self._free.put_nowait(client)
 
     async def put(self, url: str, path: Path, content: AsyncIterator[bytes], size: int) -> str:
         """``content``, ``size`` bytes of ``path``; its ETag."""
-        async with self._room:
+        async with self._client() as client:
             headers = {"Content-Length": str(size)}
-            reply = await self._client.put(url, content=content, headers=headers)
+            reply = await client.put(url, content=content, headers=headers)
             _check(reply, path)
             return reply.headers["ETag"]
 
     async def get(self, url: str, path: Path, start: int, size: int) -> None:
         """Those bytes of the object, written at the same place in ``path``."""
         headers = {"Range": f"bytes={start}-{start + size - 1}"}
-        async with self._room, self._client.stream("GET", url, headers=headers) as reply:
+        async with self._client() as client, client.stream("GET", url, headers=headers) as reply:
             _check(reply, path)
             with path.open("r+b") as out:
                 out.seek(start)
@@ -228,9 +237,24 @@ def _kept(found: os.stat_result) -> tuple[int, int]:
 
 @contextlib.asynccontextmanager
 async def _transfers() -> AsyncIterator[_Transfers]:
-    limits = httpx.Limits(max_connections=CONCURRENCY, max_keepalive_connections=CONCURRENCY)
-    async with httpx.AsyncClient(trust_env=False, limits=limits, timeout=STALLED_S) as client:
-        yield _Transfers(client)
+    """A client per connection: one that pools them looks through them all at each request, which
+    for thousands of small files takes longer than the files do."""
+    verify = httpx.create_ssl_context(trust_env=False)
+    one = httpx.Limits(max_connections=1, max_keepalive_connections=1)
+    async with contextlib.AsyncExitStack() as stack:
+        yield _Transfers(
+            [
+                await stack.enter_async_context(
+                    httpx.AsyncClient(
+                        verify=verify,
+                        trust_env=False,
+                        limits=one,
+                        timeout=STALLED_S,
+                    )
+                )
+                for _ in range(CONCURRENCY)
+            ]
+        )
 
 
 def _walk(path: Path, kept: Callable[[Path], bool]) -> Iterator[Path]:
