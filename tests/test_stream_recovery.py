@@ -550,17 +550,11 @@ def test_final_tools_are_validated_at_definition() -> None:
             final_tools=final_tools,
         )
 
-    class NoAllowedTools(FakeLLM):
-        supports_allowed_tools = False
-
     assert define(FakeLLM([]), ("edit",), set()).final_tools == ("edit",)
-    assert define(NoAllowedTools([]), (), set()).final_tools == ()
     with pytest.raises(ValueError, match="not registered"):
         define(FakeLLM([]), ("missing",), set())
     with pytest.raises(ValueError, match="not registered"):
         define(FakeLLM([]), ("edit",), {"other"})
-    with pytest.raises(ValueError, match="cannot honour"):
-        define(NoAllowedTools([]), ("edit",), set())
 
 
 @pytest.mark.parametrize(

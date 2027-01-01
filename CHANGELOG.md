@@ -6,6 +6,17 @@ affect users.
 
 ## Unreleased
 
+- Breaking: an app no longer needs to know which model an agent runs on. `LLMClient` declares `context_window_tokens` and `max_images_per_request` (`None`: not known), and `AnthropicProvider`, `OpenAIProvider` (GPT-6) and `GeminiProvider` know their own.
+- Breaking: `thinking_level` is an `actant.llm.ThinkingLevel` (`low`, `medium`, `high`, `xhigh`, `max`) on every provider, and one a model cannot give is refused when the client is made. `med` is gone.
+- Breaking: `final_tools` works on every model: a call to another tool on the last turn is answered with an error while the allowed ones run. A last turn that calls no tool ends as any other turn does, where it failed the run. `supports_allowed_tools` is gone, and `AgentDefinition.complete` takes `only` in place of `final_turn`.
+- Breaking: `QwenProvider`, its `qwen` model prefix and the `qwen` extra are gone.
+- Breaking: `GeminiProvider` takes the current models only (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-helium`, `gemini-3.8-flash`, `gemini-3.6-flash`, `gemini-3.5-flash-lite`) and needs google-genai 1.73. It reports usage, retries a busy server, sends its own turns back exactly as returned, keeps a tool's pictures in that tool's result, and passes tool schemas on unchanged. `check_thinking_support` is gone.
+- Breaking: `ToolCall.thought_signature` and `ToolCall.extra_content` are gone: a turn's `reasoning_items` hold them.
+- Breaking: `message_preprocessor` (`MessagePreprocessor`) is gone. `CompactionConfig.max_images` lowers the limit at which old pictures are dropped.
+- Claude goes on after an old picture is dropped: thinking bound to the changed messages is left out by the API, where the request was refused.
+- A turn whose thinking came back with no text keeps it for the next call, where it was lost, on Claude and GPT.
+- GPT's system prompt is sent as a leading developer message, so it is cached. From GPT-6.2 on, OpenAI never caches `instructions`.
+- Breaking: an answer that did not finish (refused, filtered, or out of length) raises `actant.llm.errors.StreamInterrupted` with the reason on every provider, and is not asked for again. A refused Claude answer passed as an empty one, and one out of length as whole.
 - A picture OpenAI could not download is tried again when the error comes inside a stream it had begun, as it already was when it came as a 400.
 - `actant.infra.sandbox.lazy.LazyFiles` shows a folder of stored files in a virtual machine without downloading it: a file is fetched by the first to read it, or in the background when it matches `ahead`. `Files.show` is the same call where nothing can be mounted, and downloads them.
 - `SandboxSpec.vm` runs a Modal sandbox as a virtual machine, where work on files is faster and a file system can be mounted. It takes no `gpu`. Modal 1.7.1 or later is required.

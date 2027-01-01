@@ -10,20 +10,24 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 import anthropic
+from anthropic.lib.streaming import ParsedMessageStreamEvent
+from anthropic.types import ToolUseBlock, Usage
+from anthropic.types.parsed_message import ParsedMessage
 from anthropic.types.cache_control_ephemeral_param import CacheControlEphemeralParam
 from anthropic.types.message_create_params import MessageCreateParamsBase
 from anthropic.types.message_param import MessageParam
-from anthropic.types.output_config_param import OutputConfigParam
 from anthropic.types.thinking_config_param import ThinkingConfigParam
 from anthropic.types.tool_union_param import ToolUnionParam
 
 from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
-from actant.llm.errors import StreamCancelled
+from actant.llm.base import THINKING_LEVELS, ThinkingLevel
+from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     WireBlock,
+    checked_thinking,
     env_api_key,
     sanitize_tool_messages,
     unresolved,
@@ -36,20 +40,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 64000
-THINKING_BUDGETS: dict[str, int] = {
+#: For models before 4.7; later ones take the level itself.
+THINKING_BUDGETS: dict[ThinkingLevel, int] = {
     "low": 1024,
-    "med": 10000,
     "medium": 10000,
     "high": 32000,
 }
-# thinking_level -> adaptive effort (4.7+).
-_ADAPTIVE_EFFORT: dict[str, str] = {
-    "low": "low",
-    "med": "medium",
-    "medium": "medium",
-    "high": "high",
-    "none": "low",
+# A thinking block is bound to the messages before it. When one of them changed (an old image
+# dropped), the API drops that thinking rather than refuse the request.
+_ADAPTIVE_THINKING: dict[str, object] = {
+    "type": "adaptive",
+    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
 }
+_BINDING_BETA = {"anthropic-beta": "thinking-binding-controls-2026-08-01"}
 ToolSchema = dict[str, object]
 _CACHE: dict[str, object] = {"type": "ephemeral"}
 # major, then a minor that is not a date snapshot.
@@ -63,15 +66,12 @@ class AnthropicProvider:
     to the client's per-request timeout.
     """
 
-    # tool_choice cannot name a subset of tools.
-    supports_allowed_tools = False
-
     def __init__(
         self,
         model_id: str,
         *,
         api_key: str | None = None,
-        thinking_level: str = "med",
+        thinking_level: ThinkingLevel = "medium",
         client: anthropic.AsyncAnthropic | None = None,
         rate_limiter: RateLimiter | None = None,
         turn_s: float | None = None,
@@ -80,7 +80,16 @@ class AnthropicProvider:
             raise ValueError("turn_s must be positive")
         self.turn_s = turn_s
         self.model_id = model_id
-        self.thinking_level = thinking_level
+        self.thinking_level: ThinkingLevel = checked_thinking(
+            model_id,
+            thinking_level,
+            THINKING_LEVELS if self._uses_adaptive_thinking() else tuple(THINKING_BUDGETS),
+        )
+        # 4.6 and later take 1M tokens; images per request follow the window.
+        version = _claude_version(model_id)
+        large = version is not None and version >= (4, 6)
+        self.context_window_tokens: int | None = 1_000_000 if large else 200_000
+        self.max_images_per_request: int | None = 600 if large else 100
         self.client = client or anthropic.AsyncAnthropic(
             api_key=env_api_key("ANTHROPIC_API_KEY", api_key)
         )
@@ -191,15 +200,14 @@ class AnthropicProvider:
             params["tools"] = cast(list[ToolUnionParam], converted_tools)
         if self._is_reasoning_model():
             if self._uses_adaptive_thinking():
-                effort = _ADAPTIVE_EFFORT.get(self.thinking_level, "medium")
-                params["thinking"] = cast(ThinkingConfigParam, {"type": "adaptive"})
-                params["output_config"] = cast(OutputConfigParam, {"effort": effort})
+                params["thinking"] = cast(ThinkingConfigParam, _ADAPTIVE_THINKING)
+                params["output_config"] = {"effort": self.thinking_level}
             else:
                 params["thinking"] = cast(
                     ThinkingConfigParam,
                     {
                         "type": "enabled",
-                        "budget_tokens": THINKING_BUDGETS.get(self.thinking_level, 10000),
+                        "budget_tokens": THINKING_BUDGETS[self.thinking_level],
                     },
                 )
         return params
@@ -215,9 +223,7 @@ class AnthropicProvider:
         max_output_tokens: int | None = None,
     ) -> Message:
         async with asyncio.timeout(self.turn_s):
-            return await self._complete(
-                system, messages, tools, listener, allowed_tools, max_output_tokens
-            )
+            return await self._complete(system, messages, tools, listener, max_output_tokens)
 
     async def _complete(
         self,
@@ -225,18 +231,8 @@ class AnthropicProvider:
         messages: Sequence[Message],
         tools: list[dict],
         listener: "StreamListener | None",
-        allowed_tools: tuple[str, ...],
         max_output_tokens: int | None,
     ) -> Message:
-        # The API cannot limit a turn to some of the tools it is sent, and dropping the rest
-        # would change the cached prefix. Allowing exactly the tools sent limits nothing, so it
-        # is sent as usual: the model may still answer without calling one.
-        sent = {tool["function"]["name"] for tool in tools if "function" in tool}
-        if allowed_tools and set(allowed_tools) != sent:
-            raise NotImplementedError(
-                "Anthropic cannot limit a turn to some of its tools: allowed_tools must name "
-                f"exactly the tools sent ({sorted(sent)}), got {sorted(allowed_tools)}"
-            )
         params = self._request_params(system, messages, tools)
         if max_output_tokens is not None:
             params["max_tokens"] = max_output_tokens
@@ -254,7 +250,12 @@ class AnthropicProvider:
         # this one reservation; a second layer here would multiply its attempts.
         estimated = self._estimate_tokens(messages, params)
         async with self._rate_limiter.reserve(estimated) as reservation:
-            message, actual = await self._stream(params, listener)
+            try:
+                message, actual = await self._stream(params, listener)
+            except StreamInterrupted as error:
+                if error.tokens is not None:
+                    reservation.record_actual(error.tokens)
+                raise
             reservation.record_actual(actual)
             return message
 
@@ -264,43 +265,13 @@ class AnthropicProvider:
         listener: "StreamListener | None",
     ) -> tuple[Message, int]:
         # Stream events tie tool-use deltas to their block only by index.
-        async with self.client.messages.stream(**params) as stream:
+        async with self.client.messages.stream(**params, extra_headers=_BINDING_BETA) as stream:
             if listener is not None:
-                tool_index_to_id: dict[int, str] = {}
+                calls: dict[int, str] = {}
                 async for event in stream:
                     if listener.cancel_requested():
                         raise StreamCancelled
-                    event_type = getattr(event, "type", None)
-                    if event_type == "content_block_start":
-                        block = getattr(event, "content_block", None)
-                        if getattr(block, "type", None) == "tool_use":
-                            tool_call_id = getattr(block, "id", "") or ""
-                            tool_name = getattr(block, "name", "") or ""
-                            if tool_call_id:
-                                tool_index_to_id[getattr(event, "index", -1)] = tool_call_id
-                                await listener.on_tool_call_start(tool_call_id, tool_name)
-                        continue
-                    if event_type == "content_block_stop":
-                        idx = getattr(event, "index", -1)
-                        tool_call_id = tool_index_to_id.pop(idx, None)
-                        if tool_call_id is not None:
-                            await listener.on_tool_call_args_complete(tool_call_id)
-                        continue
-                    if event_type != "content_block_delta":
-                        continue
-                    delta = getattr(event, "delta", None)
-                    delta_type = getattr(delta, "type", None)
-                    if delta_type == "text_delta":
-                        await listener.on_text_delta(getattr(delta, "text", "") or "")
-                    elif delta_type == "thinking_delta":
-                        await listener.on_thinking_delta(getattr(delta, "thinking", "") or "")
-                    elif delta_type == "input_json_delta":
-                        idx = getattr(event, "index", -1)
-                        tool_call_id = tool_index_to_id.get(idx)
-                        if tool_call_id is not None:
-                            partial = getattr(delta, "partial_json", "") or ""
-                            if partial:
-                                await listener.on_tool_call_args_delta(tool_call_id, partial)
+                    await _forward(event, listener, calls)
             response = await stream.get_final_message()
 
         text = ""
@@ -308,29 +279,24 @@ class AnthropicProvider:
         thinking_signature: str | None = None
         tool_calls: list[ToolCall] = []
 
-        for block in getattr(response, "content", []) or []:
-            block_type = getattr(block, "type", None)
-            if block_type == "text":
-                text += getattr(block, "text", "") or ""
-            elif block_type == "thinking":
-                thought += getattr(block, "thinking", "") or ""
-                if thinking_signature is None:
-                    thinking_signature = getattr(block, "signature", None)
-            elif block_type == "tool_use":
+        for block in response.content:
+            if block.type == "text":
+                text += block.text
+            elif block.type == "thinking":
+                thought += block.thinking
+                thinking_signature = thinking_signature or block.signature
+            elif block.type == "tool_use":
                 tool_calls.append(_tool_call_from_block(block))
 
-        usage = getattr(response, "usage", None)
+        usage = response.usage
         report = _usage_report(usage)
-        if listener is not None and usage is not None:
+        if listener is not None:
             await listener.on_usage(
-                getattr(response, "id", "") or "",
-                self.model_id,
-                report,
-                getattr(response, "stop_reason", None) or "unknown",
+                response.id, self.model_id, report, response.stop_reason or "unknown"
             )
-        input_tokens = cast("int | None", report.get("input_tokens"))
-        output_tokens = cast("int | None", report.get("output_tokens"))
-        actual_tokens = cast(int, report.get("total_tokens", 0))
+        input_tokens = cast(int, report["input_tokens"])
+        if response.stop_reason not in _FINISHED:
+            raise _unfinished(response, input_tokens + usage.output_tokens)
 
         return (
             Message(
@@ -342,11 +308,11 @@ class AnthropicProvider:
                 reasoning_items=[b.model_dump(exclude_none=True) for b in response.content]
                 or None,
                 input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_tokens=_usage_int(usage, "cache_read_input_tokens"),
-                cache_write_tokens=_usage_int(usage, "cache_creation_input_tokens"),
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_input_tokens,
+                cache_write_tokens=usage.cache_creation_input_tokens,
             ),
-            actual_tokens,
+            input_tokens + usage.output_tokens,
         )
 
     def _estimate_tokens(
@@ -386,45 +352,59 @@ def _returned(message: Message) -> bool:
     return bool(items) and all(isinstance(b, dict) and b.get("type") in _RETURNED for b in items)
 
 
-def _tool_call_from_block(block: object) -> ToolCall:
-    arguments = encode_arguments(getattr(block, "input", None))
-    return ToolCall(
-        id=getattr(block, "id", "") or "",
-        function=ToolCallFunction(
-            name=getattr(block, "name", "") or "",
-            arguments=arguments,
-        ),
+#: How an answer that is whole ends.
+_FINISHED = ("end_turn", "tool_use", "stop_sequence")
+
+
+def _unfinished(response: ParsedMessage[None], tokens: int) -> StreamInterrupted:
+    reason = response.stop_reason or "the stream closed"
+    if response.stop_reason == "refusal" and response.stop_details is not None:
+        reason = f"refusal ({response.stop_details.category}): {response.stop_details.explanation}"
+    return StreamInterrupted(
+        f"the model did not finish its answer: {reason}",
+        retryable=response.stop_reason is None,
+        tokens=tokens,
     )
 
 
-def _usage_int(usage: object, field: str) -> int | None:
-    """One usage count, or None when not reported."""
-    value = getattr(usage, field, None)
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
+async def _forward(
+    event: ParsedMessageStreamEvent[None], listener: "StreamListener", calls: dict[int, str]
+) -> None:
+    """One stream event to ``listener``. ``calls``: the id of the call each open block holds;
+    the events after a block's first name it only by index."""
+    if event.type == "content_block_start" and event.content_block.type == "tool_use":
+        calls[event.index] = event.content_block.id
+        await listener.on_tool_call_start(event.content_block.id, event.content_block.name)
+    elif event.type == "content_block_stop" and event.index in calls:
+        await listener.on_tool_call_args_complete(calls.pop(event.index))
+    elif event.type == "content_block_delta":
+        delta = event.delta
+        if delta.type == "text_delta":
+            await listener.on_text_delta(delta.text)
+        elif delta.type == "thinking_delta":
+            await listener.on_thinking_delta(delta.thinking)
+        elif delta.type == "input_json_delta" and delta.partial_json and event.index in calls:
+            await listener.on_tool_call_args_delta(calls[event.index], delta.partial_json)
 
 
-def _usage_report(usage: object) -> JSONObject:
+def _tool_call_from_block(block: ToolUseBlock) -> ToolCall:
+    return ToolCall(
+        id=block.id,
+        function=ToolCallFunction(name=block.name, arguments=encode_arguments(block.input)),
+    )
+
+
+def _usage_report(usage: Usage) -> JSONObject:
     """Usage in the OpenAI Responses shape (input includes cache)."""
-    uncached = _usage_int(usage, "input_tokens")
-    read = _usage_int(usage, "cache_read_input_tokens")
-    written = _usage_int(usage, "cache_creation_input_tokens")
-    output = _usage_int(usage, "output_tokens")
-    report: JSONObject = {}
-    if uncached is not None or read is not None or written is not None:
-        report["input_tokens"] = (uncached or 0) + (read or 0) + (written or 0)
-        report["input_tokens_details"] = {
-            "cached_tokens": read or 0,
-            "cache_write_tokens": written or 0,
-        }
-    if output is not None:
-        report["output_tokens"] = output
-    report["total_tokens"] = cast(int, report.get("input_tokens", 0)) + (output or 0)
-    return report
+    read = usage.cache_read_input_tokens or 0
+    written = usage.cache_creation_input_tokens or 0
+    total = usage.input_tokens + read + written
+    return {
+        "input_tokens": total,
+        "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+        "output_tokens": usage.output_tokens,
+        "total_tokens": total + usage.output_tokens,
+    }
 
 
 def _claude_version(model_id: str) -> tuple[int, int] | None:

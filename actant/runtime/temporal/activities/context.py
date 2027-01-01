@@ -25,8 +25,6 @@ from actant.infra.sandbox.registry import SandboxRegistry
 
 AgentResolver = Callable[[str, str], Awaitable[AgentDefinition]]
 
-MessagePreprocessor = Callable[[list[Message]], Awaitable[list[Message]]]
-
 
 class ActivityContext:
     """Worker dependencies available to every activity group."""
@@ -39,7 +37,6 @@ class ActivityContext:
         assets: AssetResolver | None = None,
         asset_store: AssetStore | None = None,
         event_sink: EventSink | None = None,
-        message_preprocessor: MessagePreprocessor | None = None,
         run_completion_handler: RunCompletionHandler | None = None,
         turn_gate: TurnGate | None = None,
         sandboxes: SandboxRegistry | None = None,
@@ -56,7 +53,6 @@ class ActivityContext:
         # Where tools store media they receive (a sandbox's images), read back by ``assets``.
         self.asset_store = asset_store
         self.event_sink = event_sink
-        self.message_preprocessor = message_preprocessor
         self.run_completion_handler = run_completion_handler
         self.turn_gate = turn_gate
         self.sandboxes = sandboxes
@@ -77,10 +73,8 @@ class ActivityContext:
         *,
         max_images: int | None = None,
     ) -> list[Message]:
-        """The app's preprocessor, the oldest images past ``max_images`` dropped from
-        view, then assets resolved for one model call."""
-        if self.message_preprocessor is not None:
-            messages = await self.message_preprocessor(messages)
+        """The oldest images past ``max_images`` dropped from view, then assets resolved
+        for one model call."""
         if max_images is not None:
             messages = drop_oldest_images(messages, max_images)
         return await prepare_messages(

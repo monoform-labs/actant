@@ -46,8 +46,6 @@ class ToolCall:
     id: str
     function: ToolCallFunction
     type: str = "function"
-    thought_signature: str | None = None
-    extra_content: dict[str, object] = field(default_factory=dict)
 
     @classmethod
     def from_raw(cls, value: "ToolCall | dict[str, object]") -> "ToolCall":
@@ -56,22 +54,16 @@ class ToolCall:
                 id=value.id,
                 function=ToolCallFunction.from_raw(value.function),
                 type=value.type,
-                thought_signature=value.thought_signature,
-                extra_content=deepcopy(value.extra_content),
             )
         if not isinstance(value, dict):
             raise TypeError(f"Expected ToolCall or dict, got {type(value).__name__}")
 
         raw_id = value.get("id", "")
         raw_type = value.get("type", "function")
-        raw_extra = value.get("extra_content", {})
-        raw_signature = value.get("thought_signature")
         return cls(
             id="" if raw_id is None else str(raw_id),
             function=ToolCallFunction.from_raw(cast(dict[str, object], value.get("function", {}))),
             type="function" if raw_type is None else str(raw_type),
-            thought_signature=str(raw_signature) if raw_signature is not None else None,
-            extra_content=deepcopy(raw_extra) if isinstance(raw_extra, dict) else {},
         )
 
     def to_dict(self) -> dict[str, object]:
@@ -81,10 +73,6 @@ class ToolCall:
         }
         if self.type != "function":
             data["type"] = self.type
-        if self.thought_signature is not None:
-            data["thought_signature"] = self.thought_signature
-        if self.extra_content:
-            data["extra_content"] = deepcopy(self.extra_content)
         return data
 
 

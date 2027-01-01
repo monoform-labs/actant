@@ -28,7 +28,6 @@ from actant.runtime.temporal.activities import TemporalRuntimeActivities
 from actant.runtime.temporal.activities.context import (
     ActivityContext,
     AgentResolver,
-    MessagePreprocessor,
 )
 from actant.runtime.temporal.types import (
     SignalName,
@@ -75,7 +74,6 @@ class AgentRuntime:
         event_sink: EventSink | None = None,
         turn_gate: TurnGate | None = None,
         run_completion_handler: RunCompletionHandler | None = None,
-        message_preprocessor: MessagePreprocessor | None = None,
         compaction_instructions: str = "",
         summarizers: Mapping[str, LLMClient] | None = None,
     ) -> None:
@@ -93,7 +91,6 @@ class AgentRuntime:
             event_sink=event_sink,
             turn_gate=turn_gate,
             run_completion_handler=run_completion_handler,
-            message_preprocessor=message_preprocessor,
             compaction_instructions=compaction_instructions,
             summarizers=summarizers,
             runtime=self,

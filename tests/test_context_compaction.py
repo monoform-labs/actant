@@ -22,6 +22,7 @@ from temporalio.worker import Replayer, Worker
 from actant.agents import AgentDefinition
 from actant.infra.blocks import BLOCKS, AssetBlock, CompactionBlock, TextBlock
 from actant.core import JSONObject
+from actant.llm.errors import StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
@@ -335,7 +336,7 @@ def test_images_drop_oldest_first_in_chunks_of_half_the_limit() -> None:
     assert kept == {1: 1, 2: 2, 3: 3, 4: 4, 5: 3, 6: 4, 7: 3, 8: 4, 9: 3, 10: 4, 11: 3, 12: 4}
     assert drop_oldest_images(_pictures(5), 4)[0].content == [
         TextBlock(text="photo 0"),
-        TextBlock(text='[image id=k0] dropped from view; recall_image("k0") shows it again'),
+        TextBlock(text="[image id=k0] dropped from view"),
     ]
 
 
@@ -364,7 +365,7 @@ def test_images_in_a_tool_result_count_and_drop_in_block_order() -> None:
     assert count_images([result]) == 2
     assert drop_oldest_images([result, *_pictures(1)], 2)[0].content == [
         TextBlock(text="a"),
-        TextBlock(text='[image id=k0] dropped from view; recall_image("k0") shows it again'),
+        TextBlock(text="[image id=k0] dropped from view"),
         TextBlock(text="b"),
         AssetBlock(storage_key="k1", mime="image/png"),
     ]
@@ -374,16 +375,17 @@ def test_images_summarize_by_default() -> None:
     assert CompactionConfig().image_limit == "summarize"
 
 
+@pytest.mark.parametrize(("model", "setting"), [(2, None), (600, 2), (2, 600)])
 async def test_dropping_images_holds_requests_under_the_limit_without_a_summary(
-    host: Host,
+    host: Host, model: int, setting: int | None
 ) -> None:
     s = _Setup(
         host,
         [_says("one", input_tokens=10), _says("two", input_tokens=10), _says("three")],
         context_window_tokens=1_000_000,
-        max_images_per_request=2,
+        max_images_per_request=model,
     )
-    dropping = CompactionConfig(image_limit="drop_oldest", background=0.5)
+    dropping = CompactionConfig(image_limit="drop_oldest", background=0.5, max_images=setting)
     await s.run([{"type": "text", "text": "look"}, _IMAGE, _IMAGE], dropping)
     await s.run([{"type": "text", "text": "and this"}, _IMAGE], dropping)
     await s.run([{"type": "text", "text": "and these"}, _IMAGE, _IMAGE], dropping)
@@ -1098,6 +1100,40 @@ async def test_a_summarizer_that_fails_falls_back_to_the_agents_model(
     assert await s.run("first", CompactionConfig(summarizer="down")) is RunStatus.IDLE
     [(_, block)] = await s.compactions()
     assert block.summary == "SUMMARY" and len(down.calls) == 1
+
+
+class _RefusedSummaryLLM(FakeLLM):
+    """Refuses every summary call (a call without tools)."""
+
+    async def complete(self, system, messages, tools, listener=None, **options) -> Message:
+        answer = await super().complete(system, messages, tools, listener, **options)
+        if not tools:
+            raise StreamInterrupted("refusal", retryable=False)
+        return answer
+
+
+async def test_a_refused_summary_fails_the_run_without_asking_again(
+    stores: RuntimeStores,
+) -> None:
+    replies = [_call("a", input_tokens=9_500), *[_says("no")] * 3]
+    llm = _RefusedSummaryLLM(replies, context_window_tokens=10_000)
+    await _in_a_workflow(stores, llm, _WINDOW)
+    [run] = await stores.runs.list_for_thread(_AGENT, _THREAD)
+    assert run.status is RunStatus.FAILED and "refusal" in (run.stop_reason or "")
+    assert len(llm.calls) == 2  # the turn, and one summary call
+
+
+async def test_a_summarizer_cut_at_its_cap_falls_back_to_the_agents_model(host: Host) -> None:
+    """As every provider does: an answer out of length raises, and is not returned."""
+    fast = _RefusedSummaryLLM([_says("half a summ")])
+    s = _Setup(
+        host,
+        [_call("a", input_tokens=9_500), _says("WHOLE"), _says("done")],
+        summarizers={"fast": fast},
+    )
+    await s.run("first", CompactionConfig(summarizer="fast", summary_tokens=1_000))
+    [(_, block)] = await s.compactions()
+    assert block.summary == "WHOLE" and len(fast.calls) == 1
 
 
 async def test_a_cancel_leaves_the_summary_in_flight_and_the_thread_goes_on(host: Host) -> None:

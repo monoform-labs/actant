@@ -62,12 +62,13 @@ message and usage record; before a retry the listener receives `on_stream_reset(
 (published as `stream_reset`), and consumers drop the deltas they have shown.
 
 Set `AgentDefinition.final_tools=("edit", "finish")` to constrain the last turn
-of each run. The full tool schema is retained, with a native OpenAI
-`allowed_tools` restriction and a short final-turn note. The
-names must be registered and allowed, and the client must declare
-`supports_allowed_tools = True`; otherwise the definition raises `ValueError`.
-Only OpenAI supports it today.
-See [OpenAI tool choice](https://developers.openai.com/api/docs/guides/function-calling#tool-choice).
+of each run, on any model. The model still gets every tool, and a short note names
+the ones it may call. OpenAI and Gemini are also told to call one of them; Claude has
+no such request. The cached prompt holds on OpenAI and Claude; Gemini read none of it
+on the last turn of the one run measured. A call to another tool is answered
+with an error that says why, and the allowed calls beside it run. A turn that calls
+no tool ends as any other turn does. The names must be registered and allowed;
+otherwise the definition raises `ValueError`.
 
 ## Start Temporal locally
 
@@ -539,9 +540,12 @@ again; without one in flight it compacts as above.
 then the rows at or after it plus the kept ones; `list_for_thread` remains the full transcript,
 compaction rows included. Images before the row are not sent again;
 `RecallImageTool(stores.messages)` gives the agent `recall_image(id)` to attach
-one again from the asset store by the id the summary lists. Limits left `None`
-fall back to attributes of the same names on the model client (`OpenAIProvider`
-declares 1,500 images unless given `max_images_per_request`).
+one again from the asset store by the id the summary lists.
+
+Each provider declares its own limits, so an app sets them only for a gateway that
+takes less. `CompactionConfig(image_limit="drop_oldest", max_images=120)` starts
+dropping old images sooner. The model keeps its thinking when one is dropped, except,
+on Claude, the thinking bound to messages that changed, which the API leaves out.
 
 ## Production checklist
 

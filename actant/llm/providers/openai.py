@@ -8,7 +8,7 @@ import random
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
 from enum import StrEnum
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, cast
 
 import httpx
 import openai
@@ -16,7 +16,12 @@ from openai.lib.streaming.responses import (
     AsyncResponseStream,
     ResponseStreamEvent,
 )
-from openai.types.responses import Response, ResponseErrorEvent
+from openai.types.responses import (
+    Response,
+    ResponseErrorEvent,
+    ResponseFunctionToolCall,
+    ResponseReasoningItem,
+)
 from openai.types.responses.response_create_params import (
     ResponseCreateParamsBase,
 )
@@ -25,18 +30,24 @@ from openai.types.responses.response_input_param import ResponseInputParam
 from openai.types.responses.tool_param import ToolParam
 from openai.types.shared_params.reasoning import Reasoning
 
-from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock
+from actant.infra.blocks import (
+    AssetBlock,
+    CompactionBlock,
+    InlineImageBlock,
+    PromptBlock,
+    TextBlock,
+    UrlImageBlock,
+)
 from actant.core import JSONObject
 from actant.llm.arguments import parse_arguments
-from actant.llm.errors import StreamCancelled
+from actant.llm.base import THINKING_LEVELS, ThinkingLevel
+from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     WireBlock,
-    convert_image_source,
+    checked_thinking,
     env_api_key,
-    normalize_json_schema,
     sanitize_tool_messages,
-    split_tool_content,
     unresolved,
 )
 from actant.llm.rate_limit import RateLimiter
@@ -47,20 +58,40 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 REASONING_MODELS = ("gpt-6", "gpt-5", "o1", "o3", "o4")
-REASONING_EFFORT: dict[str, str] = {
-    "low": "low",
-    "med": "medium",
-    "medium": "medium",
-    "high": "high",
-}
+#: The most input a GPT-6 model takes, below its 1,050,000-token window.
+GPT_6_INPUT_TOKENS = 922_000
 ToolSchema = dict[str, object]
 RequestParams = ResponseCreateParamsBase
 
 
-class _ToolStreamState(Protocol):
-    ids_by_key: dict[str, str]
-    names_by_id: dict[str, str]
-    started: set[str]
+def normalize_json_schema(schema: object) -> object:
+    if not isinstance(schema, dict):
+        return schema
+
+    result: dict[str, object] = {}
+    for key, value in schema.items():
+        if key == "prefixItems":
+            if value and isinstance(value, list):
+                result["items"] = normalize_json_schema(value[0])
+            continue
+        if key == "$defs" and isinstance(value, dict):
+            result[key] = {k: normalize_json_schema(v) for k, v in value.items()}
+        elif isinstance(value, dict):
+            result[key] = normalize_json_schema(value)
+        elif isinstance(value, list):
+            result[key] = [normalize_json_schema(item) for item in value]
+        else:
+            result[key] = value
+    return result
+
+
+def convert_image_source(block: InlineImageBlock | UrlImageBlock) -> WireBlock:
+    """An image as an OpenAI Responses ``input_image``."""
+    if isinstance(block, UrlImageBlock):
+        url = block.url
+    else:
+        url = f"data:{block.source.media_type};base64,{block.source.data}"
+    return {"type": "input_image", "image_url": url, "detail": "high"}
 
 
 def content_to_openai_user_parts(
@@ -100,14 +131,12 @@ class OpenAIProvider:
     refuses a key over 64 characters.
     """
 
-    supports_allowed_tools = True
-
     def __init__(
         self,
         model_id: str,
         *,
         api_key: str | None = None,
-        thinking_level: str = "med",
+        thinking_level: ThinkingLevel = "medium",
         client: openai.AsyncOpenAI | None = None,
         rate_limiter: RateLimiter | None = None,
         idle_s: float = 60.0,
@@ -120,13 +149,15 @@ class OpenAIProvider:
     ) -> None:
         self.model_id = model_id
         self.cache_key = cache_key
-        # Limits for context compaction (``CompactionConfig``). The window
-        # depends on the model and deployment, so it is never guessed. Images
-        # per request default to OpenAI's documented 1,500; a gateway that
-        # takes fewer says so with ``max_images_per_request``.
-        self.context_window_tokens = context_window_tokens
-        self.max_images_per_request = max_images_per_request or OPENAI_REQUEST_IMAGES
-        self.thinking_level = thinking_level
+        gpt_6 = model_id.startswith("gpt-6")
+        # OpenAI's own limits; a gateway that takes less is given its own.
+        self.context_window_tokens: int | None = context_window_tokens or (
+            GPT_6_INPUT_TOKENS if gpt_6 else None
+        )
+        self.max_images_per_request: int | None = max_images_per_request or OPENAI_REQUEST_IMAGES
+        self.thinking_level: ThinkingLevel = checked_thinking(
+            model_id, thinking_level, THINKING_LEVELS if gpt_6 else ("low", "medium", "high")
+        )
         # This provider owns retries; SDK retries would stack under each attempt.
         self.client = (
             client.with_options(max_retries=0)
@@ -211,11 +242,12 @@ class OpenAIProvider:
     @staticmethod
     def _convert_tool_message(message: Message) -> ToolSchema:
         # Images go inside the output, in block order, so each stays beside its caption.
-        text, images = split_tool_content(message.content)
+        parts = content_to_openai_user_parts(message.content)
+        texts = [str(part["text"]) for part in parts if part["type"] == "input_text"]
         return {
             "type": "function_call_output",
             "call_id": message.tool_call_id or f"call_{uuid.uuid4().hex}",
-            "output": content_to_openai_user_parts(message.content) if images else text,
+            "output": "\n".join(texts) if len(texts) == len(parts) else parts,
         }
 
     @property
@@ -232,12 +264,13 @@ class OpenAIProvider:
     def _request_params(
         self, system: str, messages: Sequence[Message], tools: list[dict]
     ) -> RequestParams:
+        # Not ``instructions``: from GPT-6.2 on, OpenAI puts those last and never caches them.
+        rules = [{"type": "message", "role": "developer", "content": system}] if system else []
         params: RequestParams = {
             "model": self.model_id,
-            "instructions": system,
             "input": cast(
                 ResponseInputParam,
-                self.convert_messages(sanitize_tool_messages(messages)),
+                [*rules, *self.convert_messages(sanitize_tool_messages(messages))],
             ),
             "store": False,
         }
@@ -250,7 +283,7 @@ class OpenAIProvider:
             params["reasoning"] = cast(
                 Reasoning,
                 {
-                    "effort": REASONING_EFFORT.get(self.thinking_level, "medium"),
+                    "effort": self.thinking_level,
                     "summary": "auto",
                 },
             )
@@ -368,7 +401,7 @@ class OpenAIProvider:
         self, stream: AsyncResponseStream[None], listener: "StreamListener | None"
     ) -> Response | ToolCall:
         """The completed response, or the one tool call its stream stalled in."""
-        tool_stream_state = _OpenAIToolStreamState()
+        calls: dict[int, str] = {}
         events = stream.__aiter__()
         stalled = _StalledCall()
         emitting = False
@@ -398,7 +431,7 @@ class OpenAIProvider:
                 if call is not None:
                     return call
             if listener is not None:
-                await _forward_stream_event(event, listener, tool_stream_state)
+                await _forward(event, listener, calls)
         if failed is not None:
             raise _unfinished(failed)
         return await self._completed(stream)
@@ -437,21 +470,25 @@ class OpenAIProvider:
         tool_calls: list[ToolCall] = []
         reasoning_items: list[ToolSchema] = []
 
-        for item in getattr(response, "output", []) or []:
-            item_type = getattr(item, "type", None)
-            if item_type == "message":
-                for block in getattr(item, "content", []) or []:
-                    if getattr(block, "type", None) in ("output_text", "text"):
-                        text += getattr(block, "text", "") or ""
-            elif item_type == "function_call":
-                tool_calls.append(_function_call_to_tool_call(item))
-            elif item_type == "reasoning":
-                for summary in getattr(item, "summary", []) or []:
-                    thought += getattr(summary, "text", "") or ""
-                if reasoning_item := _extract_reasoning_item(item):
-                    reasoning_items.append(reasoning_item)
+        for item in response.output:
+            if item.type == "message":
+                for part in item.content:
+                    if part.type == "refusal":
+                        raise StreamInterrupted(
+                            f"the model's answer is a refusal: {part.refusal}",
+                            retryable=False,
+                            tokens=response.usage.total_tokens if response.usage else None,
+                        )
+                    text += part.text
+            elif item.type == "function_call":
+                function = ToolCallFunction(name=item.name, arguments=item.arguments)
+                tool_calls.append(ToolCall(id=item.call_id, function=function))
+            elif item.type == "reasoning":
+                thought += "".join(summary.text for summary in item.summary)
+                if item.encrypted_content:
+                    reasoning_items.append(_sealed(item))
 
-        usage = getattr(response, "usage", None)
+        usage = response.usage
         if listener is not None and usage is not None:
             await listener.on_usage(
                 response.id,
@@ -459,23 +496,22 @@ class OpenAIProvider:
                 cast(JSONObject, usage.model_dump(mode="json")),
                 response.status or "unknown",
             )
-        # ``cache_write_tokens`` is some gateways', beside the SDK's ``cached_tokens``.
-        details = getattr(usage, "input_tokens_details", None)
+        # A gateway may leave the details out, and some add ``cache_write_tokens``.
+        details = usage.input_tokens_details if usage is not None else None
         message = Message(
             role="assistant",
             content=text or None,
             tool_calls=tool_calls or None,
             thought_summary=thought or None,
             reasoning_items=cast(list[object], reasoning_items) or None,
-            input_tokens=_usage_int(usage, "input_tokens"),
-            output_tokens=_usage_int(usage, "output_tokens"),
-            cache_read_tokens=_usage_int(details, "cached_tokens"),
-            cache_write_tokens=_usage_int(details, "cache_write_tokens"),
+            input_tokens=usage.input_tokens if usage else None,
+            output_tokens=usage.output_tokens if usage else None,
+            cache_read_tokens=details.cached_tokens if details else None,
+            cache_write_tokens=getattr(details, "cache_write_tokens", None),
         )
         # The limiter wants the server's own total, which includes
         # reasoning tokens the input/output split may not surface.
-        actual_tokens = int(getattr(usage, "total_tokens", 0) or 0)
-        return message, actual_tokens
+        return message, usage.total_tokens if usage is not None else 0
 
     def _estimate_tokens(self, messages: Sequence[Message], params: RequestParams) -> int:
         # Conservative char-heuristic. ~4 chars/token is OpenAI's rule
@@ -488,19 +524,6 @@ class OpenAIProvider:
             input_estimate *= 2
         output_ceiling = int(params.get("max_output_tokens") or 2048)
         return input_estimate + output_ceiling
-
-
-class StreamInterrupted(RuntimeError):
-    """A response cannot be committed because its stream did not complete.
-
-    ``retryable`` says whether another attempt can succeed; ``tokens`` is what the
-    attempt consumed when the server reported usage.
-    """
-
-    def __init__(self, message: str, *, retryable: bool, tokens: int | None = None) -> None:
-        super().__init__(message)
-        self.retryable = retryable
-        self.tokens = tokens
 
 
 class ContentBlocked(StreamInterrupted):
@@ -586,126 +609,32 @@ def _is_image_fetch_failure(error: openai.APIError) -> bool:
     return error.code == _ErrorCode.INVALID_VALUE and error.param == _IMAGE_URL_PARAM
 
 
-def _extract_reasoning_item(item: object) -> ToolSchema | None:
-    encrypted_content = getattr(item, "encrypted_content", None)
-    if not encrypted_content:
-        return None
+def _sealed(item: ResponseReasoningItem) -> ToolSchema:
+    """A reasoning item as the next request sends it back."""
     return {
-        "id": getattr(item, "id", None),
+        "id": item.id,
         "type": "reasoning",
-        "summary": [
-            {"type": getattr(s, "type", "summary_text"), "text": getattr(s, "text", "")}
-            for s in getattr(item, "summary", []) or []
-        ],
-        "encrypted_content": encrypted_content,
+        "summary": [{"type": summary.type, "text": summary.text} for summary in item.summary],
+        "encrypted_content": item.encrypted_content,
     }
 
 
-class _OpenAIToolStreamState:
-    def __init__(self) -> None:
-        self.ids_by_key: dict[str, str] = {}
-        self.names_by_id: dict[str, str] = {}
-        self.started: set[str] = set()
-
-
-async def _forward_stream_event(
-    event: object,
-    listener: "StreamListener",
-    state: _ToolStreamState,
+async def _forward(
+    event: ResponseStreamEvent[None], listener: "StreamListener", calls: dict[int, str]
 ) -> None:
-    event_type = getattr(event, "type", None)
-    if event_type == "response.output_text.delta":
-        await listener.on_text_delta(getattr(event, "delta", "") or "")
-        return
-    if event_type == "response.reasoning_summary_text.delta":
-        await listener.on_thinking_delta(getattr(event, "delta", "") or "")
-        return
-    if event_type == "response.output_item.added":
-        item = getattr(event, "item", None)
-        if getattr(item, "type", None) != "function_call":
-            return
-        tool_call_id = _stream_tool_call_id(item)
-        tool_name = getattr(item, "name", "") or ""
-        _remember_stream_tool_call(event, item, tool_call_id, tool_name, state)
-        await _emit_tool_call_start(listener, tool_call_id, tool_name, state)
-        return
-    if event_type == "response.function_call_arguments.delta":
-        tool_call_id = _lookup_stream_tool_call_id(event, state)
-        if tool_call_id is None:
-            return
-        tool_name = state.names_by_id.get(tool_call_id, "")
-        await _emit_tool_call_start(listener, tool_call_id, tool_name, state)
-        await listener.on_tool_call_args_delta(tool_call_id, getattr(event, "delta", "") or "")
-        return
-    if event_type == "response.function_call_arguments.done":
-        tool_call_id = _lookup_stream_tool_call_id(event, state)
-        if tool_call_id is not None:
-            await listener.on_tool_call_args_complete(tool_call_id)
-
-
-async def _emit_tool_call_start(
-    listener: "StreamListener",
-    tool_call_id: str,
-    tool_name: str,
-    state: _ToolStreamState,
-) -> None:
-    if tool_call_id in state.started:
-        return
-    state.started.add(tool_call_id)
-    await listener.on_tool_call_start(tool_call_id, tool_name)
-
-
-def _remember_stream_tool_call(
-    event: object,
-    item: object,
-    tool_call_id: str,
-    tool_name: str,
-    state: _ToolStreamState,
-) -> None:
-    state.names_by_id[tool_call_id] = tool_name
-    for key in _stream_keys(event):
-        state.ids_by_key[key] = tool_call_id
-    for key in _stream_keys(item):
-        state.ids_by_key[key] = tool_call_id
-
-
-def _lookup_stream_tool_call_id(event: object, state: _ToolStreamState) -> str | None:
-    for key in _stream_keys(event):
-        tool_call_id = state.ids_by_key.get(key)
-        if tool_call_id is not None:
-            return tool_call_id
-    return None
-
-
-def _stream_keys(obj: object) -> list[str]:
-    keys: list[str] = []
-    for attr in ("item_id", "id"):
-        value = getattr(obj, attr, None)
-        if isinstance(value, str) and value:
-            keys.append(f"{attr}:{value}")
-    output_index = getattr(obj, "output_index", None)
-    if isinstance(output_index, int):
-        keys.append(f"output_index:{output_index}")
-    return keys
-
-
-def _stream_tool_call_id(item: object) -> str:
-    return (
-        getattr(item, "call_id", None) or getattr(item, "id", None) or f"call_{uuid.uuid4().hex}"
-    )
-
-
-def _function_call_to_tool_call(item: object) -> ToolCall:
-    call_id = (
-        getattr(item, "call_id", None) or getattr(item, "id", None) or f"call_{uuid.uuid4().hex}"
-    )
-    return ToolCall(
-        id=call_id,
-        function=ToolCallFunction(
-            name=getattr(item, "name", "") or "",
-            arguments=getattr(item, "arguments", "") or "",
-        ),
-    )
+    """One stream event to ``listener``. ``calls``: the id of the call at each output index,
+    which is all the events after its first name it by."""
+    if event.type == "response.output_text.delta":
+        await listener.on_text_delta(event.delta)
+    elif event.type == "response.reasoning_summary_text.delta":
+        await listener.on_thinking_delta(event.delta)
+    elif event.type == "response.output_item.added" and event.item.type == "function_call":
+        calls[event.output_index] = event.item.call_id
+        await listener.on_tool_call_start(event.item.call_id, event.item.name)
+    elif event.type == "response.function_call_arguments.delta" and event.output_index in calls:
+        await listener.on_tool_call_args_delta(calls[event.output_index], event.delta)
+    elif event.type == "response.function_call_arguments.done" and event.output_index in calls:
+        await listener.on_tool_call_args_complete(calls[event.output_index])
 
 
 def _message_chars(message: Message) -> int:
@@ -727,40 +656,14 @@ def _message_chars(message: Message) -> int:
     return total
 
 
-def _parse_retry_after(exc: openai.RateLimitError) -> float | None:
-    """Extract retry-after / retry-after-ms from the response."""
-    response = getattr(exc, "response", None)
-    if response is None:
-        return None
-    headers = getattr(response, "headers", None) or {}
-    ms = headers.get("retry-after-ms") if hasattr(headers, "get") else None
-    if ms is not None:
+def _parse_retry_after(error: openai.RateLimitError) -> float | None:
+    """The seconds the server asks to wait, or None when it gives no number."""
+    for name, unit in (("retry-after-ms", 1000.0), ("retry-after", 1.0)):
         try:
-            return float(ms) / 1000.0
-        except (TypeError, ValueError):
-            pass
-    secs = headers.get("retry-after") if hasattr(headers, "get") else None
-    if secs is not None:
-        try:
-            return float(secs)
-        except (TypeError, ValueError):
-            pass
+            return float(error.response.headers[name]) / unit
+        except (KeyError, ValueError):  # not sent, or a date
+            continue
     return None
-
-
-def _usage_int(usage: object, field: str) -> int | None:
-    """Read one token count off a provider usage object.
-
-    None when the provider did not report the field at all, so callers
-    can tell "not reported" from a genuine zero.
-    """
-    value = getattr(usage, field, None)
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
 
 
 class _StalledCall:
@@ -775,14 +678,12 @@ class _StalledCall:
         self.arguments: list[str] = []
         self.whitespace = 0
 
-    def open(self, item: object, index: int) -> None:
+    def open(self, item: ResponseFunctionToolCall, index: int) -> None:
         self.calls += 1
         self.index = index
-        self.item_id = getattr(item, "id", None)
-        self.call_id = getattr(item, "call_id", None)
-        self.name = getattr(item, "name", None)
+        self.item_id, self.call_id, self.name = item.id, item.call_id, item.name
         self.whitespace = 0
-        self.arguments = [getattr(item, "arguments", "") or ""]
+        self.arguments = [item.arguments]
 
     def close(self, index: int) -> None:
         if self.index == index:

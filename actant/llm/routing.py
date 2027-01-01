@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from actant.llm.base import LLMClient
+from actant.llm.base import LLMClient, ThinkingLevel
 
 MODEL_PREFIXES: dict[str, str] = {
     "claude": "anthropic",
@@ -11,7 +11,6 @@ MODEL_PREFIXES: dict[str, str] = {
     "o3": "openai",
     "o4": "openai",
     "gemini": "gemini",
-    "qwen": "qwen",
 }
 
 
@@ -31,7 +30,7 @@ def provider_for_model(model_id: str) -> str:
     )
 
 
-def llm_for_model(model_id: str, *, thinking_level: str = "med") -> LLMClient:
+def llm_for_model(model_id: str, *, thinking_level: ThinkingLevel = "medium") -> LLMClient:
     provider = provider_for_model(model_id)
     if provider == "anthropic":
         try:
@@ -63,12 +62,4 @@ def llm_for_model(model_id: str, *, thinking_level: str = "med") -> LLMClient:
                 ) from exc
             raise
         return GeminiProvider(model_id=model_id, thinking_level=thinking_level)
-    if provider == "qwen":
-        try:
-            from actant.llm.providers.qwen import QwenProvider
-        except ModuleNotFoundError as exc:
-            if exc.name == "openai":
-                raise ImportError("Qwen support requires `pip install 'actant[qwen]'`.") from exc
-            raise
-        return QwenProvider(model_id=model_id)
     raise ValueError(f"Unsupported provider: {provider}")
