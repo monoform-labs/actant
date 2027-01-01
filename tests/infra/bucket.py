@@ -13,6 +13,8 @@ class Bucket:
         self.url = ""
         #: The path of each GET answered, in order.
         self.read: list[str] = []
+        #: How many more GETs are cut off before they are answered.
+        self.broken = 0
 
     async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         verb, path, _ = (await reader.readline()).decode().split()
@@ -31,6 +33,10 @@ class Bucket:
             except asyncio.IncompleteReadError:  # as storage does: cut short, it is nothing
                 writer.close()
                 return
+        elif self.broken:
+            self.broken -= 1
+            writer.close()
+            return
         elif path in self.objects:
             body = self.objects[path][wanted]
             self.read.append(path)

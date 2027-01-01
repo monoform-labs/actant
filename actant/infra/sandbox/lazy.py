@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 
+import httpx
 from pydantic import BaseModel
 
 from actant.infra.sandbox.files import Download, Files, Transfers, transfers
@@ -35,6 +36,10 @@ from actant.infra.sandbox.files import Download, Files, Transfers, transfers
 LAYERS = Path("/var/lib/actant-lazy")
 #: Downloads at once of what is fetched ahead: the connections left are for what is read.
 AHEAD = 48
+#: Between two bytes of a download. A program is waiting for it, so less than for a whole folder.
+STALLED_S = 10.0
+#: How often a file is asked for when the connection breaks. An answer from storage is final.
+TRIES = 3
 READY = b"ready\n"
 
 
@@ -141,7 +146,7 @@ class LazyFolder:
     async def serve(self, mounted: Coroutine[Any, Any, object]) -> None:
         """Fetch what is asked for until ``mounted``, which runs the file system, ends."""
         self._fetched.mkdir(parents=True, exist_ok=True)
-        async with transfers() as self._transfers:
+        async with transfers(STALLED_S) as self._transfers:
             ahead = asyncio.create_task(self._fetch_ahead())
             try:
                 await mounted
@@ -161,16 +166,23 @@ class LazyFolder:
     async def _fetch(self, file: Download) -> None:
         task = self._fetching.get(file.sha256)
         if task is None:
-            assert self._transfers is not None
-            held = file.model_copy(update={"path": file.sha256})
-            task = asyncio.create_task(self._store.fetch(self._transfers, held))
-            self._fetching[file.sha256] = task
+            task = self._fetching[file.sha256] = asyncio.create_task(self._download(file))
         try:
             await asyncio.shield(task)
         except Exception as error:
             self._fetching.pop(file.sha256, None)
-            print(f"{file.path}: {error}", file=sys.stderr, flush=True)
+            _say(file, error)
             raise
+
+    async def _download(self, file: Download) -> None:
+        assert self._transfers is not None
+        held = file.model_copy(update={"path": file.sha256})
+        for _ in range(TRIES - 1):
+            try:
+                return await self._store.fetch(self._transfers, held)
+            except httpx.TransportError as broken:
+                _say(file, broken)
+        await self._store.fetch(self._transfers, held)
 
     # What mfusepy calls, each from a thread of its own.
 
@@ -212,6 +224,10 @@ class LazyFolder:
         if path not in self._files:
             raise OSError(errno.ENOENT, path)
         return self._files[path]
+
+
+def _say(file: Download, error: Exception) -> None:
+    print(f"{file.path}: {type(error).__name__} {error}", file=sys.stderr, flush=True)
 
 
 def _run(*argv: str) -> None:

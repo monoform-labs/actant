@@ -77,9 +77,12 @@ async def test_a_file_is_downloaded_once_by_the_first_to_open_it(
         bucket.objects[f"/{gone}"] = b"table"  # a failure is not kept: the next read asks again
         assert await asyncio.to_thread(read, "/objects/table/main.py") == b"table"
 
+        bucket.broken = 2  # a broken connection is not an answer
+        assert await asyncio.to_thread(read, "/scene.py") == b"a = 1\n"
+
     await folder.serve(use())
     asked = [*map(len, [set(bucket.read), bucket.read])]
-    assert asked == [5, 5]  # the model, the shared script, the table, and both photos
+    assert asked == [6, 6]  # the model, a shared script, the table, the scene, both photos
 
 
 EDITS = {

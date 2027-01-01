@@ -246,7 +246,7 @@ def _kept(found: os.stat_result) -> tuple[int, int]:
 
 
 @contextlib.asynccontextmanager
-async def transfers() -> AsyncIterator[Transfers]:
+async def transfers(stalled_s: float = STALLED_S) -> AsyncIterator[Transfers]:
     """A client per connection: one that pools them looks through them all at each request, which
     for thousands of small files takes longer than the files do."""
     verify = httpx.create_ssl_context(trust_env=False)
@@ -259,7 +259,7 @@ async def transfers() -> AsyncIterator[Transfers]:
                         verify=verify,
                         trust_env=False,
                         limits=one,
-                        timeout=STALLED_S,
+                        timeout=stalled_s,
                     )
                 )
                 for _ in range(CONCURRENCY)
