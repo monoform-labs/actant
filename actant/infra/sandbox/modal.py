@@ -145,10 +145,11 @@ class ModalSandboxProvider:
             cpu=spec.cpu,
             memory=spec.memory_mb,
             gpu=spec.gpu,
+            runtime="vm" if spec.vm else "gvisor",  # named: Modal may change its default
             region=list(spec.region) if isinstance(spec.region, tuple) else spec.region,
             timeout=spec.timeout_s,
             idle_timeout=spec.idle_timeout_s,
-            **_network(spec),
+            outbound_policy=_outbound(modal, spec),
             # The host needs these; ``exec`` removes ``scrub_env`` per command.
             secrets=secrets,
             env=dict(spec.env) or None,
@@ -207,16 +208,16 @@ class ModalSandboxProvider:
         return handle
 
 
-def _network(spec: SandboxSpec) -> dict[str, list[str]]:
-    """Outbound allowlists for ``spec.network=False``.
+def _outbound(modal: Any, spec: SandboxSpec) -> Any:
+    """Where the sandbox may connect to; ``None`` for anywhere.
 
     Not ``block_network``: that also cuts the inbound connect-token proxy and
-    rejects a TCP probe. An empty allowlist denies all outbound traffic.
+    rejects a TCP probe.
     """
     if spec.network:
-        return {}
-    hosts = list(spec.hosts)
-    return {"outbound_domain_allowlist": hosts} if hosts else {"outbound_cidr_allowlist": []}
+        return None
+    hosts = [modal.OutboundRoute.tls(domains=list(spec.hosts))] if spec.hosts else []
+    return modal.OutboundPolicy(routes=[*hosts, modal.OutboundRoute.any().block()])
 
 
 def _disk(path: str) -> str:

@@ -95,6 +95,11 @@ class _FakeModal:
         )
         self.CloudBucketMount = lambda bucket, **kw: ("mount", bucket, kw)
         self.Probe = SimpleNamespace(with_tcp=lambda port: _Probe(tcp=port))
+        self.OutboundPolicy = lambda routes: routes
+        self.OutboundRoute = SimpleNamespace(
+            tls=lambda domains: ("tls", domains),
+            any=lambda: SimpleNamespace(block=lambda: "block the rest"),
+        )
 
 
 @pytest.fixture
@@ -122,7 +127,8 @@ async def test_by_default_a_sandbox_is_its_disk_alone(
     assert isinstance(sandbox, ModalSandbox) and await sandbox.endpoint() is None
     args, kw = fake.created
     assert args == () and kw["readiness_probe"] is None
-    assert kw["outbound_cidr_allowlist"] == [] and kw["gpu"] is None and kw["secrets"] == []
+    assert kw["outbound_policy"] == ["block the rest"]
+    assert kw["runtime"] == "gvisor" and kw["gpu"] is None and kw["secrets"] == []
     assert kw["region"] is None  # anywhere, unless the spec says
     assert kw["workdir"] == DISK_PATH and kw["env"] is None and kw["volumes"] == {}
     assert fake.tokens == []
@@ -139,11 +145,22 @@ async def test_a_disk_reaches_only_the_named_hosts_and_its_mounts_take_the_keys(
     spec = SandboxSpec(backend="modal", hosts=("store.example",), mounts=mounts)
     await provider.open(spec, sandbox_id="t1")
     _, kw = fake.created
-    assert kw["outbound_domain_allowlist"] == ["store.example"]
+    assert kw["outbound_policy"] == [("tls", ["store.example"]), "block the rest"]
     bucket = {"bucket_endpoint_url": "https://r2.example", "secret": "secret:r2"}
     options = {"key_prefix": "up/o1/", "read_only": True, **bucket}
     assert kw["volumes"] == {f"{DISK_PATH}/up/o1": ("mount", "b", options)}
     assert kw["secrets"] == [] and kw["env"] is None
+
+
+async def test_a_virtual_machine_is_asked_for_by_the_spec_and_takes_no_gpu(
+    monkeypatch: pytest.MonkeyPatch, provider: ModalSandboxProvider
+) -> None:
+    fake = _FakeModal()
+    _use(monkeypatch, fake)
+    await provider.open(SandboxSpec(backend="modal", vm=True), sandbox_id="t1")
+    assert fake.created[1]["runtime"] == "vm"
+    with pytest.raises(ValueError, match="takes no GPU"):
+        SandboxSpec(backend="modal", vm=True, gpu="L4")
 
 
 @pytest.mark.parametrize("paths", [("a", "a/b"), ("a/b", "a"), ("a", "a")])
@@ -206,7 +223,7 @@ async def test_services_are_served_behind_a_connect_token(
     )
     assert kw["readiness_probe"] == _Probe(tcp=9000)
     assert "encrypted_ports" not in kw and "unencrypted_ports" not in kw
-    assert kw["gpu"] == "L4" and "outbound_cidr_allowlist" not in kw
+    assert kw["gpu"] == "L4" and kw["outbound_policy"] is None
     assert kw["region"] == ["us-east", "us-west"]
     assert kw["secrets"] == ["secret:service"]
     assert kw["env"] == {"MODE": "test"} and kw["tags"] == {"actant_thread": "t1"}

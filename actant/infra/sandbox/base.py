@@ -175,6 +175,9 @@ class SandboxSpec:
     env: Mapping[str, str] = field(default_factory=dict)
     #: A GPU type the backend understands (``"L4"``, ``"H100"``); ``None`` for CPU only.
     gpu: str | None = None
+    #: A virtual machine with its own Linux kernel, on a backend that has them (Modal): work on
+    #: files is faster and it can mount a file system of its own. It takes no ``gpu``.
+    vm: bool = False
     #: Where the backend may place the sandbox: a region it understands (Modal's ``"us"``,
     #: ``"us-east"``) or several; ``None`` for anywhere. Modal's default also places
     #: sandboxes in Europe and Asia; one belongs near the bucket its files are kept in.
@@ -205,6 +208,8 @@ class SandboxSpec:
     def __post_init__(self) -> None:
         if not (math.isfinite(self.ready_timeout_s) and self.ready_timeout_s > 0):
             raise ValueError("ready_timeout_s must be a positive, finite number")
+        if self.vm and self.gpu is not None:
+            raise ValueError(f"a virtual machine takes no GPU: {self.gpu!r}")
         held = [m.path for m in self.mounts]
         for i, path in enumerate(held):
             for other in held[:i]:
