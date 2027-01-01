@@ -7,6 +7,7 @@ import logging
 import random
 import uuid
 from collections.abc import AsyncIterator, Mapping, Sequence
+from enum import StrEnum
 from typing import TYPE_CHECKING, Protocol, cast
 
 import httpx
@@ -510,12 +511,27 @@ class ContentBlocked(StreamInterrupted):
         super().__init__(message, retryable=False)
 
 
-# Response and stream error codes worth another attempt; the rest describe the request.
-_TRANSIENT_CODES = frozenset({"server_error", "rate_limit_exceeded"})
+class _ErrorCode(StrEnum):
+    """The OpenAI error codes acted on here. Codes are its API; the messages beside them are
+    prose that may change, and are never matched."""
+
+    SERVER_ERROR = "server_error"
+    RATE_LIMIT = "rate_limit_exceeded"
+    IMAGE_DOWNLOAD = "failed_to_download_image"
+    INVALID_VALUE = "invalid_value"
+    CONTENT_POLICY = "content_policy_violation"
+
+
+#: Worth another attempt; the rest describe the request.
+_TRANSIENT_CODES = frozenset(
+    {_ErrorCode.SERVER_ERROR, _ErrorCode.RATE_LIMIT, _ErrorCode.IMAGE_DOWNLOAD}
+)
+#: The ``param`` an ``INVALID_VALUE`` names when it is a picture's address.
+_IMAGE_URL_PARAM = "url"
 
 
 def _stream_error(event: ResponseErrorEvent) -> Exception:
-    if event.code == "content_policy_violation":
+    if event.code == _ErrorCode.CONTENT_POLICY:
         return ContentBlocked(event.message)
     return StreamInterrupted(
         f"stream error {event.code}: {event.message}", retryable=event.code in _TRANSIENT_CODES
@@ -567,7 +583,7 @@ def _is_image_fetch_failure(error: openai.APIError) -> bool:
     so it cannot be told from a bad URL by its fields: both are retried, and a bad URL
     fails every attempt and raises its own error.
     """
-    return error.code == "invalid_value" and error.param == "url"
+    return error.code == _ErrorCode.INVALID_VALUE and error.param == _IMAGE_URL_PARAM
 
 
 def _extract_reasoning_item(item: object) -> ToolSchema | None:

@@ -245,12 +245,13 @@ async def test_sse_error_payload_naming_no_code_is_retried() -> None:
     "first",
     [
         _events(terminal=_failed("server_error")),
+        _events(terminal=_failed("failed_to_download_image")),
         _events(terminal={"type": "error", "code": "rate_limit_exceeded", "message": "slow"}),
         _events(*_text("hel"))[:-1],  # closed before any terminal event
         httpx.Response(503),
         httpx.Response(429, headers={"retry-after-ms": "0"}),
     ],
-    ids=["failed-server", "error-rate", "truncated", "503", "429"],
+    ids=["failed-server", "failed-image", "error-rate", "truncated", "503", "429"],
 )
 async def test_transient_failures_retry(first: httpx.Response | list[Event]) -> None:
     provider, requests = _provider([first, _events(*_text("hello"))], attempts=2)
