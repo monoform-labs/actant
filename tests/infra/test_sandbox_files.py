@@ -2,11 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
 import os
 import shutil
-from collections.abc import AsyncIterator, Callable, Iterator
+from collections.abc import Callable, Iterator
 from io import BufferedReader
 from pathlib import Path
 
@@ -15,51 +14,7 @@ import pytest
 from actant.infra.sandbox import files, SandboxRunner, SandboxSpec
 from actant.infra.sandbox.files import Changed, Download, Files, Listing, Upload
 from actant.infra.sandbox.local import LocalSandboxProvider
-
-
-class Bucket:
-    """Objects by url path over plain HTTP, as a signed link reaches them."""
-
-    def __init__(self) -> None:
-        self.objects: dict[str, bytes] = {}
-        self.url = ""
-
-    async def serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
-        verb, path, _ = (await reader.readline()).decode().split()
-        size, wanted = 0, slice(None)
-        while (line := await reader.readline()) not in (b"\r\n", b""):
-            name, _, value = line.decode().partition(":")
-            if name.lower() == "content-length":
-                size = int(value)
-            elif name.lower() == "range":
-                first, _, last = value.strip().removeprefix("bytes=").partition("-")
-                wanted = slice(int(first), int(last) + 1)
-        body, status = b"", "200 OK"
-        if verb == "PUT":
-            try:
-                self.objects[path] = await reader.readexactly(size)
-            except asyncio.IncompleteReadError:  # as storage does: cut short, it is nothing
-                writer.close()
-                return
-        elif path in self.objects:
-            body = self.objects[path][wanted]
-        else:
-            status = "403 Forbidden"
-        tag = f'ETag: "{path}"\r\n'
-        head = (
-            f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\n{tag}Connection: close\r\n\r\n"
-        )
-        writer.write(head.encode() + body)
-        await writer.drain()
-        writer.close()
-
-
-@pytest.fixture
-async def bucket() -> AsyncIterator[Bucket]:
-    made = Bucket()
-    async with await asyncio.start_server(made.serve, "127.0.0.1", 0) as server:
-        made.url = "http://127.0.0.1:%d" % server.sockets[0].getsockname()[1]
-        yield made
+from bucket import Bucket
 
 
 def _sha(data: bytes) -> str:

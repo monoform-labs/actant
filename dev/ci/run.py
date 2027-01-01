@@ -17,6 +17,7 @@ from sqlalchemy.engine import make_url
 
 # A missing capability may become available. A new skip needs explicit review.
 ALLOWED_SKIPS = {
+    "tests/infra/test_sandbox_mounted.py": "mounting a folder takes Linux and root",
     "tests/infra/test_s3_presign_live.py": "needs ACTANT_TEST_S3_ENDPOINT, ACTANT_TEST_S3_BUCKET and AWS credentials",
     "tests/test_sandbox_access.py::test_as_root_the_os_refuses_another_agents_files": "needs root, useradd and runuser (a sandbox)",
 }

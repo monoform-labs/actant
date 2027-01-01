@@ -40,6 +40,9 @@ qwen = ["openai>=1.60"]
 # The Modal sandbox backend. Products bring their own object storage; the
 # mount only needs the bucket keys as a Modal secret.
 modal = ["modal>=1.7.1,<2"]
+# In a sandbox's image, with its `fuse3`: folders read as they are needed
+# (`actant.infra.sandbox.lazy`).
+lazy = ["mfusepy>=3.2,<4"]
 # `actant.infra.assets.InlineImages`: pictures fitted and sent inline, for providers that cannot
 # fetch URLs.
 images = ["pillow>=10.1"]

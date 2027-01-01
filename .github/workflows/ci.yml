@@ -53,7 +53,7 @@ jobs:
           enable-cache: false
 
       - name: Install
-        run: uv sync --locked --python 3.11.18 --extra dev --extra providers
+        run: uv sync --locked --python 3.11.18 --extra dev --extra providers --extra lazy
 
       - name: Lint
         run: uv run --no-sync ruff check actant tests examples dev/ci
@@ -84,6 +84,12 @@ jobs:
             postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg3.ports['5432'] }}/actant_core_test
             postgresql+asyncpg://postgres:actant-test-only@127.0.0.1:${{ job.services.pg4.ports['5432'] }}/actant_core_test
         run: time uv run --no-sync python -m dev.ci.run "$RUNNER_TEMP/actant-ci"
+
+      # Mounting takes root, which the other tests must not have.
+      - name: Test mounted folders
+        run: |
+          sudo apt-get install -qy --no-install-recommends fuse3
+          sudo .venv/bin/python -m pytest -q -p no:cacheprovider tests/infra/test_sandbox_mounted.py
 
       - name: Report test database storage and CPU use
         if: success() || failure()

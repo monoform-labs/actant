@@ -106,14 +106,23 @@ class Files:
     async def upload(self, files: list[Upload]) -> dict[str, list[str]]:
         """Each file's ETags, one for each of its urls. One written or deleted since it was
         listed is left out: a whole file is then not stored, its parts not to be joined."""
-        async with _transfers() as transfers:
-            tags = await _all(self._sent(transfers, file) for file in files)
+        async with transfers() as made:
+            tags = await _all(self._sent(made, file) for file in files)
         return {file.path: found for file, found in zip(files, tags, strict=True) if found}
 
     async def download(self, files: list[Download]) -> None:
         """Each file put in place whole, once its contents are the ones asked for."""
-        async with _transfers() as transfers:
-            await _all(self._fetch(transfers, file) for file in files)
+        async with transfers() as made:
+            await _all(self.fetch(made, file) for file in files)
+
+    async def show(self, folder: str, files: list[Download], ahead: list[str]) -> None:
+        """``files``, all in ``folder`` and with paths relative to it, there to be read. Here that
+        is to download them; ``actant.infra.sandbox.lazy.LazyFiles`` leaves it until they are
+        read, but for those that match ``ahead``."""
+        self._inside(folder)
+        await self.download(
+            [file.model_copy(update={"path": f"{folder}/{file.path}"}) for file in files]
+        )
 
     def remember(self, folder: str) -> None:
         """Leave the digests known of the folder's files in it (``INDEX``), for a snapshot of
@@ -147,13 +156,13 @@ class Files:
             self._digests[path] = known
         return known[1]
 
-    async def _sent(self, transfers: _Transfers, file: Upload) -> list[str] | None:
+    async def _sent(self, transfers: Transfers, file: Upload) -> list[str] | None:
         try:
             return await self._send(transfers, file)
         except (Changed, FileNotFoundError):
             return None
 
-    async def _send(self, transfers: _Transfers, file: Upload) -> list[str]:
+    async def _send(self, transfers: Transfers, file: Upload) -> list[str]:
         path = self._inside(file.path)
         if len(file.urls) == 1:
             return [await transfers.put(file.urls[0], path, _whole(path, file), file.size)]
@@ -167,7 +176,8 @@ class Files:
             raise Changed(f"{file.path} was written while it was being saved")
         return tags
 
-    async def _fetch(self, transfers: _Transfers, file: Download) -> None:
+    async def fetch(self, transfers: Transfers, file: Download) -> None:
+        """One file put in place whole, over ``transfers`` its caller holds open."""
         path = self._inside(file.path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=path.parent, prefix=".fetch-") as aside:
@@ -191,7 +201,7 @@ class Files:
         return path
 
 
-class _Transfers:
+class Transfers:
     """Parts of files, one at a time on each client however many files they are of."""
 
     def __init__(self, clients: Iterable[httpx.AsyncClient]) -> None:
@@ -236,20 +246,20 @@ def _kept(found: os.stat_result) -> tuple[int, int]:
 
 
 @contextlib.asynccontextmanager
-async def _transfers() -> AsyncIterator[_Transfers]:
+async def transfers(stalled_s: float = STALLED_S) -> AsyncIterator[Transfers]:
     """A client per connection: one that pools them looks through them all at each request, which
     for thousands of small files takes longer than the files do."""
     verify = httpx.create_ssl_context(trust_env=False)
     one = httpx.Limits(max_connections=1, max_keepalive_connections=1)
     async with contextlib.AsyncExitStack() as stack:
-        yield _Transfers(
+        yield Transfers(
             [
                 await stack.enter_async_context(
                     httpx.AsyncClient(
                         verify=verify,
                         trust_env=False,
                         limits=one,
-                        timeout=STALLED_S,
+                        timeout=stalled_s,
                     )
                 )
                 for _ in range(CONCURRENCY)

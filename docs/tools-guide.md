@@ -424,7 +424,16 @@ links it signs. Serve `actant.infra.sandbox.files:Files`, name the storage host 
 | `listing(exclude, paths)` | The path, size and SHA-256 of every file, or of those at `paths`, less what the `exclude` patterns match; a file is read again only once written |
 | `upload(files)` | Sends files to their links, large ones in parts, and returns the ETags |
 | `download(files)` | Puts files in place, each checked against its digest first |
+| `show(folder, files, ahead)` | Has a folder's files there to be read. Here that is to download them |
 | `remember(folder)`, `recall(folder)` | Leaves a folder's digests in it before a snapshot, and takes them after a restore, so nothing is read again |
+
+To open a large folder without downloading it, set `SandboxSpec.vm`, serve
+`actant.infra.sandbox.lazy:LazyFiles` in place of `Files`, and call `show`. Every file is there at
+once with its name and size, and is downloaded whole by the first to open it. Files that match
+`ahead` are fetched in the background from the start: name what is always read, since a program
+that opens files one after another waits for each. What is written goes to the sandbox's own disk,
+and `listing` and `upload` work as they do on any folder; nothing unchanged is read for them. The
+links must last as long as the sandbox. Its image needs `fuse3` and actant's `lazy` extra.
 
 `Sandbox.snapshot(path)` keeps a folder with the backend and returns an id; `Sandbox.restore(path,
 id)` puts it in any sandbox as that one's own copy. On Modal it is mounted, so a large folder opens
