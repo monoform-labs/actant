@@ -236,13 +236,13 @@ class RunActivities:
         await events.on_turn_start(payload.turn_index, payload.turn_id)
         phases.end("events")
         phases.log(payload.agent_id, payload.turn_index)
+        only = agent.final_tools if run.turn_count + 1 >= run.max_turns else ()
         try:
-            answer = await agent.complete(
-                request.messages, events, final_turn=run.turn_count + 1 >= run.max_turns
-            )
+            answer = await agent.complete(request.messages, events, only=only)
         except StreamCancelled as exc:
             raise ApplicationError("turn cancelled", non_retryable=True) from exc
-        return await self._save_answer(payload, agent, answer, events, request.ahead)
+        records = _tool_records(payload, answer, only)
+        return await self._save_answer(payload, agent, answer, records, events, request.ahead)
 
     async def _store_ready_summary(self, payload: RunTurnInput, summary: ContextSummary) -> None:
         """Store a finished background summary before this turn's messages, so they land
@@ -303,15 +303,10 @@ class RunActivities:
         phases.end("assets")
         if config is None or model_view is None or payload.compacted:
             return _Request(messages)
-        dropping = config.image_limit == "drop_oldest"
-        compact = compaction_trigger(
-            agent, config.threshold, model_view, view, messages, dropping=dropping
-        )
+        compact = compaction_trigger(agent, config, model_view, view, messages)
         if compact is not None or config.background is None:
             return _Request(messages, compact=compact)
-        ahead = compaction_trigger(
-            agent, config.background, model_view, view, messages, ahead=True, dropping=dropping
-        )
+        ahead = compaction_trigger(agent, config, model_view, view, messages, ahead=True)
         return _Request(messages, ahead=ahead)
 
     async def _save_answer(
@@ -319,11 +314,11 @@ class RunActivities:
         payload: RunTurnInput,
         agent: AgentDefinition,
         answer: Message,
+        records: list[ToolCallRecord],
         events: RuntimeEvents,
         ahead: CompactionTrigger | None,
     ) -> TurnResult:
         """Store the answer with its tool calls, then announce them."""
-        records = _tool_records(payload, answer)
         # A task agent does not end by silence. The run reminds it once, in the transcript.
         reminder = None
         if _is_silent(agent, records) and not await self.context.stores.messages.tagged(
@@ -466,14 +461,18 @@ def _left(run: AgentRun) -> FinalizeRunInput:
     )
 
 
-def _tool_records(payload: RunTurnInput, answer: Message) -> list[ToolCallRecord]:
+def _tool_records(
+    payload: RunTurnInput, answer: Message, only: tuple[str, ...]
+) -> list[ToolCallRecord]:
     group_id = new_id("group")[:12]
-    return [_tool_record(payload, group_id, call) for call in answer.tool_calls or []]
+    return [_tool_record(payload, group_id, call, only) for call in answer.tool_calls or []]
 
 
-def _tool_record(payload: RunTurnInput, group_id: str, call: LLMToolCall) -> ToolCallRecord:
-    """The call as asked for. One whose arguments cannot be read is over before it starts:
-    the model is told, and the tool never sees a guess."""
+def _tool_record(
+    payload: RunTurnInput, group_id: str, call: LLMToolCall, only: tuple[str, ...]
+) -> ToolCallRecord:
+    """The call as asked for. One outside ``only``, or whose arguments cannot be read, is
+    over before it starts: the model is told, and the tool never sees a guess."""
     record = ToolCallRecord(
         id=call.id,
         group_id=group_id,
@@ -485,11 +484,16 @@ def _tool_record(payload: RunTurnInput, group_id: str, call: LLMToolCall) -> Too
         name=call.function.name,
         args={},
     )
+    refusal = ""
     try:
         record.args = parse_arguments(call.function.arguments or "{}")
     except ValueError as error:
+        refusal = f"Its arguments: {error}"
+    if only and record.name not in only:
+        refusal = f"This is the run's last turn, which may call only {', '.join(only)}."
+    if refusal:
         record.status = ToolCallStatus.BLOCKED
-        record.result = ToolResult.fail(f"The call was not run. Its arguments: {error}").to_dict()
+        record.result = ToolResult.fail(f"The call was not run. {refusal}").to_dict()
     return record
 
 

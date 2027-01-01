@@ -90,9 +90,13 @@ class CompactionConfig:
         CompactionConfig(image_limit="drop_oldest")
 
     The limits are the model client's: its ``context_window_tokens`` and
-    ``max_images_per_request`` (``OpenAIProvider`` takes both); a limit the
-    client does not declare is not checked. Unrelated to
-    ``history_size_threshold``, which rotates Temporal's event history.
+    ``max_images_per_request``; one it does not know (``None``) is not checked.
+    ``max_images`` lowers the image limit, for either ``image_limit``: fewer
+    pictures cost less and hold the model's attention better::
+
+        CompactionConfig(image_limit="drop_oldest", max_images=120)
+
+    Unrelated to ``history_size_threshold``, which rotates Temporal's event history.
     """
 
     threshold: float = 0.9
@@ -103,12 +107,15 @@ class CompactionConfig:
     prompt: str | None = None
     images: bool = True
     image_limit: Literal["summarize", "drop_oldest"] = "summarize"
+    max_images: int | None = None
 
     def __post_init__(self) -> None:
         if self.background is not None and not 0 < self.background < self.threshold:
             raise ValueError("background must be above 0 and below threshold")
         if self.summary_tokens is not None and self.summary_tokens < 256:
             raise ValueError("summary_tokens must be at least 256")
+        if self.max_images is not None and self.max_images < 1:
+            raise ValueError("max_images must be at least 1")
         if self.prompt is not None and not self.prompt.strip():
             raise ValueError("prompt must not be empty; None keeps the generic one")
 

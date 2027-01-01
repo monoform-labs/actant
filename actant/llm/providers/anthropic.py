@@ -13,17 +13,18 @@ import anthropic
 from anthropic.types.cache_control_ephemeral_param import CacheControlEphemeralParam
 from anthropic.types.message_create_params import MessageCreateParamsBase
 from anthropic.types.message_param import MessageParam
-from anthropic.types.output_config_param import OutputConfigParam
 from anthropic.types.thinking_config_param import ThinkingConfigParam
 from anthropic.types.tool_union_param import ToolUnionParam
 
 from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
+from actant.llm.base import THINKING_LEVELS, ThinkingLevel
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     WireBlock,
+    checked_thinking,
     env_api_key,
     sanitize_tool_messages,
     unresolved,
@@ -36,20 +37,19 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 MAX_TOKENS = 64000
-THINKING_BUDGETS: dict[str, int] = {
+#: For models before 4.7; later ones take the level itself.
+THINKING_BUDGETS: dict[ThinkingLevel, int] = {
     "low": 1024,
-    "med": 10000,
     "medium": 10000,
     "high": 32000,
 }
-# thinking_level -> adaptive effort (4.7+).
-_ADAPTIVE_EFFORT: dict[str, str] = {
-    "low": "low",
-    "med": "medium",
-    "medium": "medium",
-    "high": "high",
-    "none": "low",
+# A thinking block is bound to the messages before it. When one of them changed (an old image
+# dropped), the API drops that thinking rather than refuse the request.
+_ADAPTIVE_THINKING: dict[str, object] = {
+    "type": "adaptive",
+    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
 }
+_BINDING_BETA = {"anthropic-beta": "thinking-binding-controls-2026-08-01"}
 ToolSchema = dict[str, object]
 _CACHE: dict[str, object] = {"type": "ephemeral"}
 # major, then a minor that is not a date snapshot.
@@ -63,15 +63,12 @@ class AnthropicProvider:
     to the client's per-request timeout.
     """
 
-    # tool_choice cannot name a subset of tools.
-    supports_allowed_tools = False
-
     def __init__(
         self,
         model_id: str,
         *,
         api_key: str | None = None,
-        thinking_level: str = "med",
+        thinking_level: ThinkingLevel = "medium",
         client: anthropic.AsyncAnthropic | None = None,
         rate_limiter: RateLimiter | None = None,
         turn_s: float | None = None,
@@ -80,7 +77,16 @@ class AnthropicProvider:
             raise ValueError("turn_s must be positive")
         self.turn_s = turn_s
         self.model_id = model_id
-        self.thinking_level = thinking_level
+        self.thinking_level: ThinkingLevel = checked_thinking(
+            model_id,
+            thinking_level,
+            THINKING_LEVELS if self._uses_adaptive_thinking() else tuple(THINKING_BUDGETS),
+        )
+        # 4.6 and later take 1M tokens; images per request follow the window.
+        version = _claude_version(model_id)
+        large = version is not None and version >= (4, 6)
+        self.context_window_tokens: int | None = 1_000_000 if large else 200_000
+        self.max_images_per_request: int | None = 600 if large else 100
         self.client = client or anthropic.AsyncAnthropic(
             api_key=env_api_key("ANTHROPIC_API_KEY", api_key)
         )
@@ -191,15 +197,14 @@ class AnthropicProvider:
             params["tools"] = cast(list[ToolUnionParam], converted_tools)
         if self._is_reasoning_model():
             if self._uses_adaptive_thinking():
-                effort = _ADAPTIVE_EFFORT.get(self.thinking_level, "medium")
-                params["thinking"] = cast(ThinkingConfigParam, {"type": "adaptive"})
-                params["output_config"] = cast(OutputConfigParam, {"effort": effort})
+                params["thinking"] = cast(ThinkingConfigParam, _ADAPTIVE_THINKING)
+                params["output_config"] = {"effort": self.thinking_level}
             else:
                 params["thinking"] = cast(
                     ThinkingConfigParam,
                     {
                         "type": "enabled",
-                        "budget_tokens": THINKING_BUDGETS.get(self.thinking_level, 10000),
+                        "budget_tokens": THINKING_BUDGETS[self.thinking_level],
                     },
                 )
         return params
@@ -215,9 +220,7 @@ class AnthropicProvider:
         max_output_tokens: int | None = None,
     ) -> Message:
         async with asyncio.timeout(self.turn_s):
-            return await self._complete(
-                system, messages, tools, listener, allowed_tools, max_output_tokens
-            )
+            return await self._complete(system, messages, tools, listener, max_output_tokens)
 
     async def _complete(
         self,
@@ -225,18 +228,8 @@ class AnthropicProvider:
         messages: Sequence[Message],
         tools: list[dict],
         listener: "StreamListener | None",
-        allowed_tools: tuple[str, ...],
         max_output_tokens: int | None,
     ) -> Message:
-        # The API cannot limit a turn to some of the tools it is sent, and dropping the rest
-        # would change the cached prefix. Allowing exactly the tools sent limits nothing, so it
-        # is sent as usual: the model may still answer without calling one.
-        sent = {tool["function"]["name"] for tool in tools if "function" in tool}
-        if allowed_tools and set(allowed_tools) != sent:
-            raise NotImplementedError(
-                "Anthropic cannot limit a turn to some of its tools: allowed_tools must name "
-                f"exactly the tools sent ({sorted(sent)}), got {sorted(allowed_tools)}"
-            )
         params = self._request_params(system, messages, tools)
         if max_output_tokens is not None:
             params["max_tokens"] = max_output_tokens
@@ -264,7 +257,7 @@ class AnthropicProvider:
         listener: "StreamListener | None",
     ) -> tuple[Message, int]:
         # Stream events tie tool-use deltas to their block only by index.
-        async with self.client.messages.stream(**params) as stream:
+        async with self.client.messages.stream(**params, extra_headers=_BINDING_BETA) as stream:
             if listener is not None:
                 tool_index_to_id: dict[int, str] = {}
                 async for event in stream:

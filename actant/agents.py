@@ -41,9 +41,9 @@ class AgentDefinition(AgentSettings):
     #: it; a text-only turn gets one reminder, a second ends the run as
     #: exhausted. Right for task agents, which otherwise end by silence.
     completion: Literal["reply", "terminal"] = "reply"
-    #: Tools the last turn of a run is restricted to, with the full tool list still
-    #: sent. Each must be registered and allowed, and ``llm`` must support
-    #: ``allowed_tools``; a definition that breaks either raises ``ValueError``.
+    #: The only tools the last turn of a run may call, on any model: another call is
+    #: answered with a refusal. The full tool list is still sent. Each must be registered
+    #: and allowed, or the definition raises ``ValueError``.
     final_tools: tuple[str, ...] = ()
     #: Streamed text, thinking and tool arguments are sent as one event per this many
     #: seconds. The default is one frame of a screen; 0 sends each fragment as it comes.
@@ -61,8 +61,6 @@ class AgentDefinition(AgentSettings):
         ]
         if unusable:
             raise ValueError(f"final_tools are not registered and allowed: {unusable}")
-        if not self.llm.supports_allowed_tools:
-            raise ValueError(f"{type(self.llm).__name__} cannot honour final_tools")
 
     @property
     def settings(self) -> AgentSettings:
@@ -80,29 +78,20 @@ class AgentDefinition(AgentSettings):
         messages: Sequence[Message],
         listener: "StreamListener | None" = None,
         *,
-        final_turn: bool = False,
+        only: tuple[str, ...] = (),
     ) -> Message:
-        if final_turn and self.final_tools:
-            answer = await self.llm.complete(
-                self.persona,
-                [
-                    *messages,
-                    Message(
-                        role="user",
-                        content=f"Last turn: use {', '.join(self.final_tools)} to finish your remaining changes.",
-                    ),
-                ],
-                self.tools.schemas_for(self.tool_allowlist),
-                listener,
-                allowed_tools=self.final_tools,
+        """One model turn; ``only``: the tools it may call, when not all of them."""
+        request = list(messages)
+        if only:
+            note = (
+                f"Last turn: call only {', '.join(only)}, to finish your remaining changes. "
+                "Any other call is refused."
             )
-            called = {call.function.name for call in answer.tool_calls or []}
-            if not called or not called <= set(self.final_tools):
-                raise ValueError(f"the last turn must call only {list(self.final_tools)}")
-            return answer
+            request.append(Message(role="user", content=note))
         return await self.llm.complete(
             self.persona,
-            list(messages),
+            request,
             self.tools.schemas_for(self.tool_allowlist),
             listener,
+            allowed_tools=only,
         )

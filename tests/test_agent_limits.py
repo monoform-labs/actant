@@ -8,10 +8,11 @@ import pytest
 
 from actant import tool
 from actant.agents import AgentDefinition
-from actant.llm.messages import Message, ToolCall, ToolCallFunction
+from actant.llm.messages import ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime.temporal.activities.context import ActivityContext
 from actant.runtime.temporal.types import ThreadInput
+from actant.runtime.types.threads import RunStatus
 from actant.tools import ToolRegistry
 from actant.tools.admission import ToolResolution
 from actant.tools.calls import ToolCallStatus
@@ -81,12 +82,33 @@ async def test_a_call_with_unreadable_arguments_is_answered_not_guessed_at(
 
 
 @pytest.mark.parametrize(
-    "answer", [FakeResponse(text="no"), FakeResponse(tool_calls=[_call("c", "delete")])]
+    ("calls", "last", "status"),
+    [
+        (["look", "delete"], "look", RunStatus.EXHAUSTED),
+        (["delete"], "", RunStatus.EXHAUSTED),
+        ([], "", RunStatus.IDLE),
+    ],
 )
-async def test_the_last_turn_calls_only_its_final_tools(answer: FakeResponse) -> None:
-    agent = replace(_agent(answer), final_tools=("look",))
-    with pytest.raises(ValueError, match="only"):
-        await agent.complete([Message(role="user", content="go")], final_turn=True)
+async def test_the_last_turn_runs_only_its_final_tools(
+    host: Host, calls: list[str], last: str, status: RunStatus
+) -> None:
+    ran.clear()
+    answer = FakeResponse(text="so far", tool_calls=[_call(name, name) for name in calls])
+    agent = replace(
+        _agent(answer),
+        tool_allowlist={"look", "delete"},
+        final_tools=("look",),
+        max_turns_per_thread=1,
+    )
+    queue = await host.serve(
+        ActivityContext(stores=host.stores, resolve_agent=static_agents({"a": agent}))
+    )
+    run = await host.run(queue, ThreadInput("a", "t"), "go")
+    assert run.status is status and " ".join(ran).strip() == last
+    messages = await host.stores.messages.list_for_thread("a", "t")
+    results = {m.tool_call_id: str(m.content) for m in messages if m.role == "tool"}
+    assert set(results) == set(calls)
+    assert "delete" not in calls or "only look" in results["delete"]
 
 
 def test_a_payload_cannot_approve_in_a_persons_place() -> None:

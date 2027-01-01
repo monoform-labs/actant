@@ -30,7 +30,8 @@ class Model:
     """Asks for a group of calls each turn, then ends."""
 
     model_id = "scripted"
-    supports_allowed_tools = False
+    context_window_tokens: int | None = None
+    max_images_per_request: int | None = None
 
     async def complete(
         self,

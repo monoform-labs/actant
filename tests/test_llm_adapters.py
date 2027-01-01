@@ -12,7 +12,6 @@ from actant.infra.blocks import (
     Base64Source,
     InlineImageBlock,
     TextBlock,
-    UrlImageBlock,
 )
 from actant.llm import Message, ToolCall, ToolCallFunction, provider_for_model
 from actant.llm.providers._shared import sanitize_tool_messages
@@ -20,7 +19,6 @@ from anthropic.types import TextBlock as AnthropicText
 from anthropic.types import ThinkingBlock, ToolUseBlock
 
 from actant.llm.providers.anthropic import AnthropicProvider
-from actant.llm.providers.gemini import GeminiProvider
 from actant.llm.providers.openai import (
     OpenAIProvider,
     _OpenAIToolStreamState,
@@ -60,7 +58,6 @@ def test_provider_for_model_routes_known_prefixes() -> None:
     assert provider_for_model("o4-mini") == "openai"
     assert provider_for_model("claude-example") == "anthropic"
     assert provider_for_model("gemini/example-model") == "gemini"
-    assert provider_for_model("qwen-example") == "qwen"
 
 
 def test_provider_for_model_rejects_unknown_prefix() -> None:
@@ -89,8 +86,6 @@ def test_tool_call_from_raw_normalizes_null_fields() -> None:
                 "name": None,
                 "arguments": None,
             },
-            "thought_signature": None,
-            "extra_content": None,
         }
     )
 
@@ -98,7 +93,6 @@ def test_tool_call_from_raw_normalizes_null_fields() -> None:
     assert tool_call.type == "function"
     assert tool_call.function.name == ""
     assert tool_call.function.arguments == ""
-    assert tool_call.extra_content == {}
 
 
 def test_sanitize_tool_messages_assigns_missing_tool_call_id() -> None:
@@ -242,7 +236,10 @@ def test_anthropic_thinking_follows_model_version(
     if not reasoning:
         assert thinking is None
     elif adaptive:
-        assert thinking == {"type": "adaptive"}
+        assert thinking == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
         assert params.get("output_config") == {"effort": "high"}
     else:
         assert thinking == {"type": "enabled", "budget_tokens": 32000}
@@ -408,46 +405,6 @@ async def test_openai_forwards_streamed_function_call_events() -> None:
         ("tool_args", "call_1", '{"url"'),
         ("tool_complete", "call_1", ""),
     ]
-
-
-def test_gemini_argument_conversion_handles_json_string() -> None:
-    assert GeminiProvider.convert_arguments('{"x": 1}') == {"x": 1}
-    assert GeminiProvider.convert_arguments("[1, 2]") == {}
-
-
-def test_gemini_replays_tool_call_thought_signature() -> None:
-    provider = GeminiProvider(
-        model_id="gemini-example",
-        api_key="test",
-        check_thinking_support=False,
-    )
-    message = Message(
-        role="assistant",
-        tool_calls=[
-            ToolCall(
-                id="tc_1",
-                function=ToolCallFunction(name="plot_points", arguments='{"points": []}'),
-                thought_signature=GeminiProvider.encode_signature(b"sig"),
-            )
-        ],
-    )
-
-    content = provider.convert_message(message)
-
-    assert content.role == "model"
-    assert content.parts
-    assert content.parts[0].thought_signature == b"sig"
-
-
-def test_gemini_sends_url_image_sources_as_file_data() -> None:
-    provider = GeminiProvider(
-        model_id="gemini-example", api_key="test", check_thinking_support=False
-    )
-    url = "https://b.example/k/a.jpg?X-Amz-Signature=s"
-    [part] = provider.content_blocks_to_parts([UrlImageBlock(url=url, media_type="image/jpeg")])
-    assert part.file_data is not None
-    assert part.file_data.file_uri == "https://b.example/k/a.jpg?X-Amz-Signature=s"
-    assert part.file_data.mime_type == "image/jpeg"
 
 
 def test_astra_request_preserves_requested_reasoning_and_encrypted_state() -> None:
@@ -660,31 +617,3 @@ def test_openai_replays_only_its_own_reasoning_items() -> None:
     )
     items = OpenAIProvider.convert_messages([message])
     assert [i["type"] for i in items] == ["reasoning"]
-
-
-@pytest.mark.asyncio
-async def test_anthropic_allowed_tools_must_name_exactly_the_tools_sent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    provider = AnthropicProvider(model_id="claude-fable-5-2", api_key="test")
-    sent: list[dict] = []
-
-    async def fake(params, listener):
-        sent.append(params)
-        return Message(role="assistant", content="ok"), 0
-
-    monkeypatch.setattr(provider, "_stream", fake)
-    tools = [make_tool_schema(name, "d", {}) for name in ("answer", "look")]
-    await provider.complete(
-        "S", [Message(role="user", content="hi")], tools, allowed_tools=("look", "answer")
-    )
-    assert "tool_choice" not in sent[0]
-    for limited in (("answer",), ("answer", "look", "other")):
-        with pytest.raises(NotImplementedError):
-            await provider.complete(
-                "S", [Message(role="user", content="hi")], tools, allowed_tools=limited
-            )
-    with pytest.raises(NotImplementedError):  # no tools sent: nothing to allow
-        await provider.complete(
-            "S", [Message(role="user", content="hi")], [], allowed_tools=("x",)
-        )

@@ -18,7 +18,8 @@ class DemoLLM:
     """Deterministic local model for exercising the complete demo without API keys."""
 
     model_id = "demo/deterministic"
-    supports_allowed_tools = False
+    context_window_tokens: int | None = None
+    max_images_per_request: int | None = None
 
     async def complete(
         self,
@@ -30,9 +31,7 @@ class DemoLLM:
         allowed_tools: tuple[str, ...] = (),
         max_output_tokens: int | None = None,
     ) -> Message:
-        if allowed_tools:
-            raise NotImplementedError("DemoLLM does not generate constrained final turns")
-        del tools, max_output_tokens
+        del tools, allowed_tools, max_output_tokens
         latest = messages[-1] if messages else Message(role="user", content="")
         text = latest.content if isinstance(latest.content, str) else ""
         lowered = text.lower()

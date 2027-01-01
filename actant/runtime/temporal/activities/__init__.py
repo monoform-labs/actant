@@ -4,7 +4,6 @@ from collections.abc import Callable
 from actant.runtime.temporal.activities.compaction import CompactionActivities
 from actant.runtime.temporal.activities.context import (
     ActivityContext,
-    MessagePreprocessor,
 )
 from actant.runtime.temporal.activities.runs import RunActivities
 from actant.runtime.temporal.activities.tools import ToolActivities
@@ -45,5 +44,4 @@ __all__ = [
     "ToolActivities",
     "ThreadActivities",
     "ActivityContext",
-    "MessagePreprocessor",
 ]

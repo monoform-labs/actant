@@ -25,18 +25,24 @@ from openai.types.responses.response_input_param import ResponseInputParam
 from openai.types.responses.tool_param import ToolParam
 from openai.types.shared_params.reasoning import Reasoning
 
-from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock
+from actant.infra.blocks import (
+    AssetBlock,
+    CompactionBlock,
+    InlineImageBlock,
+    PromptBlock,
+    TextBlock,
+    UrlImageBlock,
+)
 from actant.core import JSONObject
 from actant.llm.arguments import parse_arguments
+from actant.llm.base import THINKING_LEVELS, ThinkingLevel
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     WireBlock,
-    convert_image_source,
+    checked_thinking,
     env_api_key,
-    normalize_json_schema,
     sanitize_tool_messages,
-    split_tool_content,
     unresolved,
 )
 from actant.llm.rate_limit import RateLimiter
@@ -47,12 +53,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 REASONING_MODELS = ("gpt-6", "gpt-5", "o1", "o3", "o4")
-REASONING_EFFORT: dict[str, str] = {
-    "low": "low",
-    "med": "medium",
-    "medium": "medium",
-    "high": "high",
-}
+#: The most input a GPT-6 model takes, below its 1,050,000-token window.
+GPT_6_INPUT_TOKENS = 922_000
 ToolSchema = dict[str, object]
 RequestParams = ResponseCreateParamsBase
 
@@ -61,6 +63,36 @@ class _ToolStreamState(Protocol):
     ids_by_key: dict[str, str]
     names_by_id: dict[str, str]
     started: set[str]
+
+
+def normalize_json_schema(schema: object) -> object:
+    if not isinstance(schema, dict):
+        return schema
+
+    result: dict[str, object] = {}
+    for key, value in schema.items():
+        if key == "prefixItems":
+            if value and isinstance(value, list):
+                result["items"] = normalize_json_schema(value[0])
+            continue
+        if key == "$defs" and isinstance(value, dict):
+            result[key] = {k: normalize_json_schema(v) for k, v in value.items()}
+        elif isinstance(value, dict):
+            result[key] = normalize_json_schema(value)
+        elif isinstance(value, list):
+            result[key] = [normalize_json_schema(item) for item in value]
+        else:
+            result[key] = value
+    return result
+
+
+def convert_image_source(block: InlineImageBlock | UrlImageBlock) -> WireBlock:
+    """An image as an OpenAI Responses ``input_image``."""
+    if isinstance(block, UrlImageBlock):
+        url = block.url
+    else:
+        url = f"data:{block.source.media_type};base64,{block.source.data}"
+    return {"type": "input_image", "image_url": url, "detail": "high"}
 
 
 def content_to_openai_user_parts(
@@ -100,14 +132,12 @@ class OpenAIProvider:
     refuses a key over 64 characters.
     """
 
-    supports_allowed_tools = True
-
     def __init__(
         self,
         model_id: str,
         *,
         api_key: str | None = None,
-        thinking_level: str = "med",
+        thinking_level: ThinkingLevel = "medium",
         client: openai.AsyncOpenAI | None = None,
         rate_limiter: RateLimiter | None = None,
         idle_s: float = 60.0,
@@ -120,13 +150,15 @@ class OpenAIProvider:
     ) -> None:
         self.model_id = model_id
         self.cache_key = cache_key
-        # Limits for context compaction (``CompactionConfig``). The window
-        # depends on the model and deployment, so it is never guessed. Images
-        # per request default to OpenAI's documented 1,500; a gateway that
-        # takes fewer says so with ``max_images_per_request``.
-        self.context_window_tokens = context_window_tokens
-        self.max_images_per_request = max_images_per_request or OPENAI_REQUEST_IMAGES
-        self.thinking_level = thinking_level
+        gpt_6 = model_id.startswith("gpt-6")
+        # OpenAI's own limits; a gateway that takes less is given its own.
+        self.context_window_tokens: int | None = context_window_tokens or (
+            GPT_6_INPUT_TOKENS if gpt_6 else None
+        )
+        self.max_images_per_request: int | None = max_images_per_request or OPENAI_REQUEST_IMAGES
+        self.thinking_level: ThinkingLevel = checked_thinking(
+            model_id, thinking_level, THINKING_LEVELS if gpt_6 else ("low", "medium", "high")
+        )
         # This provider owns retries; SDK retries would stack under each attempt.
         self.client = (
             client.with_options(max_retries=0)
@@ -211,11 +243,12 @@ class OpenAIProvider:
     @staticmethod
     def _convert_tool_message(message: Message) -> ToolSchema:
         # Images go inside the output, in block order, so each stays beside its caption.
-        text, images = split_tool_content(message.content)
+        parts = content_to_openai_user_parts(message.content)
+        texts = [str(part["text"]) for part in parts if part["type"] == "input_text"]
         return {
             "type": "function_call_output",
             "call_id": message.tool_call_id or f"call_{uuid.uuid4().hex}",
-            "output": content_to_openai_user_parts(message.content) if images else text,
+            "output": "\n".join(texts) if len(texts) == len(parts) else parts,
         }
 
     @property
@@ -250,7 +283,7 @@ class OpenAIProvider:
             params["reasoning"] = cast(
                 Reasoning,
                 {
-                    "effort": REASONING_EFFORT.get(self.thinking_level, "medium"),
+                    "effort": self.thinking_level,
                     "summary": "auto",
                 },
             )

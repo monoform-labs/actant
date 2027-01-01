@@ -171,7 +171,6 @@ jobs:
               "gpt-example": "actant[openai]",
               "claude-example": "actant[anthropic]",
               "gemini/example-model": "actant[gemini]",
-              "qwen-example": "actant[qwen]",
           }
           for model, extra in missing_extras.items():
               try:

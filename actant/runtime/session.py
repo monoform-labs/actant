@@ -27,7 +27,7 @@ def message_to_parts(message: Message) -> list[MessagePart]:
             )
         return parts
 
-    if message.thought_summary:
+    if message.thought_summary or message.reasoning_items:
         parts.append(
             MessagePart(
                 kind=PartKind.THINKING,
@@ -45,7 +45,6 @@ def message_to_parts(message: Message) -> list[MessagePart]:
                 tool_call_id=tool_call.id,
                 tool_name=tool_call.function.name,
                 args=_readable_arguments(tool_call.function.arguments),
-                signature=tool_call.thought_signature,
             )
         )
     return parts
@@ -93,10 +92,6 @@ def parts_to_messages(parts: list[MessagePart]) -> list[Message]:
                     function=ToolCallFunction(
                         name=part.tool_name,
                         arguments=json.dumps(part.args or {}),
-                    ),
-                    thought_signature=part.signature,
-                    extra_content=(
-                        {"google": {"thought_signature": part.signature}} if part.signature else {}
                     ),
                 )
             )

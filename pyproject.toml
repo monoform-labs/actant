@@ -34,9 +34,8 @@ actant = "actant.cli:main"
 [project.optional-dependencies]
 s3 = ["boto3>=1.35", "awscrt>=0.27"]
 anthropic = ["anthropic>=0.40"]
-gemini = ["google-genai>=1.0"]
+gemini = ["google-genai>=1.73"]
 openai = ["openai>=1.60"]
-qwen = ["openai>=1.60"]
 # The Modal sandbox backend. Products bring their own object storage; the
 # mount only needs the bucket keys as a Modal secret.
 modal = ["modal>=1.7.1,<2"]
@@ -48,7 +47,7 @@ lazy = ["mfusepy>=3.2,<4"]
 images = ["pillow>=10.1"]
 providers = [
   "anthropic>=0.40",
-  "google-genai>=1.0",
+  "google-genai>=1.73",
   "openai>=1.60",
 ]
 dev = [

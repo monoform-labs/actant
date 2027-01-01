@@ -1,9 +1,4 @@
-"""Shared helpers used by two or more provider adapters.
-
-Single-provider helpers live in their owning provider module:
-- ``REASONING_EFFORT``, ``content_to_openai_user_parts`` → ``openai.py``
-- ``dereference_schema``, ``strip_unsupported_schema_keys`` → ``gemini.py``
-"""
+"""Helpers two or more provider adapters use."""
 
 from __future__ import annotations
 
@@ -11,20 +6,16 @@ import json
 import logging
 import os
 import uuid
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import NoReturn
 
 from actant.infra.blocks import (
     AssetBlock,
     CompactionBlock,
-    InlineImageBlock,
-    PromptBlock,
-    TextBlock,
-    UrlImageBlock,
 )
+from actant.llm.base import ThinkingLevel
 from actant.llm.messages import Message, ToolCall
 
-ToolSchema = dict[str, object]
 #: A content block in a provider's own request shape.
 WireBlock = dict[str, object]
 logger = logging.getLogger(__name__)
@@ -42,25 +33,15 @@ def env_api_key(name: str, explicit: str | None = None) -> str:
     return key
 
 
-def normalize_json_schema(schema: object) -> object:
-    if not isinstance(schema, dict):
-        return schema
-
-    result: dict[str, object] = {}
-    for key, value in schema.items():
-        if key == "prefixItems":
-            if value and isinstance(value, list):
-                result["items"] = normalize_json_schema(value[0])
-            continue
-        if key == "$defs" and isinstance(value, dict):
-            result[key] = {k: normalize_json_schema(v) for k, v in value.items()}
-        elif isinstance(value, dict):
-            result[key] = normalize_json_schema(value)
-        elif isinstance(value, list):
-            result[key] = [normalize_json_schema(item) for item in value]
-        else:
-            result[key] = value
-    return result
+def checked_thinking(
+    model_id: str, level: ThinkingLevel, known: Collection[ThinkingLevel]
+) -> ThinkingLevel:
+    """``level``, refused when it is not one ``model_id`` is known to take."""
+    if level not in known:
+        raise ValueError(
+            f"{model_id} is not known to take thinking level {level!r}: use one of {list(known)}"
+        )
+    return level
 
 
 def unresolved(block: AssetBlock | CompactionBlock) -> NoReturn:
@@ -69,35 +50,6 @@ def unresolved(block: AssetBlock | CompactionBlock) -> NoReturn:
     raise ValueError(
         f"asset {block.storage_key!r} reached a provider unresolved: run prepare_messages first"
     )
-
-
-def convert_image_source(block: InlineImageBlock | UrlImageBlock) -> WireBlock:
-    """An image as an OpenAI Responses ``input_image``."""
-    if isinstance(block, UrlImageBlock):
-        url = block.url
-    else:
-        url = f"data:{block.source.media_type};base64,{block.source.data}"
-    return {"type": "input_image", "image_url": url, "detail": "high"}
-
-
-def split_tool_content(
-    content: str | list[PromptBlock] | None,
-) -> tuple[str, list[WireBlock]]:
-    if content is None:
-        return "", []
-    if isinstance(content, str):
-        return content, []
-
-    text_parts: list[str] = []
-    image_parts: list[WireBlock] = []
-    for block in content:
-        if isinstance(block, TextBlock):
-            text_parts.append(block.text)
-        elif isinstance(block, AssetBlock | CompactionBlock):
-            unresolved(block)
-        else:
-            image_parts.append(convert_image_source(block))
-    return "\n".join(text_parts) if text_parts else "OK", image_parts
 
 
 def sanitize_tool_messages(
