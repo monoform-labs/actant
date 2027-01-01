@@ -115,21 +115,18 @@ def fit_image(
     max_bytes: int = INLINE_IMAGE_BYTES,
     quality: int = INLINE_JPEG_QUALITY,
 ) -> tuple[bytes, str]:
-    """A picture as it goes inline, and its media type: at most `side` on its long side, as
-    JPEG at `quality`, or as PNG when it has real transparency, which JPEG would flatten onto
-    a background that is not there; within `max_bytes`, the quality (down to `quality - 30`),
-    then the size, stepping down until it is. A JPEG already that small is sent as it is. The
-    same picture always comes out the same, so a provider's prompt cache keeps matching.
-    Needs Pillow (``actant[images]``); raises ``PIL.UnidentifiedImageError`` for bytes that
-    are not a picture."""
+    """A picture as it goes inline, upright and within `side` and `max_bytes`, and its media type:
+    JPEG, or PNG when it has real transparency. The same picture always comes out the same, so a
+    prompt cache keeps matching. Needs Pillow; raises ``PIL.UnidentifiedImageError``."""
 
-    from PIL import Image
+    from PIL import ExifTags, Image, ImageOps
 
     with Image.open(io.BytesIO(data)) as opened:
         small = max(opened.size) <= side and len(data) <= max_bytes
-        if small and opened.format == "JPEG":
-            return data, "image/jpeg"
-        image = opened.copy()
+        turned = opened.getexif().get(ExifTags.Base.Orientation, 1) != 1
+        if small and opened.format == "JPEG" and not turned:
+            return data, "image/jpeg"  # as it is
+        image = ImageOps.exif_transpose(opened)
     image.thumbnail((side, side), Image.Resampling.LANCZOS)
     if image.mode == "P":  # a palette's transparency, as an alpha channel
         image = image.convert("RGBA")
@@ -141,7 +138,7 @@ def fit_image(
         image = image.convert("RGB")
     floor = quality - 30
     encoded = _encoded(image, alpha, quality)
-    while len(encoded) > max_bytes:
+    while len(encoded) > max_bytes:  # the quality steps down first, then the size
         if not alpha and quality > floor:
             quality -= 10
         elif image.size == (1, 1):

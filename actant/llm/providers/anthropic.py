@@ -22,7 +22,7 @@ from anthropic.types.tool_union_param import ToolUnionParam
 from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
-from actant.llm.base import THINKING_LEVELS, ThinkingLevel
+from actant.llm.base import THINKING_LEVELS, EditFormat, ThinkingLevel
 from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -65,6 +65,9 @@ class AnthropicProvider:
     ``turn_s`` bounds the whole call, the SDK's own retries included; None leaves it
     to the client's per-request timeout.
     """
+
+    # Claude's own text editor tool is find and replace
+    edit_format: EditFormat = "edit_files"
 
     def __init__(
         self,

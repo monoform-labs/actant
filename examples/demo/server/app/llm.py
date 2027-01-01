@@ -6,7 +6,7 @@ import uuid
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from actant.llm.base import LLMClient
+from actant.llm.base import EditFormat, LLMClient
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime.subagents import REPORT_TAG
 
@@ -18,6 +18,7 @@ class DemoLLM:
     """Deterministic local model for exercising the complete demo without API keys."""
 
     model_id = "demo/deterministic"
+    edit_format: EditFormat = "edit_files"
     context_window_tokens: int | None = None
     max_images_per_request: int | None = None
 

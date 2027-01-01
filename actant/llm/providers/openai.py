@@ -40,7 +40,7 @@ from actant.infra.blocks import (
 )
 from actant.core import JSONObject
 from actant.llm.arguments import parse_arguments
-from actant.llm.base import THINKING_LEVELS, ThinkingLevel
+from actant.llm.base import THINKING_LEVELS, EditFormat, ThinkingLevel
 from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -130,6 +130,9 @@ class OpenAIProvider:
     a prefix and a key reach the cache that holds it. Empty: none sent. OpenAI
     refuses a key over 64 characters.
     """
+
+    # the format GPT models are trained on
+    edit_format: EditFormat = "apply_patch"
 
     def __init__(
         self,

@@ -313,6 +313,76 @@ under the ten-minute tool activity. Mounted buckets write whole files only
 `scrub_env` names variables (service keys from `secrets`) that `exec` removes
 from the agent's own commands. It is best effort, not a security boundary.
 
+## File tools
+
+`actant.tools.files` has the tools an agent reads and edits its sandbox's files with. A model
+edits best in the format it knows, so its client names one (`LLMClient.edit_format`), which is
+also the tool's name, for the prompt:
+
+```python
+from actant.tools.files import file_tools
+
+agent = AgentDefinition(
+    ...,
+    llm=llm,
+    persona=PROMPT.format(edit=llm.edit_format),  # "Change your script with {edit}."
+    tools=ToolRegistry([*file_tools(llm), *others]),
+    sandbox=SandboxSpec(...),
+)
+```
+
+| Tool | Given to | What it takes |
+|---|---|---|
+| `read_file` | every model | a path and a range of lines; at most 40,000 bytes, a picture as a picture |
+| `apply_patch` | OpenAI | a patch: files added, updated, deleted |
+| `edit_files` | Anthropic, Gemini | a list of `replace` and `write` changes |
+
+An edit's changes are made in order, all or none. Paths are relative to the sandbox's root, or to
+the first folder of the agent's `sandbox_access`, and may not leave it. The sandbox's `python`
+needs `actant`, and Pillow to show a picture. An app's own tool writes a file as the agent with
+`write(sandbox, ctx, path, data)`.
+
+Use `file_tools(llm)` when an edit is only an edit: each call starts a command in the sandbox,
+as the agent's own user. Use `apply` in a [service](#services-and-tools) when the app builds or
+checks after an edit. That runs as the service's user, so nothing but `at`, its second argument,
+keeps the agent to its own files: it says where a path is, and raises `Refused` for one the agent
+may not write.
+
+```python
+import subprocess
+import sys
+from pathlib import Path
+from threading import Lock
+
+from actant.infra.sandbox.host import script_env
+from actant.infra.sandbox.protocol import CallResponse
+from actant.tools.files import Refused, Replace, Write, apply, within
+
+
+class Script:
+    def __init__(self) -> None:
+        self.at = within(Path.cwd())
+        self.editing = Lock()  # calls run at once: one's undo must not take back another's edit
+
+    def edit_files(self, changes: list[Replace | Write]) -> CallResponse:
+        """Edit your files, then run main.py. An edit that leaves it failing is not kept."""
+        with self.editing:
+            try:
+                edited = apply(changes, self.at)
+            except Refused as error:
+                return CallResponse(error=str(error))
+            command = [sys.executable, "main.py"]
+            done = subprocess.run(command, capture_output=True, text=True, env=script_env())
+            if done.returncode != 0:
+                edited.undo()
+                return CallResponse(error=f"not applied: {done.stderr[-2000:]}")
+            return CallResponse(text=edited.text())
+```
+
+A tool for patches is the same with `apply(parse(patch), self.at)`; `parse` raises `Refused` too.
+Return a refusal as a `CallResponse` with an `error`: one that is raised reaches the model with a
+traceback, as any exception does.
+
 ## Services and tools
 
 A service is a class served next to the sandbox's files; `tools()` exposes a
@@ -377,8 +447,9 @@ agent = AgentDefinition(
 ```
 
 A method returns a `str`, an object with `.text` and `.images` (image file
-paths or bytes, sent as image content blocks), or any JSON value. An exception
-becomes a failed result with the traceback tail. Arguments are validated
+paths or bytes, sent as image content blocks), or any JSON value. A
+`CallResponse(error=...)` is a failed result with that text; an exception is one with
+the traceback tail. Arguments are validated
 against the signature, so a parameter typed as a pydantic model arrives as
 that model. `RemoteRunner(endpoint, service, key, init)` calls a host you
 reach yourself, and `call_host(endpoint, service, method, args, key=...)`

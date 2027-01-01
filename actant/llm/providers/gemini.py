@@ -14,7 +14,7 @@ from google.genai import types
 from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
-from actant.llm.base import ThinkingLevel
+from actant.llm.base import EditFormat, ThinkingLevel
 from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -46,6 +46,9 @@ _UNSIGNED = b"skip_thought_signature_validator"
 
 class GeminiProvider:
     """LLMClient implementation for the current Gemini models."""
+
+    # Gemini CLI's own edit tool is find and replace
+    edit_format: EditFormat = "edit_files"
 
     def __init__(
         self,

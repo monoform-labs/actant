@@ -13,6 +13,7 @@ from pathlib import Path
 from temporalio.client import Client
 
 from actant import AgentDefinition, tool
+from actant.llm.base import EditFormat
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.runtime import AgentRuntime, TemporalRuntimeConfig
 from actant.runtime.events.streaming import StreamListener
@@ -30,6 +31,7 @@ class Model:
     """Asks for a group of calls each turn, then ends."""
 
     model_id = "scripted"
+    edit_format: EditFormat = "edit_files"
     context_window_tokens: int | None = None
     max_images_per_request: int | None = None
 

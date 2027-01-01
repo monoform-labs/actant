@@ -6,6 +6,10 @@ affect users.
 
 ## Unreleased
 
+- `actant.tools.files` holds the tools an agent reads and edits its sandbox's files with, in its own folder and as its own user: `file_tools(llm)` gives `read_file` and the edit tool of the model's format, `apply_patch` or `edit_files`. Both make one list of changes, all or none, through `apply`, which an app's own tools can call on files at hand and take back with `undo`.
+- Breaking: an `LLMClient` declares `edit_format`, the format its model edits files in and the name of that tool: `apply_patch` for OpenAI, `edit_files` for Anthropic and Gemini.
+- Breaking: a function tool's parameter annotated with a pydantic model, or a list of them, is given the models, where it was given dicts.
+- `fit_image` turns a picture upright when its camera marked it as turned.
 - Breaking: an app no longer needs to know which model an agent runs on. `LLMClient` declares `context_window_tokens` and `max_images_per_request` (`None`: not known), and `AnthropicProvider`, `OpenAIProvider` (GPT-6) and `GeminiProvider` know their own.
 - Breaking: `thinking_level` is an `actant.llm.ThinkingLevel` (`low`, `medium`, `high`, `xhigh`, `max`) on every provider, and one a model cannot give is refused when the client is made. `med` is gone.
 - Breaking: `final_tools` works on every model: a call to another tool on the last turn is answered with an error while the allowed ones run. A last turn that calls no tool ends as any other turn does, where it failed the run. `supports_allowed_tools` is gone, and `AgentDefinition.complete` takes `only` in place of `final_turn`.
