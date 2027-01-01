@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+
+from actant.infra.sandbox.files import Download
 
 
 class Bucket:
@@ -49,3 +52,26 @@ class Bucket:
         writer.write(head.encode() + body)
         await writer.drain()
         writer.close()
+
+
+#: A folder in it.
+STORED = {
+    "scene.py": b"a = 1\n",
+    "objects/chair/main.py": b"chair",
+    "objects/chair/model.bin": b"m" * 300_000,
+    "objects/table/main.py": b"table",
+    "objects/table/same.py": b"chair",
+    "photos/0.jpg": b"zero",
+    "photos/1.jpg": b"one",
+    "empty": b"",
+}
+
+
+def stored(bucket: Bucket) -> list[Download]:
+    files: list[Download] = []
+    for path, data in STORED.items():
+        digest = hashlib.sha256(data).hexdigest()
+        bucket.objects[f"/{digest}"] = data
+        url = f"{bucket.url}/{digest}"
+        files.append(Download(path=path, size=len(data), sha256=digest, url=url))
+    return files

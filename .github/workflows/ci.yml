@@ -89,7 +89,7 @@ jobs:
       - name: Test mounted folders
         run: |
           sudo apt-get install -qy --no-install-recommends fuse3
-          sudo .venv/bin/python -m pytest -q -p no:cacheprovider tests/infra/test_sandbox_lazy.py
+          sudo .venv/bin/python -m pytest -q -p no:cacheprovider tests/infra/test_sandbox_mounted.py
 
       - name: Report test database storage and CPU use
         if: success() || failure()
