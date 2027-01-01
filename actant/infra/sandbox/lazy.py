@@ -101,7 +101,8 @@ class _Layers:
         server.stdin.close()
         if server.stdout.readline() != READY:
             server.wait()
-            raise RuntimeError(f"{self._at} was not shown: {self._log()}")
+            log = (self._kept / "log").read_text(errors="replace")
+            raise RuntimeError(f"{self._at} was not shown: {log[-2000:]}")
         self._server = server
         # A renamed folder and a changed mode are copied whole: a file is above or it is not.
         layers = f"lowerdir={self._below},upperdir={self._above},workdir={self._work}"
@@ -116,9 +117,6 @@ class _Layers:
         self._server.wait()
         shutil.rmtree(self._kept)
 
-    def _log(self) -> str:
-        return (self._kept / "log").read_text(errors="replace")[-2000:]
-
 
 class LazyFolder:
     """The lower layer, as ``mfusepy`` asks for it: names and sizes are known from the start, and a
@@ -127,10 +125,8 @@ class LazyFolder:
     use_ns = True
 
     def __init__(self, shown: Shown, fetched: Path, loop: asyncio.AbstractEventLoop) -> None:
+        self._shown = shown
         self._files = {f"/{file.path}": file for file in shown.files}
-        self._ahead = [
-            file for file in shown.files if any(fnmatchcase(file.path, p) for p in shown.ahead)
-        ]
         self._folders: dict[str, set[str]] = {"/": set()}
         for path in self._files:
             while path != "/":
@@ -161,7 +157,9 @@ class LazyFolder:
                 with contextlib.suppress(Exception):  # whoever reads it asks again, and is told
                     await self._fetch(file)
 
-        await asyncio.gather(*(one(file) for file in self._ahead))
+        ahead = self._shown.ahead
+        wanted = [f for f in self._shown.files if any(fnmatchcase(f.path, p) for p in ahead)]
+        await asyncio.gather(*(one(file) for file in wanted))
 
     async def _fetch(self, file: Download) -> None:
         task = self._fetching.get(file.sha256)
@@ -169,20 +167,20 @@ class LazyFolder:
             task = self._fetching[file.sha256] = asyncio.create_task(self._download(file))
         try:
             await asyncio.shield(task)
-        except Exception as error:
+        except Exception:
             self._fetching.pop(file.sha256, None)
-            _say(file, error)
             raise
 
     async def _download(self, file: Download) -> None:
         assert self._transfers is not None
         held = file.model_copy(update={"path": file.sha256})
-        for _ in range(TRIES - 1):
+        for left in reversed(range(TRIES)):
             try:
                 return await self._store.fetch(self._transfers, held)
-            except httpx.TransportError as broken:
-                _say(file, broken)
-        await self._store.fetch(self._transfers, held)
+            except Exception as error:
+                print(f"{file.path}: {type(error).__name__} {error}", file=sys.stderr, flush=True)
+                if not left or not isinstance(error, httpx.TransportError):
+                    raise
 
     # What mfusepy calls, each from a thread of its own.
 
@@ -194,13 +192,8 @@ class LazyFolder:
         if path in self._folders:
             return {"st_mode": stat.S_IFDIR | 0o755, "st_nlink": 2, "st_mtime": self._began}
         file = self._file(path)
-        mode = stat.S_IFREG | 0o644
-        return {
-            "st_mode": mode,
-            "st_nlink": 1,
-            "st_size": file.size,
-            "st_mtime": self._began,
-        }
+        kind = {"st_mode": stat.S_IFREG | 0o644, "st_nlink": 1}
+        return {**kind, "st_size": file.size, "st_mtime": self._began}
 
     def readdir(self, path: str, fh: int) -> Iterable[str]:
         return [".", "..", *sorted(self._folders[path])]
@@ -224,10 +217,6 @@ class LazyFolder:
         if path not in self._files:
             raise OSError(errno.ENOENT, path)
         return self._files[path]
-
-
-def _say(file: Download, error: Exception) -> None:
-    print(f"{file.path}: {type(error).__name__} {error}", file=sys.stderr, flush=True)
 
 
 def _run(*argv: str) -> None:

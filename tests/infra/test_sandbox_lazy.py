@@ -6,6 +6,7 @@ import asyncio
 import errno
 import hashlib
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -20,11 +21,17 @@ async def test_a_file_is_downloaded_once_by_the_first_to_open_it(
     shown = Shown(files=stored(bucket), ahead=["photos/*"])
     folder = LazyFolder(shown, tmp_path, asyncio.get_running_loop())
 
-    def read(path: str) -> bytes:
+    def opened(path: str) -> bytes:
         held = folder.open(path, os.O_RDONLY)
         data = folder.read(path, 1 << 20, 0, held)
         folder.release(path, held)
         return data
+
+    # Readers wait on threads of their own, as FUSE's do: a download needs one of asyncio's.
+    readers = ThreadPoolExecutor(8)
+
+    async def read(path: str) -> bytes:
+        return await asyncio.get_running_loop().run_in_executor(readers, opened, path)
 
     async def use() -> None:
         assert [*folder.readdir("/objects", 0)] == [".", "..", "chair", "table"]
@@ -33,20 +40,20 @@ async def test_a_file_is_downloaded_once_by_the_first_to_open_it(
             folder.getattr("/objects/chair/other")
         model = STORED["objects/chair/model.bin"]
         same = ("/objects/chair/main.py", "/objects/table/same.py")
-        together = [asyncio.to_thread(read, "/objects/chair/model.bin") for _ in range(8)]
+        together = [read("/objects/chair/model.bin") for _ in range(8)]
         assert await asyncio.gather(*together) == [model] * 8
-        assert [await asyncio.to_thread(read, path) for path in same] == [b"chair"] * 2
+        assert [await read(path) for path in same] == [b"chair"] * 2
 
         gone = hashlib.sha256(b"table").hexdigest()
         del bucket.objects[f"/{gone}"]
         with pytest.raises(OSError) as failed:
-            await asyncio.to_thread(read, "/objects/table/main.py")
+            await read("/objects/table/main.py")
         assert failed.value.errno == errno.EIO
         bucket.objects[f"/{gone}"] = b"table"  # a failure is not kept: the next read asks again
-        assert await asyncio.to_thread(read, "/objects/table/main.py") == b"table"
+        assert await read("/objects/table/main.py") == b"table"
 
         bucket.broken = 2  # a broken connection is not an answer
-        assert await asyncio.to_thread(read, "/scene.py") == b"a = 1\n"
+        assert await read("/scene.py") == b"a = 1\n"
 
     await folder.serve(use())
     asked = [*map(len, [set(bucket.read), bucket.read])]
