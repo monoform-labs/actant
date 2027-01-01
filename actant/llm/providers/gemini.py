@@ -15,7 +15,7 @@ from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
 from actant.llm.base import EditFormat, ThinkingLevel
-from actant.llm.errors import StreamCancelled
+from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     checked_thinking,
@@ -142,13 +142,15 @@ class GeminiProvider:
         )
         parts: list[types.Part] = []
         response_id = ""
-        finished: types.FinishReason | None = None
+        finished: types.FinishReason | types.BlockedReason | None = None
         usage: types.GenerateContentResponseUsageMetadata | None = None
         async for chunk in stream:
             if listener is not None and listener.cancel_requested():
                 raise StreamCancelled
             response_id = chunk.response_id or response_id
             usage = chunk.usage_metadata or usage  # each chunk's counts include the last's
+            if chunk.prompt_feedback is not None:  # the prompt itself was refused
+                finished = chunk.prompt_feedback.block_reason or finished
             for candidate in chunk.candidates or []:
                 finished = candidate.finish_reason or finished
                 for part in (candidate.content and candidate.content.parts) or []:
@@ -157,17 +159,20 @@ class GeminiProvider:
                     parts.append(part)
                     if listener is not None:
                         await _forward(part, listener)
+        reason = finished.value if finished is not None else "the stream closed"
+        if listener is not None and usage is not None:
+            await listener.on_usage(response_id, self.model_id, _usage_report(usage), reason)
         if finished != types.FinishReason.STOP:
-            raise RuntimeError(f"Gemini did not finish its answer: {finished or 'stream closed'}")
-
-        report = _usage_report(usage) if usage is not None else None
-        if listener is not None and report is not None:
-            await listener.on_usage(response_id, self.model_id, report, finished.value)
+            raise StreamInterrupted(
+                f"the model did not finish its answer: {reason}",
+                retryable=finished is None,
+                tokens=usage.total_token_count if usage is not None else None,
+            )
         answer = _message(parts)
         if usage is not None:
             answer.input_tokens = usage.prompt_token_count
             answer.output_tokens = _output_tokens(usage)
-            answer.cache_read_tokens = usage.cached_content_token_count
+            answer.cache_read_tokens = usage.cached_content_token_count or 0  # 0 is left out
         return answer
 
 

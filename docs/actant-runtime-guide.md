@@ -62,9 +62,10 @@ message and usage record; before a retry the listener receives `on_stream_reset(
 (published as `stream_reset`), and consumers drop the deltas they have shown.
 
 Set `AgentDefinition.final_tools=("edit", "finish")` to constrain the last turn
-of each run, on any model. The model still gets every tool, so its cached prompt
-holds, and a short note names the ones it may call. OpenAI and Gemini are also told
-to call one of them; Claude has no such request. A call to another tool is answered
+of each run, on any model. The model still gets every tool, and a short note names
+the ones it may call. OpenAI and Gemini are also told to call one of them; Claude has
+no such request. The cached prompt holds on OpenAI and Claude; Gemini read none of it
+on the last turn of the one run measured. A call to another tool is answered
 with an error that says why, and the allowed calls beside it run. A turn that calls
 no tool ends as any other turn does. The names must be registered and allowed;
 otherwise the definition raises `ValueError`.

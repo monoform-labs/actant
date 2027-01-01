@@ -22,6 +22,7 @@ from temporalio.worker import Replayer, Worker
 from actant.agents import AgentDefinition
 from actant.infra.blocks import BLOCKS, AssetBlock, CompactionBlock, TextBlock
 from actant.core import JSONObject
+from actant.llm.errors import StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers.fake import FakeLLM, FakeResponse
 from actant.runtime import AgentRuntime
@@ -1099,6 +1100,40 @@ async def test_a_summarizer_that_fails_falls_back_to_the_agents_model(
     assert await s.run("first", CompactionConfig(summarizer="down")) is RunStatus.IDLE
     [(_, block)] = await s.compactions()
     assert block.summary == "SUMMARY" and len(down.calls) == 1
+
+
+class _RefusedSummaryLLM(FakeLLM):
+    """Refuses every summary call (a call without tools)."""
+
+    async def complete(self, system, messages, tools, listener=None, **options) -> Message:
+        answer = await super().complete(system, messages, tools, listener, **options)
+        if not tools:
+            raise StreamInterrupted("refusal", retryable=False)
+        return answer
+
+
+async def test_a_refused_summary_fails_the_run_without_asking_again(
+    stores: RuntimeStores,
+) -> None:
+    replies = [_call("a", input_tokens=9_500), *[_says("no")] * 3]
+    llm = _RefusedSummaryLLM(replies, context_window_tokens=10_000)
+    await _in_a_workflow(stores, llm, _WINDOW)
+    [run] = await stores.runs.list_for_thread(_AGENT, _THREAD)
+    assert run.status is RunStatus.FAILED and "refusal" in (run.stop_reason or "")
+    assert len(llm.calls) == 2  # the turn, and one summary call
+
+
+async def test_a_summarizer_cut_at_its_cap_falls_back_to_the_agents_model(host: Host) -> None:
+    """As every provider does: an answer out of length raises, and is not returned."""
+    fast = _RefusedSummaryLLM([_says("half a summ")])
+    s = _Setup(
+        host,
+        [_call("a", input_tokens=9_500), _says("WHOLE"), _says("done")],
+        summarizers={"fast": fast},
+    )
+    await s.run("first", CompactionConfig(summarizer="fast", summary_tokens=1_000))
+    [(_, block)] = await s.compactions()
+    assert block.summary == "WHOLE" and len(fast.calls) == 1
 
 
 async def test_a_cancel_leaves_the_summary_in_flight_and_the_thread_goes_on(host: Host) -> None:

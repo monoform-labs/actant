@@ -41,7 +41,7 @@ from actant.infra.blocks import (
 from actant.core import JSONObject
 from actant.llm.arguments import parse_arguments
 from actant.llm.base import THINKING_LEVELS, EditFormat, ThinkingLevel
-from actant.llm.errors import StreamCancelled
+from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     WireBlock,
@@ -267,12 +267,13 @@ class OpenAIProvider:
     def _request_params(
         self, system: str, messages: Sequence[Message], tools: list[dict]
     ) -> RequestParams:
+        # Not ``instructions``: from GPT-6.2 on, OpenAI puts those last and never caches them.
+        rules = [{"type": "message", "role": "developer", "content": system}] if system else []
         params: RequestParams = {
             "model": self.model_id,
-            "instructions": system,
             "input": cast(
                 ResponseInputParam,
-                self.convert_messages(sanitize_tool_messages(messages)),
+                [*rules, *self.convert_messages(sanitize_tool_messages(messages))],
             ),
             "store": False,
         }
@@ -474,7 +475,14 @@ class OpenAIProvider:
 
         for item in response.output:
             if item.type == "message":
-                text += "".join(part.text for part in item.content if part.type == "output_text")
+                for part in item.content:
+                    if part.type == "refusal":
+                        raise StreamInterrupted(
+                            f"the model's answer is a refusal: {part.refusal}",
+                            retryable=False,
+                            tokens=response.usage.total_tokens if response.usage else None,
+                        )
+                    text += part.text
             elif item.type == "function_call":
                 function = ToolCallFunction(name=item.name, arguments=item.arguments)
                 tool_calls.append(ToolCall(id=item.call_id, function=function))
@@ -519,19 +527,6 @@ class OpenAIProvider:
             input_estimate *= 2
         output_ceiling = int(params.get("max_output_tokens") or 2048)
         return input_estimate + output_ceiling
-
-
-class StreamInterrupted(RuntimeError):
-    """A response cannot be committed because its stream did not complete.
-
-    ``retryable`` says whether another attempt can succeed; ``tokens`` is what the
-    attempt consumed when the server reported usage.
-    """
-
-    def __init__(self, message: str, *, retryable: bool, tokens: int | None = None) -> None:
-        super().__init__(message)
-        self.retryable = retryable
-        self.tokens = tokens
 
 
 class ContentBlocked(StreamInterrupted):

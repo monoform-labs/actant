@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, cast
 import anthropic
 from anthropic.lib.streaming import ParsedMessageStreamEvent
 from anthropic.types import ToolUseBlock, Usage
+from anthropic.types.parsed_message import ParsedMessage
 from anthropic.types.cache_control_ephemeral_param import CacheControlEphemeralParam
 from anthropic.types.message_create_params import MessageCreateParamsBase
 from anthropic.types.message_param import MessageParam
@@ -22,7 +23,7 @@ from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
 from actant.llm.base import THINKING_LEVELS, EditFormat, ThinkingLevel
-from actant.llm.errors import StreamCancelled
+from actant.llm.errors import StreamCancelled, StreamInterrupted
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
     WireBlock,
@@ -252,7 +253,12 @@ class AnthropicProvider:
         # this one reservation; a second layer here would multiply its attempts.
         estimated = self._estimate_tokens(messages, params)
         async with self._rate_limiter.reserve(estimated) as reservation:
-            message, actual = await self._stream(params, listener)
+            try:
+                message, actual = await self._stream(params, listener)
+            except StreamInterrupted as error:
+                if error.tokens is not None:
+                    reservation.record_actual(error.tokens)
+                raise
             reservation.record_actual(actual)
             return message
 
@@ -292,6 +298,8 @@ class AnthropicProvider:
                 response.id, self.model_id, report, response.stop_reason or "unknown"
             )
         input_tokens = cast(int, report["input_tokens"])
+        if response.stop_reason not in _FINISHED:
+            raise _unfinished(response, input_tokens + usage.output_tokens)
 
         return (
             Message(
@@ -345,6 +353,21 @@ def _returned(message: Message) -> bool:
     reasoning items do not)."""
     items = message.reasoning_items or []
     return bool(items) and all(isinstance(b, dict) and b.get("type") in _RETURNED for b in items)
+
+
+#: How an answer that is whole ends.
+_FINISHED = ("end_turn", "tool_use", "stop_sequence")
+
+
+def _unfinished(response: ParsedMessage[None], tokens: int) -> StreamInterrupted:
+    reason = response.stop_reason or "the stream closed"
+    if response.stop_reason == "refusal" and response.stop_details is not None:
+        reason = f"refusal ({response.stop_details.category}): {response.stop_details.explanation}"
+    return StreamInterrupted(
+        f"the model did not finish its answer: {reason}",
+        retryable=response.stop_reason is None,
+        tokens=tokens,
+    )
 
 
 async def _forward(
