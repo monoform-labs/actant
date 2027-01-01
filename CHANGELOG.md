@@ -6,6 +6,10 @@ affect users.
 
 ## Unreleased
 
+- `actant.tools.files` holds the tools an agent reads and edits its sandbox's files with, in its own folder and as its own user: `file_tools(llm)` gives `read_file` and the edit tool of the model's format, `apply_patch` or `edit_files`. Both make one list of changes, all or none, through `apply`, which an app's own tools can call on files at hand and take back with `undo`.
+- Breaking: an `LLMClient` declares `edit_format`, the format its model edits files in and the name of that tool: `apply_patch` for OpenAI, `edit_files` for Anthropic and Gemini.
+- Breaking: a function tool's parameter annotated with a pydantic model, or a list of them, is given the models, where it was given dicts.
+- `fit_image` turns a picture upright when its camera marked it as turned.
 - A picture OpenAI could not download is tried again when the error comes inside a stream it had begun, as it already was when it came as a 400.
 - `actant.infra.sandbox.lazy.LazyFiles` shows a folder of stored files in a virtual machine without downloading it: a file is fetched by the first to read it, or in the background when it matches `ahead`. `Files.show` is the same call where nothing can be mounted, and downloads them.
 - `SandboxSpec.vm` runs a Modal sandbox as a virtual machine, where work on files is faster and a file system can be mounted. It takes no `gpu`. Modal 1.7.1 or later is required.

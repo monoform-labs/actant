@@ -28,6 +28,7 @@ from openai.types.shared_params.reasoning import Reasoning
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock
 from actant.core import JSONObject
 from actant.llm.arguments import parse_arguments
+from actant.llm.base import EditFormat
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -100,6 +101,8 @@ class OpenAIProvider:
     refuses a key over 64 characters.
     """
 
+    # the format GPT models are trained on
+    edit_format: EditFormat = "apply_patch"
     supports_allowed_tools = True
 
     def __init__(

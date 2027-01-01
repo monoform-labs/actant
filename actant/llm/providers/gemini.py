@@ -13,6 +13,7 @@ from google.genai import types
 
 from actant.infra.blocks import InlineImageBlock, PromptBlock, TextBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
+from actant.llm.base import EditFormat
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import env_api_key, sanitize_tool_messages, unresolved
@@ -94,6 +95,8 @@ ToolSchema = dict[str, object]
 class GeminiProvider:
     """LLMClient implementation for Gemini generate_content."""
 
+    # Gemini CLI's own edit tool is find and replace
+    edit_format: EditFormat = "edit_files"
     supports_allowed_tools = False
 
     def __init__(

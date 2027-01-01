@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from actant.llm.base import EditFormat
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall
 
@@ -27,6 +28,7 @@ class FakeResponse:
 
 
 class FakeLLM:
+    edit_format: EditFormat = "edit_files"
     supports_allowed_tools = True
 
     def __init__(

@@ -313,6 +313,57 @@ under the ten-minute tool activity. Mounted buckets write whole files only
 `scrub_env` names variables (service keys from `secrets`) that `exec` removes
 from the agent's own commands. It is best effort, not a security boundary.
 
+## File tools
+
+`actant.tools.files` has the tools an agent reads and edits its sandbox's files with. A model
+edits best in the format it knows, so its client names one (`LLMClient.edit_format`), which is
+also the tool's name, for the prompt:
+
+```python
+from actant.tools.files import file_tools
+
+agent = AgentDefinition(
+    ...,
+    llm=llm,
+    persona=PROMPT.format(edit=llm.edit_format),  # "Change your script with {edit}."
+    tools=ToolRegistry([*file_tools(llm), *others]),
+    sandbox=SandboxSpec(...),
+)
+```
+
+| Tool | Given to | What it takes |
+|---|---|---|
+| `read_file` | every model | a path and a range of lines; at most 40,000 bytes, a picture as a picture |
+| `apply_patch` | OpenAI | a patch: files added, updated, deleted |
+| `edit_files` | Anthropic, Gemini | a list of `replace` and `write` changes |
+
+An edit's changes are made in order, all or none. Paths are relative to the sandbox's root, or to
+the first folder of the agent's `sandbox_access`, and may not leave it. The sandbox's `python`
+needs `actant`, and Pillow to show a picture. An app's own tool writes a file as the agent with
+`write(sandbox, ctx, path, data)`.
+
+An app that checks or builds after an edit writes that around `apply`, in a tool that runs where
+the files are, such as a service's. Its second argument says where a path is, and raises for one
+the agent may not write:
+
+```python
+from actant.tools.files import Replace, Write, apply
+
+
+class Script:
+    async def edit_files(self, changes: list[Replace | Write]) -> str:
+        """Edit your script, then run it. An edit that leaves it failing is not kept."""
+        edited = apply(changes, self.owned)
+        failure = await self.run_script()
+        if failure:
+            edited.undo()
+            return f"not applied: {failure}"
+        return edited.text()
+```
+
+A tool for patches is the same with `apply(parse(patch), self.owned)`. Both raise `Refused`, with
+what the model should read, when a change cannot be made.
+
 ## Services and tools
 
 A service is a class served next to the sandbox's files; `tools()` exposes a

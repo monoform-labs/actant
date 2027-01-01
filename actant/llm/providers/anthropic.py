@@ -20,6 +20,7 @@ from anthropic.types.tool_union_param import ToolUnionParam
 from actant.core import JSONObject
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, UrlImageBlock
 from actant.llm.arguments import encode_arguments
+from actant.llm.base import EditFormat
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.llm.providers._shared import (
@@ -63,6 +64,8 @@ class AnthropicProvider:
     to the client's per-request timeout.
     """
 
+    # Claude's own text editor tool is find and replace
+    edit_format: EditFormat = "edit_files"
     # tool_choice cannot name a subset of tools.
     supports_allowed_tools = False
 

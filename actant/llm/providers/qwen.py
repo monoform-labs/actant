@@ -11,6 +11,7 @@ from openai.types.chat.chat_completion_message_param import ChatCompletionMessag
 from openai.types.chat.chat_completion_tool_union_param import ChatCompletionToolUnionParam
 from openai.types.chat.completion_create_params import CompletionCreateParamsBase
 
+from actant.llm.base import EditFormat
 from actant.llm.errors import StreamCancelled
 from actant.llm.messages import Message, ToolCall, ToolCallFunction
 from actant.infra.blocks import AssetBlock, CompactionBlock, PromptBlock, TextBlock
@@ -35,6 +36,7 @@ RequestParams = CompletionCreateParamsBase
 class QwenProvider:
     """LLMClient implementation for Qwen non-streaming chat completions."""
 
+    edit_format: EditFormat = "edit_files"
     # Thinking mode accepts only tool_choice "auto" or "none".
     supports_allowed_tools = False
 

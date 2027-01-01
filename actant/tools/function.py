@@ -108,7 +108,7 @@ class FunctionTool(Tool):
             validated = self._params_model.model_validate(params)
         except ValidationError as exc:
             raise ValueError(f"Invalid arguments for {self.name}: {exc}") from exc
-        return validated.model_dump()
+        return dict(validated)  # a model stays the model its annotation names
 
     async def can_execute(
         self,
