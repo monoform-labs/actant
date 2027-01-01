@@ -6,6 +6,7 @@ affect users.
 
 ## Unreleased
 
+- A picture OpenAI could not download is tried again when the error comes inside a stream it had begun, as it already was when it came as a 400.
 - `actant.infra.sandbox.lazy.LazyFiles` shows a folder of stored files in a virtual machine without downloading it: a file is fetched by the first to read it, or in the background when it matches `ahead`. `Files.show` is the same call where nothing can be mounted, and downloads them.
 - `SandboxSpec.vm` runs a Modal sandbox as a virtual machine, where work on files is faster and a file system can be mounted. It takes no `gpu`. Modal 1.7.1 or later is required.
 - `Sandbox.snapshot(path)` keeps a folder with the backend and `Sandbox.restore(path, id)` puts it in another sandbox as its own copy, on Modal without moving its files. The `Files` service's `remember` and `recall` carry the files' digests along, so a restored folder is not read again to be listed.
