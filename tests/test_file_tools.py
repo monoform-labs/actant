@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import io
+import re
 from pathlib import Path
 
 import pytest
@@ -11,7 +12,13 @@ from PIL import Image
 
 from actant.core import JSONObject
 from actant.infra.blocks import InlineImageBlock
-from actant.infra.sandbox import LocalSandbox, SandboxAccess
+from actant.infra.sandbox import (
+    LocalSandbox,
+    LocalSandboxProvider,
+    SandboxAccess,
+    SandboxRunner,
+    SandboxSpec,
+)
 from actant.llm.providers.anthropic import AnthropicProvider
 from actant.llm.providers.gemini import GeminiProvider
 from actant.llm.providers.openai import OpenAIProvider
@@ -116,6 +123,35 @@ async def test_an_agents_file_named_as_a_module_is_not_run(box: LocalSandbox) ->
         (box.root / f"{name}.py").write_text("raise SystemExit('shadowed')")
     assert (await call(edit_files, box, changes=[WRITE])).output == "M a/b.txt"
     assert (await call(read_file, box, path="a/b.txt")).output == WRITE["file_text"]
+
+
+async def test_the_guides_service_keeps_takes_back_and_refuses_an_edit(tmp_path: Path) -> None:
+    guide = (Path(__file__).parents[1] / "docs/tools-guide.md").read_text()
+    [example] = [b for b in re.findall(r"```python\n(.*?)```", guide, re.S) if "class Script" in b]
+    (tmp_path / "guide_script.py").write_text(example)
+    spec = SandboxSpec(
+        services={"script": "guide_script:Script"}, env={"PYTHONPATH": str(tmp_path)}
+    )
+    box = await LocalSandboxProvider(tmp_path / "boxes").open(spec, sandbox_id="t")
+    main = {"path": "main.py"}
+    edits = [
+        {**main, "kind": "write", "file_text": "x = 1\n"},
+        {**main, "kind": "replace", "old_str": "1", "new_str": "1 / 0"},
+        {**main, "kind": "replace", "old_str": "2", "new_str": "3"},
+    ]
+    try:
+        async with SandboxRunner("script") as runner:
+            kept, undone, refused = [
+                await runner.call("edit_files", {"changes": [edit]}, key="t", sandbox=box)
+                for edit in edits
+            ]
+        assert (kept.text, kept.error) == ("M main.py", None)
+        assert "not applied: " in (undone.error or "") and "ZeroDivisionError" in str(undone.error)
+        assert await box.read("main.py") == b"x = 1\n"
+        said = "main.py: old_str not found; the file is unchanged. Looked for:\n2"
+        assert refused.error == said  # and no traceback
+    finally:
+        await box.close()
 
 
 async def test_a_large_file_is_read_in_bounded_parts(box: LocalSandbox) -> None:

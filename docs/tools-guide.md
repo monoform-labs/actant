@@ -342,27 +342,46 @@ the first folder of the agent's `sandbox_access`, and may not leave it. The sand
 needs `actant`, and Pillow to show a picture. An app's own tool writes a file as the agent with
 `write(sandbox, ctx, path, data)`.
 
-An app that checks or builds after an edit writes that around `apply`, in a tool that runs where
-the files are, such as a service's. Its second argument says where a path is, and raises for one
-the agent may not write:
+Use `file_tools(llm)` when an edit is only an edit: each call starts a command in the sandbox,
+as the agent's own user. Use `apply` in a [service](#services-and-tools) when the app builds or
+checks after an edit. That runs as the service's user, so nothing but `at`, its second argument,
+keeps the agent to its own files: it says where a path is, and raises `Refused` for one the agent
+may not write.
 
 ```python
-from actant.tools.files import Replace, Write, apply
+import subprocess
+import sys
+from pathlib import Path
+from threading import Lock
+
+from actant.infra.sandbox.host import script_env
+from actant.infra.sandbox.protocol import CallResponse
+from actant.tools.files import Refused, Replace, Write, apply, within
 
 
 class Script:
-    async def edit_files(self, changes: list[Replace | Write]) -> str:
-        """Edit your script, then run it. An edit that leaves it failing is not kept."""
-        edited = apply(changes, self.owned)
-        failure = await self.run_script()
-        if failure:
-            edited.undo()
-            return f"not applied: {failure}"
-        return edited.text()
+    def __init__(self) -> None:
+        self.at = within(Path.cwd())
+        self.editing = Lock()  # calls run at once: one's undo must not take back another's edit
+
+    def edit_files(self, changes: list[Replace | Write]) -> CallResponse:
+        """Edit your files, then run main.py. An edit that leaves it failing is not kept."""
+        with self.editing:
+            try:
+                edited = apply(changes, self.at)
+            except Refused as error:
+                return CallResponse(error=str(error))
+            command = [sys.executable, "main.py"]
+            done = subprocess.run(command, capture_output=True, text=True, env=script_env())
+            if done.returncode != 0:
+                edited.undo()
+                return CallResponse(error=f"not applied: {done.stderr[-2000:]}")
+            return CallResponse(text=edited.text())
 ```
 
-A tool for patches is the same with `apply(parse(patch), self.owned)`. Both raise `Refused`, with
-what the model should read, when a change cannot be made.
+A tool for patches is the same with `apply(parse(patch), self.at)`; `parse` raises `Refused` too.
+Return a refusal as a `CallResponse` with an `error`: one that is raised reaches the model with a
+traceback, as any exception does.
 
 ## Services and tools
 
@@ -428,8 +447,9 @@ agent = AgentDefinition(
 ```
 
 A method returns a `str`, an object with `.text` and `.images` (image file
-paths or bytes, sent as image content blocks), or any JSON value. An exception
-becomes a failed result with the traceback tail. Arguments are validated
+paths or bytes, sent as image content blocks), or any JSON value. A
+`CallResponse(error=...)` is a failed result with that text; an exception is one with
+the traceback tail. Arguments are validated
 against the signature, so a parameter typed as a pydantic model arrives as
 that model. `RemoteRunner(endpoint, service, key, init)` calls a host you
 reach yourself, and `call_host(endpoint, service, method, args, key=...)`
