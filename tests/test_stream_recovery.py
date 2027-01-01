@@ -282,6 +282,13 @@ async def test_an_image_url_fetch_failure_retries_and_a_bad_url_raises() -> None
     assert (await provider.complete("system", [], [])).content == "hello"
     assert len(requests) == 2
 
+    midstream = {"type": "error", "error": timeout.json()["error"]}
+    provider, requests = _provider(
+        [_events(terminal=midstream), _events(*_text("hello"))], attempts=2
+    )
+    assert (await provider.complete("system", [], [])).content == "hello"
+    assert len(requests) == 2
+
     missing = _url_error("Error while downloading https://bucket.test/missing.png.")
     provider, requests = _provider([missing] * 2, attempts=2)
     with pytest.raises(openai.BadRequestError):

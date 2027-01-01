@@ -542,12 +542,10 @@ def _unfinished(response: Response) -> StreamInterrupted:
 def _is_transient(error: Exception) -> bool:
     if isinstance(error, StreamInterrupted):
         return error.retryable
+    if isinstance(error, openai.APIError) and _is_image_fetch_failure(error):
+        return True
     if isinstance(error, openai.APIStatusError):
-        return (
-            error.status_code in (408, 409, 429)
-            or error.status_code >= 500
-            or _is_image_fetch_failure(error)
-        )
+        return error.status_code in (408, 409, 429) or error.status_code >= 500
     if isinstance(error, (TimeoutError, openai.APIConnectionError, httpx.TransportError)):
         return True
     if isinstance(error, openai.APIError):
@@ -561,15 +559,15 @@ def _is_transient(error: Exception) -> bool:
     return False
 
 
-def _is_image_fetch_failure(error: openai.APIStatusError) -> bool:
-    """OpenAI's 400 when it could not download an ``image_url``.
+def _is_image_fetch_failure(error: openai.APIError) -> bool:
+    """OpenAI could not download an ``image_url``: a 400, or an error in a stream it had begun.
 
     Most often a timeout on OpenAI's side fetching a URL that is fine (a presigned image,
     say), and the same request succeeds again. The API gives a timeout no code of its own,
     so it cannot be told from a bad URL by its fields: both are retried, and a bad URL
     fails every attempt and raises its own error.
     """
-    return error.status_code == 400 and error.code == "invalid_value" and error.param == "url"
+    return error.code == "invalid_value" and error.param == "url"
 
 
 def _extract_reasoning_item(item: object) -> ToolSchema | None:
