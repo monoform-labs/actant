@@ -13,6 +13,7 @@ from actant.agents import AgentDefinition
 from actant.infra.blocks import CompactionBlock
 from actant.infra.temporal import heartbeating
 from actant.llm.base import LLMClient
+from actant.llm.errors import StreamInterrupted
 from actant.llm.messages import Message
 from actant.runtime.compaction import (
     SUMMARY_MAX_OUTPUT_TOKENS,
@@ -231,7 +232,9 @@ class CompactionActivities:
         except Exception as exc:
             # Never fall back to dropping context. Retryable: the workflow backs off and
             # tries again within the run; when every attempt fails, the run fails and says why.
-            raise ApplicationError(f"the summary call failed: {exc}") from exc
+            # A refusal, or a summary out of length, would only end the same way again.
+            final = isinstance(exc, StreamInterrupted) and not exc.retryable
+            raise ApplicationError(f"the summary call failed: {exc}", non_retryable=final) from exc
         logger.info(
             "actant.compaction.summary agent=%s model=%s seconds=%.1f input=%s output=%s",
             agent.id,

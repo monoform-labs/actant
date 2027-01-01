@@ -36,4 +36,6 @@ class LLMClient(Protocol):
         # Caps this call's output below the provider's default; context
         # compaction sets it so a summary fits the window's remaining margin.
         max_output_tokens: int | None = None,
-    ) -> Message: ...
+    ) -> Message:
+        """The whole answer; one that did not finish raises ``StreamInterrupted``."""
+        ...

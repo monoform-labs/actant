@@ -22,6 +22,7 @@ from actant.agents import AgentDefinition
 from actant.infra.blocks import Base64Source, InlineImageBlock, TextBlock, UrlImageBlock
 from actant.llm import Message, ThinkingLevel
 from actant.llm.base import LLMClient
+from actant.llm.errors import StreamInterrupted
 from actant.llm.providers.anthropic import AnthropicProvider
 from actant.llm.providers.gemini import GeminiProvider
 from actant.llm.providers.openai import OpenAIProvider
@@ -63,7 +64,11 @@ class Server(Protocol):
 
     def client(self, http: httpx.AsyncClient, level: ThinkingLevel) -> LLMClient: ...
     def refusal(self, request: httpx.Request, body: Body) -> str | None: ...
-    def answer(self, body: Body, calls: list[Call]) -> httpx.Response: ...
+
+    #: What the server says of an answer that was refused, ran out of length, or was filtered.
+    endings: dict[str, str]
+
+    def answer(self, body: Body, calls: list[Call], ending: str) -> httpx.Response: ...
     def level(self, body: Body) -> str: ...
     def tools(self, body: Body) -> list[str]: ...
     def results(self, body: Body) -> dict[str, list[str]]:
@@ -79,6 +84,8 @@ def _claude_part(part: Body) -> str:
 
 class Claude:
     model = "claude-opus-5-6"
+    # Claude's filter is its refusal.
+    endings = {"refused": "refusal", "length": "max_tokens", "filtered": "refusal"}
     levels = get_args(ThinkingLevel)
 
     def client(self, http: httpx.AsyncClient, level: ThinkingLevel) -> LLMClient:
@@ -99,7 +106,8 @@ class Claude:
                     return "thinking block does not match the messages before it"
         return None
 
-    def answer(self, body: Body, calls: list[Call]) -> httpx.Response:
+    def answer(self, body: Body, calls: list[Call], ending: str) -> httpx.Response:
+        stop_reason = self.endings.get(ending, "end_turn")
         self.sealed = _digest(body["messages"])
         blocks: list[Body] = [{"type": "thinking", "thinking": "", "signature": ""}]
         deltas = [[{"type": "signature_delta", "signature": self.sealed}]]
@@ -108,6 +116,8 @@ class Claude:
             deltas.append([{"type": "input_json_delta", "partial_json": json.dumps(args)}])
         blocks.append({"type": "text", "text": ""})
         deltas.append([{"type": "text_delta", "text": "hello"}])
+        if stop_reason == "refusal":  # comes with no content at all
+            blocks.clear()
         usage = {
             "input_tokens": 400,
             "cache_read_input_tokens": 600,
@@ -130,7 +140,7 @@ class Claude:
             for delta in deltas[index]:
                 events.append({"type": "content_block_delta", "index": index, "delta": delta})
             events.append({"type": "content_block_stop", "index": index})
-        stop = {"stop_reason": "end_turn", "stop_sequence": None}
+        stop = {"stop_reason": stop_reason, "stop_sequence": None}
         events.append({"type": "message_delta", "delta": stop, "usage": {"output_tokens": 50}})
         events.append({"type": "message_stop"})
         return _sse(events)
@@ -156,6 +166,7 @@ class Claude:
 class GPT:
     model = "gpt-6.3-astra"
     sealed = "sealed"
+    endings = {"refused": "refusal", "length": "max_output_tokens", "filtered": "content_filter"}
     levels = get_args(ThinkingLevel)
 
     def client(self, http: httpx.AsyncClient, level: ThinkingLevel) -> LLMClient:
@@ -163,10 +174,14 @@ class GPT:
         return OpenAIProvider(self.model, client=sdk, thinking_level=level)
 
     def refusal(self, request: httpx.Request, body: Body) -> str | None:
+        if "instructions" in body:
+            return "instructions are never cached: send a leading developer message"
+        if body["input"][0]["role"] != "developer":
+            return "the system prompt is missing"
         asked = [item["call_id"] for item in body["input"] if item["type"] == "function_call"]
         return None if asked == list(self.results(body)) else "a call has no output"
 
-    def answer(self, body: Body, calls: list[Call]) -> httpx.Response:
+    def answer(self, body: Body, calls: list[Call], ending: str) -> httpx.Response:
         output: list[Body] = [
             {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": self.sealed}
         ]
@@ -175,7 +190,8 @@ class GPT:
             output.append({**item, "name": name, "arguments": json.dumps(args)})
         text = {"type": "output_text", "text": "hello", "annotations": []}
         said = {"type": "message", "id": "msg_1", "role": "assistant", "status": "completed"}
-        output.append({**said, "content": [text]})
+        refusal = {"type": "refusal", "refusal": "I cannot help with that."}
+        output.append({**said, "content": [refusal if ending == "refused" else text]})
         response = {
             "id": "answer_1",
             "object": "response",
@@ -215,7 +231,11 @@ class GPT:
                 events.append({"type": "response.output_text.delta", **at, **delta})
             done = {"type": "response.output_item.done", "output_index": index}
             events.append({**done, "item": item})
-        events.append({"type": "response.completed", "response": response})
+        if ending in ("length", "filtered"):
+            cut = {"status": "incomplete", "incomplete_details": {"reason": self.endings[ending]}}
+            events.append({"type": "response.incomplete", "response": {**response, **cut}})
+        else:
+            events.append({"type": "response.completed", "response": response})
         return _sse([{"sequence_number": n, **event} for n, event in enumerate(events)])
 
     def level(self, body: Body) -> str:
@@ -251,6 +271,7 @@ class Gemini:
     model = "gemini-4-neon"
     levels = ("low", "medium", "high", "xhigh")
     sealed = base64.b64encode(b"signed").decode()
+    endings = {"refused": "SAFETY", "length": "MAX_TOKENS", "filtered": "PROHIBITED_CONTENT"}
 
     def client(self, http: httpx.AsyncClient, level: ThinkingLevel) -> LLMClient:
         options = types.HttpOptions(httpx_async_client=http)
@@ -271,7 +292,7 @@ class Gemini:
                 return "the next content must answer every call of this step"
         return None
 
-    def answer(self, body: Body, calls: list[Call]) -> httpx.Response:
+    def answer(self, body: Body, calls: list[Call], ending: str) -> httpx.Response:
         parts: list[Body] = [
             {"functionCall": {"id": call_id, "name": name, "args": args}}
             for call_id, name, args in calls
@@ -288,7 +309,9 @@ class Gemini:
         chunks: list[Body] = [
             {"candidates": [{"content": {"role": "model", "parts": [part]}}]} for part in parts
         ]
-        chunks[-1]["candidates"][0]["finishReason"] = "STOP"
+        chunks[-1]["candidates"][0]["finishReason"] = self.endings.get(ending, "STOP")
+        if ending == "filtered":  # the prompt is blocked, and nothing is answered
+            chunks = [{"promptFeedback": {"blockReason": self.endings[ending]}}]
         return _sse(
             [{**chunk, "responseId": "answer_1", "usageMetadata": usage} for chunk in chunks],
             named=False,
@@ -322,6 +345,7 @@ class Session:
         self.sent: list[Body] = []
         self.calls: list[Call] = []
         self.failures: list[httpx.Response] = []
+        self.ending = "whole"
         http = httpx.AsyncClient(transport=httpx.MockTransport(self._handle))
         self.llm = server.client(http, level)
 
@@ -332,7 +356,7 @@ class Session:
             return self.failures.pop(0)
         if problem := self.server.refusal(request, body):
             return httpx.Response(400, json={"error": {"message": problem, "code": 400}})
-        return self.server.answer(body, self.calls)
+        return self.server.answer(body, self.calls, self.ending)
 
     async def ask(self, messages: list[Message], **options: Any) -> Message:
         """The answer as the next turn reads it: stored, and read back."""
@@ -468,7 +492,7 @@ async def test_usage_counts_cached_input_and_all_output(server: Server) -> None:
             reports.append((response_id, model, usage))
 
     answer = await session.llm.complete(
-        "", [Message(role="user", content="go")], [], listener=Listener()
+        "S", [Message(role="user", content="go")], [], listener=Listener()
     )
     assert (answer.input_tokens, answer.cache_read_tokens, answer.output_tokens) == (1000, 600, 50)
     [(response_id, model, usage)] = reports
@@ -486,6 +510,17 @@ async def test_a_busy_server_is_asked_again(server: Server, status: int) -> None
     ]
     assert (await session.ask([Message(role="user", content="go")])).content == "hello"
     assert len(session.sent) == 2
+
+
+@pytest.mark.parametrize("ending", ["refused", "length", "filtered"])
+async def test_an_unfinished_answer_raises_its_reason_and_is_not_asked_again(
+    server: Server, ending: str
+) -> None:
+    session = Session(server)
+    session.ending = ending
+    with pytest.raises(StreamInterrupted, match=server.endings[ending]) as raised:
+        await session.ask([Message(role="user", content="go")])
+    assert not raised.value.retryable and len(session.sent) == 1
 
 
 async def test_a_thread_begun_on_another_model_goes_on(server: Server) -> None:
