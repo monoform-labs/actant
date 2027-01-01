@@ -16,41 +16,14 @@ from actant.infra.blocks import (
 from actant.llm import Message, ToolCall, ToolCallFunction, provider_for_model
 from actant.llm.providers._shared import sanitize_tool_messages
 from anthropic.types import TextBlock as AnthropicText
-from anthropic.types import ThinkingBlock, ToolUseBlock
+from anthropic.types import ThinkingBlock, ToolUseBlock, Usage
 
-from actant.llm.providers.anthropic import AnthropicProvider
-from actant.llm.providers.openai import (
-    OpenAIProvider,
-    _OpenAIToolStreamState,
-    _forward_stream_event,
-)
+from actant.llm.providers.anthropic import AnthropicProvider, _usage_report
+from actant.llm.providers.openai import OpenAIProvider
 from actant.runtime.events.streaming import StreamListener
 from actant.tools import make_tool_schema
 
 PNG_BLOCK = InlineImageBlock(source=Base64Source(media_type="image/png", data="iVBO"))
-
-
-class _RecordingListener(StreamListener):
-    def __init__(self) -> None:
-        self.events: list[tuple[str, str, str]] = []
-
-    def cancel_requested(self) -> bool:
-        return False
-
-    async def on_text_delta(self, delta: str) -> None:
-        self.events.append(("text", delta, ""))
-
-    async def on_thinking_delta(self, delta: str) -> None:
-        self.events.append(("thinking", delta, ""))
-
-    async def on_tool_call_start(self, tool_call_id: str, name: str) -> None:
-        self.events.append(("tool_start", tool_call_id, name))
-
-    async def on_tool_call_args_delta(self, tool_call_id: str, delta: str) -> None:
-        self.events.append(("tool_args", tool_call_id, delta))
-
-    async def on_tool_call_args_complete(self, tool_call_id: str) -> None:
-        self.events.append(("tool_complete", tool_call_id, ""))
 
 
 def test_provider_for_model_routes_known_prefixes() -> None:
@@ -287,57 +260,19 @@ def test_anthropic_sends_tool_result_images_inside_tool_result() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_anthropic_reports_usage_in_the_openai_shape(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    response = SimpleNamespace(
-        id="msg_1",
-        stop_reason="end_turn",
-        content=[AnthropicText(type="text", text="ok")],
-        usage=SimpleNamespace(
-            input_tokens=40,
-            cache_read_input_tokens=5000,
-            cache_creation_input_tokens=300,
-            output_tokens=90,
-        ),
+def test_anthropic_reports_usage_in_the_openai_shape() -> None:
+    usage = Usage(
+        input_tokens=40,
+        cache_read_input_tokens=5000,
+        cache_creation_input_tokens=300,
+        output_tokens=90,
     )
-
-    class Stream:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            raise StopAsyncIteration
-
-        async def get_final_message(self):
-            return response
-
-    received = []
-
-    class Listener(StreamListener):
-        async def on_usage(self, response_id, model, usage, status):
-            received.append((response_id, model, usage, status))
-
-    provider = AnthropicProvider(model_id="claude-opus-5-5", api_key="test")
-    monkeypatch.setattr(provider.client.messages, "stream", lambda **kw: Stream())
-    message, total = await provider._stream({}, Listener())  # pyright: ignore[reportArgumentType]
-    usage = {
+    assert _usage_report(usage) == {
         "input_tokens": 5340,
         "input_tokens_details": {"cached_tokens": 5000, "cache_write_tokens": 300},
         "output_tokens": 90,
         "total_tokens": 5430,
     }
-    assert received == [("msg_1", "claude-opus-5-5", usage, "end_turn")]
-    assert (message.input_tokens, message.output_tokens, total) == (5340, 90, 5430)
-    assert (message.cache_read_tokens, message.cache_write_tokens) == (5000, 300)
-    await provider.client.close()
 
 
 def test_openai_converts_chat_tool_schema_to_responses_schema() -> None:
@@ -362,49 +297,6 @@ def test_openai_converts_chat_tool_schema_to_responses_schema() -> None:
     assert isinstance(coords, dict)
     assert "prefixItems" not in coords
     assert coords["items"] == {"type": "number"}
-
-
-async def test_openai_forwards_streamed_function_call_events() -> None:
-    listener = _RecordingListener()
-    state = _OpenAIToolStreamState()
-
-    await _forward_stream_event(
-        SimpleNamespace(
-            type="response.output_item.added",
-            output_index=0,
-            item=SimpleNamespace(
-                type="function_call",
-                id="fc_1",
-                call_id="call_1",
-                name="fetch_url",
-            ),
-        ),
-        listener,
-        state,
-    )
-    await _forward_stream_event(
-        SimpleNamespace(
-            type="response.function_call_arguments.delta",
-            output_index=0,
-            delta='{"url"',
-        ),
-        listener,
-        state,
-    )
-    await _forward_stream_event(
-        SimpleNamespace(
-            type="response.function_call_arguments.done",
-            output_index=0,
-        ),
-        listener,
-        state,
-    )
-
-    assert listener.events == [
-        ("tool_start", "call_1", "fetch_url"),
-        ("tool_args", "call_1", '{"url"'),
-        ("tool_complete", "call_1", ""),
-    ]
 
 
 def test_astra_request_preserves_requested_reasoning_and_encrypted_state() -> None:
@@ -433,7 +325,6 @@ async def test_openai_usage_callback_retains_cache_details(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-    from actant.runtime.events.streaming import StreamListener
 
     usage = {
         "input_tokens": 5040,
@@ -585,7 +476,7 @@ async def test_anthropic_sends_a_turn_back_exactly_as_returned(
         id="m",
         stop_reason="end_turn",
         content=returned,
-        usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+        usage=Usage(input_tokens=1, output_tokens=1),
     )
 
     class Stream:

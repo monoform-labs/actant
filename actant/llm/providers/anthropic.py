@@ -10,6 +10,8 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING, cast
 
 import anthropic
+from anthropic.lib.streaming import ParsedMessageStreamEvent
+from anthropic.types import ToolUseBlock, Usage
 from anthropic.types.cache_control_ephemeral_param import CacheControlEphemeralParam
 from anthropic.types.message_create_params import MessageCreateParamsBase
 from anthropic.types.message_param import MessageParam
@@ -259,41 +261,11 @@ class AnthropicProvider:
         # Stream events tie tool-use deltas to their block only by index.
         async with self.client.messages.stream(**params, extra_headers=_BINDING_BETA) as stream:
             if listener is not None:
-                tool_index_to_id: dict[int, str] = {}
+                calls: dict[int, str] = {}
                 async for event in stream:
                     if listener.cancel_requested():
                         raise StreamCancelled
-                    event_type = getattr(event, "type", None)
-                    if event_type == "content_block_start":
-                        block = getattr(event, "content_block", None)
-                        if getattr(block, "type", None) == "tool_use":
-                            tool_call_id = getattr(block, "id", "") or ""
-                            tool_name = getattr(block, "name", "") or ""
-                            if tool_call_id:
-                                tool_index_to_id[getattr(event, "index", -1)] = tool_call_id
-                                await listener.on_tool_call_start(tool_call_id, tool_name)
-                        continue
-                    if event_type == "content_block_stop":
-                        idx = getattr(event, "index", -1)
-                        tool_call_id = tool_index_to_id.pop(idx, None)
-                        if tool_call_id is not None:
-                            await listener.on_tool_call_args_complete(tool_call_id)
-                        continue
-                    if event_type != "content_block_delta":
-                        continue
-                    delta = getattr(event, "delta", None)
-                    delta_type = getattr(delta, "type", None)
-                    if delta_type == "text_delta":
-                        await listener.on_text_delta(getattr(delta, "text", "") or "")
-                    elif delta_type == "thinking_delta":
-                        await listener.on_thinking_delta(getattr(delta, "thinking", "") or "")
-                    elif delta_type == "input_json_delta":
-                        idx = getattr(event, "index", -1)
-                        tool_call_id = tool_index_to_id.get(idx)
-                        if tool_call_id is not None:
-                            partial = getattr(delta, "partial_json", "") or ""
-                            if partial:
-                                await listener.on_tool_call_args_delta(tool_call_id, partial)
+                    await _forward(event, listener, calls)
             response = await stream.get_final_message()
 
         text = ""
@@ -301,29 +273,22 @@ class AnthropicProvider:
         thinking_signature: str | None = None
         tool_calls: list[ToolCall] = []
 
-        for block in getattr(response, "content", []) or []:
-            block_type = getattr(block, "type", None)
-            if block_type == "text":
-                text += getattr(block, "text", "") or ""
-            elif block_type == "thinking":
-                thought += getattr(block, "thinking", "") or ""
-                if thinking_signature is None:
-                    thinking_signature = getattr(block, "signature", None)
-            elif block_type == "tool_use":
+        for block in response.content:
+            if block.type == "text":
+                text += block.text
+            elif block.type == "thinking":
+                thought += block.thinking
+                thinking_signature = thinking_signature or block.signature
+            elif block.type == "tool_use":
                 tool_calls.append(_tool_call_from_block(block))
 
-        usage = getattr(response, "usage", None)
+        usage = response.usage
         report = _usage_report(usage)
-        if listener is not None and usage is not None:
+        if listener is not None:
             await listener.on_usage(
-                getattr(response, "id", "") or "",
-                self.model_id,
-                report,
-                getattr(response, "stop_reason", None) or "unknown",
+                response.id, self.model_id, report, response.stop_reason or "unknown"
             )
-        input_tokens = cast("int | None", report.get("input_tokens"))
-        output_tokens = cast("int | None", report.get("output_tokens"))
-        actual_tokens = cast(int, report.get("total_tokens", 0))
+        input_tokens = cast(int, report["input_tokens"])
 
         return (
             Message(
@@ -335,11 +300,11 @@ class AnthropicProvider:
                 reasoning_items=[b.model_dump(exclude_none=True) for b in response.content]
                 or None,
                 input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                cache_read_tokens=_usage_int(usage, "cache_read_input_tokens"),
-                cache_write_tokens=_usage_int(usage, "cache_creation_input_tokens"),
+                output_tokens=usage.output_tokens,
+                cache_read_tokens=usage.cache_read_input_tokens,
+                cache_write_tokens=usage.cache_creation_input_tokens,
             ),
-            actual_tokens,
+            input_tokens + usage.output_tokens,
         )
 
     def _estimate_tokens(
@@ -379,45 +344,44 @@ def _returned(message: Message) -> bool:
     return bool(items) and all(isinstance(b, dict) and b.get("type") in _RETURNED for b in items)
 
 
-def _tool_call_from_block(block: object) -> ToolCall:
-    arguments = encode_arguments(getattr(block, "input", None))
+async def _forward(
+    event: ParsedMessageStreamEvent[None], listener: "StreamListener", calls: dict[int, str]
+) -> None:
+    """One stream event to ``listener``. ``calls``: the id of the call each open block holds;
+    the events after a block's first name it only by index."""
+    if event.type == "content_block_start" and event.content_block.type == "tool_use":
+        calls[event.index] = event.content_block.id
+        await listener.on_tool_call_start(event.content_block.id, event.content_block.name)
+    elif event.type == "content_block_stop" and event.index in calls:
+        await listener.on_tool_call_args_complete(calls.pop(event.index))
+    elif event.type == "content_block_delta":
+        delta = event.delta
+        if delta.type == "text_delta":
+            await listener.on_text_delta(delta.text)
+        elif delta.type == "thinking_delta":
+            await listener.on_thinking_delta(delta.thinking)
+        elif delta.type == "input_json_delta" and delta.partial_json and event.index in calls:
+            await listener.on_tool_call_args_delta(calls[event.index], delta.partial_json)
+
+
+def _tool_call_from_block(block: ToolUseBlock) -> ToolCall:
     return ToolCall(
-        id=getattr(block, "id", "") or "",
-        function=ToolCallFunction(
-            name=getattr(block, "name", "") or "",
-            arguments=arguments,
-        ),
+        id=block.id,
+        function=ToolCallFunction(name=block.name, arguments=encode_arguments(block.input)),
     )
 
 
-def _usage_int(usage: object, field: str) -> int | None:
-    """One usage count, or None when not reported."""
-    value = getattr(usage, field, None)
-    if value is None:
-        return None
-    try:
-        return int(value)
-    except (TypeError, ValueError):
-        return None
-
-
-def _usage_report(usage: object) -> JSONObject:
+def _usage_report(usage: Usage) -> JSONObject:
     """Usage in the OpenAI Responses shape (input includes cache)."""
-    uncached = _usage_int(usage, "input_tokens")
-    read = _usage_int(usage, "cache_read_input_tokens")
-    written = _usage_int(usage, "cache_creation_input_tokens")
-    output = _usage_int(usage, "output_tokens")
-    report: JSONObject = {}
-    if uncached is not None or read is not None or written is not None:
-        report["input_tokens"] = (uncached or 0) + (read or 0) + (written or 0)
-        report["input_tokens_details"] = {
-            "cached_tokens": read or 0,
-            "cache_write_tokens": written or 0,
-        }
-    if output is not None:
-        report["output_tokens"] = output
-    report["total_tokens"] = cast(int, report.get("input_tokens", 0)) + (output or 0)
-    return report
+    read = usage.cache_read_input_tokens or 0
+    written = usage.cache_creation_input_tokens or 0
+    total = usage.input_tokens + read + written
+    return {
+        "input_tokens": total,
+        "input_tokens_details": {"cached_tokens": read, "cache_write_tokens": written},
+        "output_tokens": usage.output_tokens,
+        "total_tokens": total + usage.output_tokens,
+    }
 
 
 def _claude_version(model_id: str) -> tuple[int, int] | None:
