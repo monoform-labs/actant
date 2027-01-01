@@ -111,6 +111,13 @@ async def test_an_agent_with_its_own_user_works_in_its_own_folder(
     assert sorted(path.name for path in (box.root / "agents/kid").iterdir()) == ["a", "c.bin"]
 
 
+async def test_an_agents_file_named_as_a_module_is_not_run(box: LocalSandbox) -> None:
+    for name in ("base64", "json", "types"):
+        (box.root / f"{name}.py").write_text("raise SystemExit('shadowed')")
+    assert (await call(edit_files, box, changes=[WRITE])).output == "M a/b.txt"
+    assert (await call(read_file, box, path="a/b.txt")).output == WRITE["file_text"]
+
+
 async def test_a_large_file_is_read_in_bounded_parts(box: LocalSandbox) -> None:
     (box.root / "log").write_text("0123456789\n" * 100_000)
     (box.root / "one-line").write_text("x" * 1_000_000)

@@ -125,7 +125,8 @@ async def _staged(sandbox: Sandbox, ctx: CallContext, data: bytes) -> str:
 
 async def _inside(sandbox: Sandbox, ctx: CallContext, args: Sequence[str]) -> CallResponse:
     done = await sandbox.exec(
-        ["python", "-m", _INSIDE, *args],
+        # -P: a file of the agent's named as a module must not be imported in that one's place
+        ["python", "-P", "-m", _INSIDE, *args],
         cwd=_folder(ctx),
         timeout=_TIMEOUT_S,
         access=ctx.sandbox_access,

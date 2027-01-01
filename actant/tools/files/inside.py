@@ -1,8 +1,8 @@
 """The file tools' half inside the sandbox, run in the caller's folder as its own user::
 
-    python -m actant.tools.files.inside read <path> <first line> <lines>
-    python -m actant.tools.files.inside edit <file of changes>
-    python -m actant.tools.files.inside place <staged file> <path>
+    python -P -m actant.tools.files.inside read <path> <first line> <lines>
+    python -P -m actant.tools.files.inside edit <file of changes>
+    python -P -m actant.tools.files.inside place <staged file> <path>
 
 Prints one :class:`CallResponse`, so only bounded output reaches the worker.
 """

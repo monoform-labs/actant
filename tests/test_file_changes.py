@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import resource
 from pathlib import Path
 
 import pytest
@@ -126,6 +127,20 @@ def test_a_file_that_cannot_be_written_puts_back_those_before_it(main: Path) -> 
     with pytest.raises(OSError):
         apply(changes, within(main.parent))
     assert main.read_text() == "a = 1\nb = 2\na = 1\n"
+
+
+def test_a_write_that_fails_halfway_leaves_no_file_cut_short(main: Path) -> None:
+    notes = main.parent / "notes"
+    notes.write_text("old\n")
+    files, hard = resource.getrlimit(resource.RLIMIT_FSIZE)
+    long = Write(kind="write", path="notes", file_text="x" * 5000)
+    resource.setrlimit(resource.RLIMIT_FSIZE, (1000, hard))  # as a full disk: part is written
+    try:
+        with pytest.raises(OSError):
+            apply([_replace("b = 2", "b = 3"), long], within(main.parent))
+    finally:
+        resource.setrlimit(resource.RLIMIT_FSIZE, (files, hard))
+    assert main.read_text() == "a = 1\nb = 2\na = 1\n" and notes.read_text() == "old\n"
 
 
 def test_an_app_says_who_may_write_a_path_and_what_follows_an_edit(main: Path) -> None:

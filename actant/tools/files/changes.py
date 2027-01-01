@@ -208,18 +208,27 @@ def _read(path: Path, name: str) -> str | None:
 
 
 def _put(texts: Mapping[Path, str | None], old: Mapping[Path, str | None]) -> None:
-    """Each file as its text. When one cannot be written, those before it are as of ``old``."""
-    data = {path: None if text is None else text.encode() for path, text in texts.items()}
-    done: list[Path] = []
+    """Each file as its text, or, when one cannot be written, every file as ``old`` has it."""
+    contents, kept = _encoded(texts), _encoded(old)
+    begun: list[Path] = []
     try:
-        for path, content in data.items():
+        for path, content in contents.items():
+            begun.append(path)
             _put_one(path, content)
-            done.append(path)
     except OSError:
-        for path in done:
-            text = old[path]
-            _put_one(path, None if text is None else text.encode())
+        for path in begun:
+            # the last may be cut short, or never opened: then writing it would fail again
+            if _held(path) != kept[path]:
+                _put_one(path, kept[path])
         raise
+
+
+def _encoded(texts: Mapping[Path, str | None]) -> dict[Path, bytes | None]:
+    return {path: None if text is None else text.encode() for path, text in texts.items()}
+
+
+def _held(path: Path) -> bytes | None:
+    return path.read_bytes() if path.is_file() else None
 
 
 def _put_one(path: Path, content: bytes | None) -> None:
