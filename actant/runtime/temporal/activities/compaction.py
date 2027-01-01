@@ -189,8 +189,7 @@ class CompactionActivities:
                 f"no summarizer named {config.summarizer!r} is registered",
                 non_retryable=True,
             )
-        window = _limit(llm, "context_window_tokens")
-        max_images = _limit(llm, "max_images_per_request")
+        window, max_images = llm.context_window_tokens, llm.max_images_per_request
         output = config.summary_tokens or SUMMARY_MAX_OUTPUT_TOKENS
         if (window is not None and tokens + output > window) or (
             max_images is not None and images > max_images
@@ -215,7 +214,7 @@ class CompactionActivities:
     ) -> str | None:
         """The summary, or ``None`` when it used its whole ``cap`` (cut short)."""
 
-        window = _limit(llm, "context_window_tokens")
+        window = llm.context_window_tokens
         max_output = min(cap or SUMMARY_MAX_OUTPUT_TOKENS, SUMMARY_MAX_OUTPUT_TOKENS)
         if window is not None:
             max_output = min(max_output, window - tokens)
@@ -317,38 +316,36 @@ def _cut(view: ModelView, trigger: CompactionTrigger) -> int:
     return view.ids.index(trigger.carried[0]) if trigger.carried else len(view.messages)
 
 
-def _limit(llm: LLMClient, name: str) -> int | None:
-    """A limit the model client declares, when it does (``LLMClient`` does not require it)."""
-    value = getattr(llm, name, None)
-    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+def _max_images(agent: AgentDefinition, config: CompactionConfig) -> int | None:
+    """The images a request may carry: the setting's own limit, never above the model's."""
+    limits = (config.max_images, agent.llm.max_images_per_request)
+    return min((limit for limit in limits if limit is not None), default=None)
 
 
 def image_cap(agent: AgentDefinition, config: CompactionConfig | None) -> int | None:
-    """The image limit a request is held under by dropping its oldest images, when the
-    setting says so and the model declares one."""
+    """The limit a request is held under by dropping its oldest images, when it is."""
     if config is None or config.image_limit != "drop_oldest":
         return None
-    return _limit(agent.llm, "max_images_per_request")
+    return _max_images(agent, config)
 
 
 def compaction_trigger(
     agent: AgentDefinition,
-    fraction: float,
+    config: CompactionConfig,
     model_view: ModelView,
     request: list[Message],
     prepared: list[Message],
     *,
     ahead: bool = False,
-    dropping: bool = False,
 ) -> CompactionTrigger | None:
     """Whether the request about to be sent crosses a limit, and what to carry if so.
 
-    ``ahead`` measures against ``fraction`` of the image limit too, for a background
-    summary, and names its boundary (``through``)."""
-    window = _limit(agent.llm, "context_window_tokens")
-    max_images = _limit(agent.llm, "max_images_per_request")
-    if dropping:
-        max_images = None  # held under by dropping the oldest, never summarized for
+    ``ahead`` measures against ``config.background`` of the image limit too, for a
+    background summary, and names its boundary (``through``)."""
+    fraction = config.background if ahead and config.background else config.threshold
+    window = agent.llm.context_window_tokens
+    # held under by dropping the oldest, never summarized for
+    max_images = None if config.image_limit == "drop_oldest" else _max_images(agent, config)
     if window is None and max_images is None:
         return None
     measure = measure_request(agent.persona, request, usage_from=model_view.usage_from)

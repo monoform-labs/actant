@@ -131,8 +131,8 @@ The equivalent runtime-level methods remain available when an application
 already carries `agent_id` and `thread_id` separately. A thread handle also
 exposes `state()`, `messages()`, `waiting_tools()`, and typed live `events()`.
 
-Use `OpenAIProvider`, `AnthropicProvider`, `GeminiProvider`, or `QwenProvider`
-in place of `FakeLLM`. Actant never chooses a model ID for you.
+Use `OpenAIProvider`, `AnthropicProvider` or `GeminiProvider` in place of
+`FakeLLM`. Actant never chooses a model ID for you.
 
 ## Tools and approvals
 

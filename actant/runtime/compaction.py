@@ -289,8 +289,7 @@ def drop_oldest_images(messages: Sequence[Message], limit: int) -> list[Message]
 def _dropped_label(block: PromptBlock) -> str:
     if not isinstance(block, AssetBlock):
         return "[image dropped from view]"
-    key = image_id(block)
-    return f'[image id={key}] dropped from view; recall_image("{key}") shows it again'
+    return f"[image id={image_id(block)}] dropped from view"
 
 
 def _is_image(block: PromptBlock) -> bool:

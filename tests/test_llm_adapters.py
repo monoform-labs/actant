@@ -12,47 +12,18 @@ from actant.infra.blocks import (
     Base64Source,
     InlineImageBlock,
     TextBlock,
-    UrlImageBlock,
 )
 from actant.llm import Message, ToolCall, ToolCallFunction, provider_for_model
 from actant.llm.providers._shared import sanitize_tool_messages
 from anthropic.types import TextBlock as AnthropicText
-from anthropic.types import ThinkingBlock, ToolUseBlock
+from anthropic.types import ThinkingBlock, ToolUseBlock, Usage
 
-from actant.llm.providers.anthropic import AnthropicProvider
-from actant.llm.providers.gemini import GeminiProvider
-from actant.llm.providers.openai import (
-    OpenAIProvider,
-    _OpenAIToolStreamState,
-    _forward_stream_event,
-)
+from actant.llm.providers.anthropic import AnthropicProvider, _usage_report
+from actant.llm.providers.openai import OpenAIProvider
 from actant.runtime.events.streaming import StreamListener
 from actant.tools import make_tool_schema
 
 PNG_BLOCK = InlineImageBlock(source=Base64Source(media_type="image/png", data="iVBO"))
-
-
-class _RecordingListener(StreamListener):
-    def __init__(self) -> None:
-        self.events: list[tuple[str, str, str]] = []
-
-    def cancel_requested(self) -> bool:
-        return False
-
-    async def on_text_delta(self, delta: str) -> None:
-        self.events.append(("text", delta, ""))
-
-    async def on_thinking_delta(self, delta: str) -> None:
-        self.events.append(("thinking", delta, ""))
-
-    async def on_tool_call_start(self, tool_call_id: str, name: str) -> None:
-        self.events.append(("tool_start", tool_call_id, name))
-
-    async def on_tool_call_args_delta(self, tool_call_id: str, delta: str) -> None:
-        self.events.append(("tool_args", tool_call_id, delta))
-
-    async def on_tool_call_args_complete(self, tool_call_id: str) -> None:
-        self.events.append(("tool_complete", tool_call_id, ""))
 
 
 def test_provider_for_model_routes_known_prefixes() -> None:
@@ -60,7 +31,6 @@ def test_provider_for_model_routes_known_prefixes() -> None:
     assert provider_for_model("o4-mini") == "openai"
     assert provider_for_model("claude-example") == "anthropic"
     assert provider_for_model("gemini/example-model") == "gemini"
-    assert provider_for_model("qwen-example") == "qwen"
 
 
 def test_provider_for_model_rejects_unknown_prefix() -> None:
@@ -89,8 +59,6 @@ def test_tool_call_from_raw_normalizes_null_fields() -> None:
                 "name": None,
                 "arguments": None,
             },
-            "thought_signature": None,
-            "extra_content": None,
         }
     )
 
@@ -98,7 +66,6 @@ def test_tool_call_from_raw_normalizes_null_fields() -> None:
     assert tool_call.type == "function"
     assert tool_call.function.name == ""
     assert tool_call.function.arguments == ""
-    assert tool_call.extra_content == {}
 
 
 def test_sanitize_tool_messages_assigns_missing_tool_call_id() -> None:
@@ -242,7 +209,10 @@ def test_anthropic_thinking_follows_model_version(
     if not reasoning:
         assert thinking is None
     elif adaptive:
-        assert thinking == {"type": "adaptive"}
+        assert thinking == {
+            "type": "adaptive",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        }
         assert params.get("output_config") == {"effort": "high"}
     else:
         assert thinking == {"type": "enabled", "budget_tokens": 32000}
@@ -290,57 +260,19 @@ def test_anthropic_sends_tool_result_images_inside_tool_result() -> None:
     }
 
 
-@pytest.mark.asyncio
-async def test_anthropic_reports_usage_in_the_openai_shape(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    response = SimpleNamespace(
-        id="msg_1",
-        stop_reason="end_turn",
-        content=[AnthropicText(type="text", text="ok")],
-        usage=SimpleNamespace(
-            input_tokens=40,
-            cache_read_input_tokens=5000,
-            cache_creation_input_tokens=300,
-            output_tokens=90,
-        ),
+def test_anthropic_reports_usage_in_the_openai_shape() -> None:
+    usage = Usage(
+        input_tokens=40,
+        cache_read_input_tokens=5000,
+        cache_creation_input_tokens=300,
+        output_tokens=90,
     )
-
-    class Stream:
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        def __aiter__(self):
-            return self
-
-        async def __anext__(self):
-            raise StopAsyncIteration
-
-        async def get_final_message(self):
-            return response
-
-    received = []
-
-    class Listener(StreamListener):
-        async def on_usage(self, response_id, model, usage, status):
-            received.append((response_id, model, usage, status))
-
-    provider = AnthropicProvider(model_id="claude-opus-5-5", api_key="test")
-    monkeypatch.setattr(provider.client.messages, "stream", lambda **kw: Stream())
-    message, total = await provider._stream({}, Listener())  # pyright: ignore[reportArgumentType]
-    usage = {
+    assert _usage_report(usage) == {
         "input_tokens": 5340,
         "input_tokens_details": {"cached_tokens": 5000, "cache_write_tokens": 300},
         "output_tokens": 90,
         "total_tokens": 5430,
     }
-    assert received == [("msg_1", "claude-opus-5-5", usage, "end_turn")]
-    assert (message.input_tokens, message.output_tokens, total) == (5340, 90, 5430)
-    assert (message.cache_read_tokens, message.cache_write_tokens) == (5000, 300)
-    await provider.client.close()
 
 
 def test_openai_converts_chat_tool_schema_to_responses_schema() -> None:
@@ -365,89 +297,6 @@ def test_openai_converts_chat_tool_schema_to_responses_schema() -> None:
     assert isinstance(coords, dict)
     assert "prefixItems" not in coords
     assert coords["items"] == {"type": "number"}
-
-
-async def test_openai_forwards_streamed_function_call_events() -> None:
-    listener = _RecordingListener()
-    state = _OpenAIToolStreamState()
-
-    await _forward_stream_event(
-        SimpleNamespace(
-            type="response.output_item.added",
-            output_index=0,
-            item=SimpleNamespace(
-                type="function_call",
-                id="fc_1",
-                call_id="call_1",
-                name="fetch_url",
-            ),
-        ),
-        listener,
-        state,
-    )
-    await _forward_stream_event(
-        SimpleNamespace(
-            type="response.function_call_arguments.delta",
-            output_index=0,
-            delta='{"url"',
-        ),
-        listener,
-        state,
-    )
-    await _forward_stream_event(
-        SimpleNamespace(
-            type="response.function_call_arguments.done",
-            output_index=0,
-        ),
-        listener,
-        state,
-    )
-
-    assert listener.events == [
-        ("tool_start", "call_1", "fetch_url"),
-        ("tool_args", "call_1", '{"url"'),
-        ("tool_complete", "call_1", ""),
-    ]
-
-
-def test_gemini_argument_conversion_handles_json_string() -> None:
-    assert GeminiProvider.convert_arguments('{"x": 1}') == {"x": 1}
-    assert GeminiProvider.convert_arguments("[1, 2]") == {}
-
-
-def test_gemini_replays_tool_call_thought_signature() -> None:
-    provider = GeminiProvider(
-        model_id="gemini-example",
-        api_key="test",
-        check_thinking_support=False,
-    )
-    message = Message(
-        role="assistant",
-        tool_calls=[
-            ToolCall(
-                id="tc_1",
-                function=ToolCallFunction(name="plot_points", arguments='{"points": []}'),
-                thought_signature=GeminiProvider.encode_signature(b"sig"),
-            )
-        ],
-    )
-
-    content = provider.convert_message(message)
-
-    assert content.role == "model"
-    assert content.parts
-    assert content.parts[0].thought_signature == b"sig"
-
-
-def test_gemini_sends_url_image_sources_as_file_data() -> None:
-    provider = GeminiProvider(
-        model_id="gemini-example", api_key="test", check_thinking_support=False
-    )
-    url = "https://b.example/k/a.jpg?X-Amz-Signature=s"
-    [part] = provider.content_blocks_to_parts([UrlImageBlock(url=url, media_type="image/jpeg")])
-    assert part.file_data is not None
-    assert part.file_data.file_uri == "https://b.example/k/a.jpg?X-Amz-Signature=s"
-    assert part.file_data.mime_type == "image/jpeg"
 
 
 def test_astra_request_preserves_requested_reasoning_and_encrypted_state() -> None:
@@ -476,7 +325,6 @@ async def test_openai_usage_callback_retains_cache_details(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from types import SimpleNamespace
-    from actant.runtime.events.streaming import StreamListener
 
     usage = {
         "input_tokens": 5040,
@@ -628,7 +476,7 @@ async def test_anthropic_sends_a_turn_back_exactly_as_returned(
         id="m",
         stop_reason="end_turn",
         content=returned,
-        usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+        usage=Usage(input_tokens=1, output_tokens=1),
     )
 
     class Stream:
@@ -660,31 +508,3 @@ def test_openai_replays_only_its_own_reasoning_items() -> None:
     )
     items = OpenAIProvider.convert_messages([message])
     assert [i["type"] for i in items] == ["reasoning"]
-
-
-@pytest.mark.asyncio
-async def test_anthropic_allowed_tools_must_name_exactly_the_tools_sent(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    provider = AnthropicProvider(model_id="claude-fable-5-2", api_key="test")
-    sent: list[dict] = []
-
-    async def fake(params, listener):
-        sent.append(params)
-        return Message(role="assistant", content="ok"), 0
-
-    monkeypatch.setattr(provider, "_stream", fake)
-    tools = [make_tool_schema(name, "d", {}) for name in ("answer", "look")]
-    await provider.complete(
-        "S", [Message(role="user", content="hi")], tools, allowed_tools=("look", "answer")
-    )
-    assert "tool_choice" not in sent[0]
-    for limited in (("answer",), ("answer", "look", "other")):
-        with pytest.raises(NotImplementedError):
-            await provider.complete(
-                "S", [Message(role="user", content="hi")], tools, allowed_tools=limited
-            )
-    with pytest.raises(NotImplementedError):  # no tools sent: nothing to allow
-        await provider.complete(
-            "S", [Message(role="user", content="hi")], [], allowed_tools=("x",)
-        )

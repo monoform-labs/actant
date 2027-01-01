@@ -9,7 +9,6 @@ if TYPE_CHECKING:
     from actant.llm.providers.fake import FakeLLM, FakeResponse
     from actant.llm.providers.gemini import GeminiProvider
     from actant.llm.providers.openai import OpenAIProvider
-    from actant.llm.providers.qwen import QwenProvider
 
 __all__ = [
     "AnthropicProvider",
@@ -17,7 +16,6 @@ __all__ = [
     "FakeResponse",
     "GeminiProvider",
     "OpenAIProvider",
-    "QwenProvider",
 ]
 
 
@@ -38,8 +36,4 @@ def __getattr__(name: str) -> Any:
         from actant.llm.providers.openai import OpenAIProvider
 
         return OpenAIProvider
-    if name == "QwenProvider":
-        from actant.llm.providers.qwen import QwenProvider
-
-        return QwenProvider
     raise AttributeError(f"module 'actant.llm.providers' has no attribute {name!r}")

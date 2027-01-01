@@ -36,8 +36,6 @@ class MessagePart:
     args: JSONObject | None = None
     result: dict[str, object] | None = None
     wait_status: WaitStatus | None = None
-    # Provider-specific continuation signature. Used by thinking parts
-    # for Anthropic/OpenAI reasoning and by Gemini tool_call parts for
-    # required function-call thought signatures.
+    # A thinking part's own signature (Anthropic).
     signature: str | None = None
     reasoning_items: list[object] | None = None

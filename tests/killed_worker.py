@@ -32,7 +32,8 @@ class Model:
 
     model_id = "scripted"
     edit_format: EditFormat = "edit_files"
-    supports_allowed_tools = False
+    context_window_tokens: int | None = None
+    max_images_per_request: int | None = None
 
     async def complete(
         self,

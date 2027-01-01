@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from actant.infra.blocks import BLOCKS, AssetBlock, PromptBlock, TextBlock, UrlImageBlock
-from actant.llm.messages import Message, ToolCall, ToolCallFunction
+from actant.llm.messages import Message
 from actant.runtime.session import message_to_parts, parts_to_messages
 from actant.runtime.types.session import MessagePart, PartKind
 
@@ -111,30 +111,11 @@ def test_tool_result_without_content_blocks_keeps_json_string() -> None:
     assert tool_message.content == json.dumps(result)
 
 
-def test_tool_call_thought_signature_round_trips() -> None:
-    """Gemini requires the function-call thought_signature on replay;
-    losing it makes the next post-tool turn fail before the model can
-    continue."""
-    message = Message(
-        role="assistant",
-        tool_calls=[
-            ToolCall(
-                id="tc_signed",
-                function=ToolCallFunction(name="plot_points", arguments='{"points": []}'),
-                thought_signature="signature_b64",
-            )
-        ],
-    )
-
-    parts = message_to_parts(message)
-    tool_part = next(p for p in parts if p.kind is PartKind.TOOL_CALL)
-    assert tool_part.signature == "signature_b64"
-
-    [reconstructed] = parts_to_messages(parts)
-    assert reconstructed.tool_calls is not None
-    tool_call = reconstructed.tool_calls[0]
-    assert tool_call.thought_signature == "signature_b64"
-    assert tool_call.extra_content == {"google": {"thought_signature": "signature_b64"}}
+def test_a_turn_with_no_thinking_text_keeps_its_items() -> None:
+    """Thinking a provider returns sealed, with no text, goes back on the next call."""
+    message = Message(role="assistant", content="ok", reasoning_items=[{"type": "thinking"}])
+    [again] = parts_to_messages(message_to_parts(message))
+    assert again.reasoning_items == message.reasoning_items
 
 
 def test_assistant_text_unchanged() -> None:

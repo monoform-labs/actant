@@ -29,7 +29,6 @@ class FakeResponse:
 
 class FakeLLM:
     edit_format: EditFormat = "edit_files"
-    supports_allowed_tools = True
 
     def __init__(
         self,
@@ -63,11 +62,6 @@ class FakeLLM:
         if not self._responses:
             raise RuntimeError("FakeLLM has no queued responses")
         response = self._responses.pop(0)
-        if allowed_tools and (
-            not response.tool_calls
-            or any(call.function.name not in allowed_tools for call in response.tool_calls)
-        ):
-            raise ValueError("FakeResponse must call only allowed_tools on a constrained turn")
 
         if listener is not None:
             for chunk in response.thinking_chunks or []:

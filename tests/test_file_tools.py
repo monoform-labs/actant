@@ -62,7 +62,7 @@ async def test_each_models_edit_tool_is_the_one_its_client_names() -> None:
     clients = [
         OpenAIProvider("gpt-6", api_key="k"),
         AnthropicProvider("claude-opus-5-6", api_key="k"),
-        GeminiProvider("gemini-3-pro", api_key="k"),
+        GeminiProvider("gemini-3.8-flash", api_key="k"),
     ]
     named = [[tool.name for tool in file_tools(client)] for client in clients]
     assert named == [["read_file", client.edit_format] for client in clients]
